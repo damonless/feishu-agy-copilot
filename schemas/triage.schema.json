@@ -1,0 +1,61 @@
+{
+  "type": "object",
+  "properties": {
+    "intent": {
+      "type": "string",
+      "enum": [
+        "WAIT_MORE",
+        "IGNORE",
+        "NEED_CLARIFICATION",
+        "READY_CODE_QA",
+        "READY_TASK"
+      ],
+      "description": "Classification of the aggregated message batch."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Concise Chinese summary of the user's question or task."
+    },
+    "missing_info": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "List of missing details when intent is NEED_CLARIFICATION."
+    },
+    "suggested_followup_reply": {
+      "type": "string",
+      "description": "Polite Chinese follow-up message the owner can copy to ask the colleague."
+    },
+    "task_draft": {
+      "type": "object",
+      "properties": {
+        "summary": {
+          "type": "string",
+          "description": "Short actionable task title in Chinese."
+        },
+        "description": {
+          "type": "string",
+          "description": "Detailed task requirements and context."
+        },
+        "due_iso": {
+          "type": "string",
+          "description": "Due date in YYYY-MM-DD or ISO-8601 format, or empty string if none."
+        }
+      },
+      "required": ["summary", "description", "due_iso"]
+    },
+    "confidence": {
+      "type": "string",
+      "enum": ["HIGH", "MID", "LOW"]
+    }
+  },
+  "required": [
+    "intent",
+    "summary",
+    "missing_info",
+    "suggested_followup_reply",
+    "task_draft",
+    "confidence"
+  ]
+}

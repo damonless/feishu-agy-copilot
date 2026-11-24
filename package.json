@@ -1,0 +1,14 @@
+{
+  "name": "feishu-agy-copilot",
+  "version": "0.1.0",
+  "description": "Feishu Agent Inbox & agy read-only code Q&A / task copilot",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test \"test/**/*.test.mjs\"",
+    "smoke": "node scripts/smoke-check.mjs"
+  }
+}

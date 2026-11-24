@@ -1,0 +1,38 @@
+{
+  "type": "object",
+  "properties": {
+    "internal_analysis": {
+      "type": "string",
+      "description": "Internal technical root-cause analysis for the owner, citing files, symbols, and uncertainty."
+    },
+    "evidence_files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Relative file paths and line ranges inspected."
+    },
+    "external_reply_draft": {
+      "type": "string",
+      "description": "Polite, professional Chinese reply ready to send to the colleague. Strictly FORBIDDEN to include [置信度:...], file:/// URLs, or internal meta notes."
+    },
+    "needs_more_info": {
+      "type": "boolean",
+      "description": "True if code inspection revealed missing logs or hardware info needed from the colleague."
+    },
+    "followup_questions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Specific questions to ask if needs_more_info is true."
+    }
+  },
+  "required": [
+    "internal_analysis",
+    "evidence_files",
+    "external_reply_draft",
+    "needs_more_info",
+    "followup_questions"
+  ]
+}

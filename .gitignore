@@ -1,0 +1,31 @@
+# Runtime data, SQLite DB & downloaded attachments
+data/
+logs/
+lark-im-resources/
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.lock
+
+# Machine-local / personal config (copy from config/repos.example.json)
+config/repos.json
+
+# Dependencies, env & coverage
+node_modules/
+.env
+.env.*
+coverage/
+.nyc_output/
+
+# OS / IDE / local AI tooling
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+.codegraph/
+.evo/
+*.tmp
+*.bak

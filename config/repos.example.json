@@ -1,0 +1,33 @@
+{
+  "ownerOpenId": "ou_your_open_id",
+  "appId": "cli_your_app_id",
+  "defaultTasklistGuid": "",
+  "flagPoller": {
+    "enabled": true,
+    "intervalMs": 60000
+  },
+  "debounce": {
+    "textMs": 8000,
+    "mediaMs": 15000,
+    "maxWaitMs": 45000
+  },
+  "triage": {
+    "mode": "stream",
+    "model": "gemini-3.8-flash-low",
+    "timeoutMs": 90000,
+    "recycleAfterTurns": 10
+  },
+  "codeQa": {
+    "model": "claude-sonnet-5-5-medium",
+    "timeoutMs": 180000
+  },
+  "authCheckIntervalMs": 21600000,
+  "repos": [
+    {
+      "id": "example-repo",
+      "label": "Example Repo",
+      "path": "D:\\Code\\example-repo",
+      "hint": "Firmware / C"
+    }
+  ]
+}
