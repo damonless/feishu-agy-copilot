@@ -27,13 +27,15 @@ npm start
 
 ---
 
-## 三种触发方式
+## 四种触发方式
 
-1. **私聊转发 / 合并转发给 Joey**
-   将同事的问题或聊天记录**合并转发**（或直接粘贴/附带截图、文档链接）发给机器人 Joey。
-2. **群内 `@Joey`**
+1. **私聊直接查人/查群（DM Lookup，推荐）**
+   直接私聊 Joey 发送同事姓名（如 `张三`）、姓名加关键词（如 `张三 1KU`）或群名（如 `群:项目群`），自动按时间倒序回溯上下文并提炼完整需求，生成一站式审批卡（支持选仓/确认分析、补充加载历史消息或转任务）。
+2. **私聊转发 / 合并转发给 Joey**
+   将同事的问题或聊天记录**合并转发**（或直接粘贴/附带截图、Excel/文本附件、文档链接）发给机器人 Joey。
+3. **群内 `@Joey`**
    在工作群中 `@Joey` 提问时，服务会自动聚合防抖窗口内的连续消息，并回溯同发送者后续补充消息；**所有审核卡片仍只私发给你本人，绝不在群内回复**。
-3. **消息打 Flag（收藏标记）**
+4. **消息打 Flag（收藏标记）**
    在飞书任意会话消息上打 Flag 收藏，`FlagPoller` 定时轮询增量 Flag 并自动拉取上下文进入分拣流程（首次启动自动快进历史 Flag，不回溯旧消息）。
 
 ---
@@ -42,9 +44,9 @@ npm start
 
 | 卡片阶段 | 可用操作 | 说明 |
 |---|---|---|
-| **选仓库（`PENDING_REPO_SELECT`）** | 点击仓库按钮 / 忽略 | 动态热加载 `config/repos.json`，选定后以 `--mode plan --sandbox --add-dir` 只读分析源码 |
-| **回复审阅（`PENDING_REPLY_REVIEW`）** | 编辑草稿 +「确认并生成可复制回复」 / 重新分析 / 切换仓库 / 忽略 | 确认后自动写入 Windows 剪贴板（超长草稿 >900 字时输入框支持填写补充备注并自动合并） |
-| **待澄清（`PENDING_CLARIFY`）** | 补充上下文后「带上下文重跑」 / 生成可复制追问 / 忽略 | 缺少型号、固件版本或日志时，可一键复制追问话术或补充信息重跑 |
+| **目标/仓库审批（`PENDING_TARGET_PICK` / `PENDING_REPO_SELECT`）** | 一键确认推荐仓库 / 切换仓库 / 加载更多历史 / 忽略 | 倒序提炼需求后展示推荐仓库与一站式审批卡，选定后以 `--mode plan --sandbox --add-dir` 只读分析源码 |
+| **回复审阅（`PENDING_REPLY_REVIEW`）** | 编辑草稿 +「确认并生成可复制回复」 / 重新分析 / 切换仓库 / 忽略 | 确认后写入 Windows 剪贴板，并**自动向你私发一条纯文本消息**便于手机端直接长按复制（超长草稿 >900 字时输入框支持填写补充备注并自动合并） |
+| **待澄清（`PENDING_CLARIFY`）** | 补充上下文后「带上下文重跑」 / 生成可复制追问 / 忽略 | 缺少型号、固件版本或日志时，可一键复制追问话术（同步发送纯文本私信）或补充信息重跑 |
 | **待办预览（`PENDING_TASK_CONFIRM`）** | 编辑标题、描述、截止日期 +「确认创建任务」 / 忽略 | 确认后通过 UAT 串行队列调用 `task +create` 创建个人待办 |
 
 ### DM 快捷指令（私聊 Joey 发送）
@@ -77,14 +79,18 @@ Copy-Item config/repos.example.json config/repos.json
 
 ---
 
-## Windows 开机自启脚本
+## Windows 飞书隐形联动守护（Watchdog）
 
-项目提供当前用户登录自启的计划任务脚本（`FeishuAgyCopilot`）：
+项目提供与 Windows 飞书客户端（`Feishu.exe`）联动的零黑框守护脚本（`FeishuAgyCopilotWatchdog`）：
+
+- **随飞书启动即拉起**：通过 `wscript.exe` 隐藏执行 `scripts/feishu-watchdog-launcher.vbs` 与 `scripts/feishu-watchdog.mjs`，检测到 `Feishu.exe` 运行后自动启动主服务；异常退出按 `3s -> 10s -> 30s` 指数退避重启（稳定运行超过 60s 重置计数）。
+- **飞书退出 120s 后优雅停服**：检测到 `Feishu.exe` 退出后开始 120s 宽限倒计时（期间若重新打开飞书则自动取消）；超时后通过命名管道 `\\.\pipe\feishu-agy-copilot-ctl` 发送 `shutdown` 指令触发优雅停服，超时 15s 未退出时兜底清理进程树。
+- **按日轮转日志**：主服务输出与守护生命周期事件统一写入 `logs/copilot-YYYY-MM-DD.log`，自动清理超过 7 天的历史日志。
 
 ```powershell
-# 注册开机自启（以当前用户登录触发 node.exe src/index.mjs）
-powershell -ExecutionPolicy Bypass -File .\scripts\install-autostart.ps1
+# 注册并立即启动隐藏联动守护（自动清理旧版 FeishuAgyCopilot 计划任务）
+powershell -ExecutionPolicy Bypass -File .\scripts\install-watchdog.ps1
 
-# 卸载开机自启
-powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-autostart.ps1
+# 优雅通知停服、清理守护与主服务进程并卸载计划任务
+powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-watchdog.ps1
 ```

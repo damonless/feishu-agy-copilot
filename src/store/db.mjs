@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { CASE_STATES, resolveProjectPath } from '../types.mjs';
+import { CASE_STATES, IN_FLIGHT_CASE_STATES, resolveProjectPath } from '../types.mjs';
 
 const ALLOWED_UPDATE_COLUMNS = new Set([
   'state',
@@ -15,6 +15,9 @@ const ALLOWED_UPDATE_COLUMNS = new Set([
   'source_app_link',
   'updated_at',
 ]);
+
+const VALID_CHECKPOINT_MODES = new Set(['PASSIVE', 'FULL', 'RESTART', 'TRUNCATE']);
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 function serializeJsonField(value) {
   if (value === undefined) {
@@ -52,6 +55,51 @@ function hydrateCase(row) {
   };
 }
 
+function buildCaseUpdateAssignments(patch = {}) {
+  const normalized = { ...patch };
+  if (normalized.triage !== undefined && normalized.triage_json === undefined) {
+    normalized.triage_json = normalized.triage;
+  }
+  if (normalized.analysis !== undefined && normalized.analysis_json === undefined) {
+    normalized.analysis_json = normalized.analysis;
+  }
+  if (normalized.payload !== undefined && normalized.payload_json === undefined) {
+    normalized.payload_json = normalized.payload;
+  }
+
+  const assignments = [];
+  const values = [];
+
+  for (const [key, rawValue] of Object.entries(normalized)) {
+    if (!ALLOWED_UPDATE_COLUMNS.has(key) || rawValue === undefined) {
+      continue;
+    }
+    if (key === 'updated_at') {
+      if (typeof rawValue === 'number' && Number.isFinite(rawValue)) {
+        assignments.push('updated_at = ?');
+        values.push(rawValue);
+      }
+      continue;
+    }
+    if (key === 'triage_json' || key === 'analysis_json' || key === 'payload_json') {
+      assignments.push(`${key} = ?`);
+      values.push(serializeJsonField(rawValue));
+    } else {
+      assignments.push(`${key} = ?`);
+      values.push(rawValue);
+    }
+  }
+
+  const hasValidUpdatedAt =
+    typeof normalized.updated_at === 'number' && Number.isFinite(normalized.updated_at);
+  if (!hasValidUpdatedAt) {
+    assignments.push('updated_at = ?');
+    values.push(Date.now());
+  }
+
+  return { assignments, values };
+}
+
 export class CopilotDb {
   constructor(dbPath = resolveProjectPath('data', 'copilot.db')) {
     if (typeof dbPath !== 'string' || dbPath.trim() === '') {
@@ -63,6 +111,7 @@ export class CopilotDb {
     }
 
     this.dbPath = dbPath;
+    this.isMemory = isMemory;
     this.db = new DatabaseSync(dbPath);
     this._closed = false;
 
@@ -120,6 +169,26 @@ export class CopilotDb {
       CREATE INDEX IF NOT EXISTS idx_audit_case
         ON audit_log (case_id, created_at);
     `);
+
+    const versionRow = this.db.prepare('PRAGMA user_version').get();
+    const userVersion = Number(versionRow?.user_version ?? 0);
+    if (userVersion < 2) {
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_cases_inbox_card
+          ON cases (inbox_card_msg_id);
+
+        CREATE INDEX IF NOT EXISTS idx_cases_source_msg
+          ON cases (source_msg_id);
+
+        CREATE INDEX IF NOT EXISTS idx_seen_received_at
+          ON seen_messages (received_at);
+
+        CREATE INDEX IF NOT EXISTS idx_cases_state_updated
+          ON cases (state, updated_at);
+
+        PRAGMA user_version = 2;
+      `);
+    }
   }
 
   markMessageSeen(messageId, chatId = '', senderId = '') {
@@ -246,47 +315,7 @@ export class CopilotDb {
       return null;
     }
 
-    const normalized = { ...patch };
-    if (normalized.triage !== undefined && normalized.triage_json === undefined) {
-      normalized.triage_json = normalized.triage;
-    }
-    if (normalized.analysis !== undefined && normalized.analysis_json === undefined) {
-      normalized.analysis_json = normalized.analysis;
-    }
-    if (normalized.payload !== undefined && normalized.payload_json === undefined) {
-      normalized.payload_json = normalized.payload;
-    }
-
-    const assignments = [];
-    const values = [];
-
-    for (const [key, rawValue] of Object.entries(normalized)) {
-      if (!ALLOWED_UPDATE_COLUMNS.has(key) || rawValue === undefined) {
-        continue;
-      }
-      if (key === 'updated_at') {
-        if (typeof rawValue === 'number' && Number.isFinite(rawValue)) {
-          assignments.push('updated_at = ?');
-          values.push(rawValue);
-        }
-        continue;
-      }
-      if (key === 'triage_json' || key === 'analysis_json' || key === 'payload_json') {
-        assignments.push(`${key} = ?`);
-        values.push(serializeJsonField(rawValue));
-      } else {
-        assignments.push(`${key} = ?`);
-        values.push(rawValue);
-      }
-    }
-
-    const hasValidUpdatedAt =
-      typeof normalized.updated_at === 'number' && Number.isFinite(normalized.updated_at);
-    if (!hasValidUpdatedAt) {
-      assignments.push('updated_at = ?');
-      values.push(Date.now());
-    }
-
+    const { assignments, values } = buildCaseUpdateAssignments(patch);
     if (assignments.length === 0) {
       return this.getCase(caseId);
     }
@@ -297,6 +326,75 @@ export class CopilotDb {
       .run(...values);
 
     return this.getCase(caseId);
+  }
+
+  transitionCase(caseId, allowedFromStates, patch = {}) {
+    if (!(Array.isArray(allowedFromStates) || allowedFromStates instanceof Set)) {
+      throw new TypeError('transitionCase requires allowedFromStates to be an Array or Set');
+    }
+    const allowedList = [...allowedFromStates].filter(
+      (s) => typeof s === 'string' && s.trim() !== '',
+    );
+    if (allowedList.length === 0) {
+      throw new TypeError('transitionCase requires at least one allowedFromState');
+    }
+
+    if (typeof caseId !== 'string' || caseId.trim() === '') {
+      return { ok: false, caseData: null };
+    }
+
+    const { assignments, values } = buildCaseUpdateAssignments(patch);
+    const placeholders = allowedList.map(() => '?').join(', ');
+    const result = this.db
+      .prepare(
+        `UPDATE cases SET ${assignments.join(', ')} WHERE case_id = ? AND state IN (${placeholders})`,
+      )
+      .run(...values, caseId, ...allowedList);
+
+    return {
+      ok: result.changes === 1,
+      caseData: this.getCase(caseId),
+    };
+  }
+
+  getCaseByInboxCardMsgId(messageId) {
+    if (typeof messageId !== 'string' || messageId.trim() === '') {
+      return null;
+    }
+    const row = this.db
+      .prepare(
+        'SELECT * FROM cases WHERE inbox_card_msg_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1',
+      )
+      .get(messageId);
+    return hydrateCase(row);
+  }
+
+  getCaseBySourceMsgId(messageId) {
+    if (typeof messageId !== 'string' || messageId.trim() === '') {
+      return null;
+    }
+    const row = this.db
+      .prepare(
+        'SELECT * FROM cases WHERE source_msg_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1',
+      )
+      .get(messageId);
+    return hydrateCase(row);
+  }
+
+  listInFlightCases() {
+    const states = [...IN_FLIGHT_CASE_STATES];
+    if (states.length === 0) {
+      return [];
+    }
+    const placeholders = states.map(() => '?').join(', ');
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM cases
+        WHERE state IN (${placeholders})
+        ORDER BY updated_at DESC, created_at DESC, rowid DESC
+      `)
+      .all(...states);
+    return rows.map(hydrateCase);
   }
 
   listRecentCases(limit = 20) {
@@ -315,6 +413,58 @@ export class CopilotDb {
       `)
       .all(safeLimit);
     return rows.map(hydrateCase);
+  }
+
+  pruneExpiredData({ seenTtlDays = 30, caseTtlDays = 90, auditTtlDays = 90 } = {}) {
+    for (const [name, val] of Object.entries({ seenTtlDays, caseTtlDays, auditTtlDays })) {
+      if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) {
+        throw new RangeError(`pruneExpiredData "${name}" must be a finite non-negative number`);
+      }
+    }
+
+    const now = Date.now();
+    const seenCutoff = now - seenTtlDays * DAY_MS;
+    const caseCutoff = now - caseTtlDays * DAY_MS;
+    const auditCutoff = now - auditTtlDays * DAY_MS;
+
+    this.db.exec('BEGIN');
+    try {
+      const seenRes = this.db
+        .prepare('DELETE FROM seen_messages WHERE received_at < ?')
+        .run(seenCutoff);
+      const casesRes = this.db
+        .prepare('DELETE FROM cases WHERE state IN (?, ?, ?) AND updated_at < ?')
+        .run(CASE_STATES.COMPLETED, CASE_STATES.IGNORED, CASE_STATES.ERROR, caseCutoff);
+      const auditRes = this.db
+        .prepare('DELETE FROM audit_log WHERE created_at < ?')
+        .run(auditCutoff);
+      this.db.exec('COMMIT');
+
+      return {
+        seenDeleted: Number(seenRes.changes ?? 0),
+        casesDeleted: Number(casesRes.changes ?? 0),
+        auditDeleted: Number(auditRes.changes ?? 0),
+      };
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback errors
+      }
+      throw err;
+    }
+  }
+
+  checkpoint(mode = 'PASSIVE') {
+    const normalizedMode =
+      typeof mode === 'string' ? mode.trim().toUpperCase() : 'PASSIVE';
+    if (!VALID_CHECKPOINT_MODES.has(normalizedMode)) {
+      throw new RangeError(`Invalid WAL checkpoint mode "${mode}"`);
+    }
+    if (this._closed || this.isMemory) {
+      return null;
+    }
+    return this.db.prepare(`PRAGMA wal_checkpoint(${normalizedMode})`).get() ?? null;
   }
 
   getKv(key) {
@@ -362,6 +512,13 @@ export class CopilotDb {
   close() {
     if (!this._closed) {
       this._closed = true;
+      if (!this.isMemory) {
+        try {
+          this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        } catch {
+          // Ignore checkpoint errors during close
+        }
+      }
       this.db.close();
     }
   }

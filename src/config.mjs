@@ -3,9 +3,12 @@ import { resolveProjectPath } from './types.mjs';
 
 const DEFAULT_CONFIG = Object.freeze({
   defaultTasklistGuid: '',
+  agyBin: '',
+  larkCliBin: '',
   flagPoller: Object.freeze({
     enabled: true,
     intervalMs: 60000,
+    flagDebounceMs: 4000,
   }),
   debounce: Object.freeze({
     textMs: 8000,
@@ -22,8 +25,24 @@ const DEFAULT_CONFIG = Object.freeze({
     model: 'claude-sonnet-5-5-medium',
     timeoutMs: 180000,
   }),
+  lookup: Object.freeze({
+    pageSize: 25,
+    maxPages: 3,
+    maxMessages: 60,
+    expandStep: 20,
+    maxLookbackDays: 7,
+    maxAttachmentBytes: 15728640,
+  }),
+  watchdog: Object.freeze({
+    processName: 'Feishu.exe',
+    pollIntervalMs: 3000,
+    exitGraceMs: 120000,
+    pipeName: '\\\\.\\pipe\\feishu-agy-copilot-ctl',
+  }),
   authCheckIntervalMs: 21600000,
 });
+
+const VALID_TRIAGE_MODES = new Set(['stream', 'oneshot']);
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -33,12 +52,36 @@ function positiveNumberOrDefault(value, fallback) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
 }
 
+function positiveIntOrDefault(value, fallback) {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
 function nonNegativeNumberOrDefault(value, fallback) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 
+function nonNegativeIntOrDefault(value, fallback) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : fallback;
+}
+
 function nonEmptyStringOrDefault(value, fallback) {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : fallback;
+}
+
+function resolveBinOverride(envVarName, rawValue, fallback = '') {
+  const envVal = process.env[envVarName];
+  if (typeof envVal === 'string' && envVal.trim() !== '') {
+    return envVal.trim();
+  }
+  return nonEmptyStringOrDefault(rawValue, fallback);
+}
+
+function triageModeOrDefault(value, fallback) {
+  if (typeof value !== 'string') {
+    return fallback;
+  }
+  const trimmed = value.trim();
+  return VALID_TRIAGE_MODES.has(trimmed) ? trimmed : fallback;
 }
 
 function mergeSection(defaults, rawSection, sanitizers = {}) {
@@ -109,7 +152,15 @@ function normalizeRepos(rawRepos) {
   if (!Array.isArray(rawRepos)) {
     throw new Error('Invalid config: "repos" must be an array');
   }
-  return rawRepos.map((repo, index) => normalizeRepo(repo, index));
+  const normalized = rawRepos.map((repo, index) => normalizeRepo(repo, index));
+  const seenIds = new Set();
+  for (const repo of normalized) {
+    if (seenIds.has(repo.id)) {
+      throw new Error(`Invalid config: duplicate repo id "${repo.id}"`);
+    }
+    seenIds.add(repo.id);
+  }
+  return normalized;
 }
 
 export function loadConfig(configPath = resolveProjectPath('config', 'repos.json')) {
@@ -132,29 +183,50 @@ export function loadConfig(configPath = resolveProjectPath('config', 'repos.json
       ? raw.authCheckIntervalMs
       : DEFAULT_CONFIG.authCheckIntervalMs;
 
+  const debounce = mergeSection(DEFAULT_CONFIG.debounce, raw.debounce, {
+    textMs: nonNegativeNumberOrDefault,
+    mediaMs: nonNegativeNumberOrDefault,
+    maxWaitMs: nonNegativeNumberOrDefault,
+  });
+  if (debounce.maxWaitMs > 0 && debounce.maxWaitMs < debounce.textMs) {
+    debounce.maxWaitMs = debounce.textMs;
+  }
+
   return {
     ownerOpenId: raw.ownerOpenId.trim(),
     appId: raw.appId.trim(),
     defaultTasklistGuid,
+    agyBin: resolveBinOverride('AGY_BIN', raw.agyBin, DEFAULT_CONFIG.agyBin),
+    larkCliBin: resolveBinOverride('LARK_CLI_BIN', raw.larkCliBin, DEFAULT_CONFIG.larkCliBin),
     flagPoller: mergeSection(DEFAULT_CONFIG.flagPoller, raw.flagPoller, {
       enabled: (v, d) => (typeof v === 'boolean' ? v : d),
       intervalMs: positiveNumberOrDefault,
+      flagDebounceMs: nonNegativeIntOrDefault,
     }),
-    debounce: mergeSection(DEFAULT_CONFIG.debounce, raw.debounce, {
-      textMs: nonNegativeNumberOrDefault,
-      mediaMs: nonNegativeNumberOrDefault,
-      maxWaitMs: nonNegativeNumberOrDefault,
-    }),
+    debounce,
     triage: mergeSection(DEFAULT_CONFIG.triage, raw.triage, {
-      mode: nonEmptyStringOrDefault,
+      mode: triageModeOrDefault,
       model: nonEmptyStringOrDefault,
       timeoutMs: positiveNumberOrDefault,
-      recycleAfterTurns: (v, d) =>
-        typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : d,
+      recycleAfterTurns: positiveIntOrDefault,
     }),
     codeQa: mergeSection(DEFAULT_CONFIG.codeQa, raw.codeQa, {
       model: nonEmptyStringOrDefault,
       timeoutMs: positiveNumberOrDefault,
+    }),
+    lookup: mergeSection(DEFAULT_CONFIG.lookup, raw.lookup, {
+      pageSize: positiveIntOrDefault,
+      maxPages: positiveIntOrDefault,
+      maxMessages: positiveIntOrDefault,
+      expandStep: positiveIntOrDefault,
+      maxLookbackDays: positiveNumberOrDefault,
+      maxAttachmentBytes: positiveIntOrDefault,
+    }),
+    watchdog: mergeSection(DEFAULT_CONFIG.watchdog, raw.watchdog, {
+      processName: nonEmptyStringOrDefault,
+      pollIntervalMs: positiveNumberOrDefault,
+      exitGraceMs: nonNegativeNumberOrDefault,
+      pipeName: nonEmptyStringOrDefault,
     }),
     authCheckIntervalMs,
     repos: normalizeRepos(raw.repos),

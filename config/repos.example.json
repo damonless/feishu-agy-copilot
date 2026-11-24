@@ -4,7 +4,8 @@
   "defaultTasklistGuid": "",
   "flagPoller": {
     "enabled": true,
-    "intervalMs": 60000
+    "intervalMs": 60000,
+    "flagDebounceMs": 4000
   },
   "debounce": {
     "textMs": 8000,
@@ -20,6 +21,20 @@
   "codeQa": {
     "model": "claude-sonnet-5-5-medium",
     "timeoutMs": 180000
+  },
+  "lookup": {
+    "pageSize": 25,
+    "maxPages": 3,
+    "maxMessages": 60,
+    "expandStep": 20,
+    "maxLookbackDays": 7,
+    "maxAttachmentBytes": 15728640
+  },
+  "watchdog": {
+    "processName": "Feishu.exe",
+    "pollIntervalMs": 3000,
+    "exitGraceMs": 120000,
+    "pipeName": "\\\\.\\pipe\\feishu-agy-copilot-ctl"
   },
   "authCheckIntervalMs": 21600000,
   "repos": [

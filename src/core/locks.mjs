@@ -1,17 +1,46 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveProjectPath } from '../types.mjs';
 
-function isPidAlive(pid) {
+function verifyWindowsProcessMatch(pid, expectedExecName) {
+  if (process.platform !== 'win32' || !expectedExecName) {
+    return true;
+  }
+  try {
+    const out = execFileSync(
+      'tasklist',
+      ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'],
+      { encoding: 'utf8', timeout: 2000, windowsHide: true },
+    ).trim();
+    if (!out || out.startsWith('INFO:')) {
+      return false;
+    }
+    const firstLine = out.split(/\r?\n/)[0] ?? '';
+    const match = firstLine.match(/^"([^"]+)"/);
+    if (!match) {
+      return true;
+    }
+    return match[1].toLowerCase() === expectedExecName.toLowerCase();
+  } catch {
+    // On tool/timeout error, keep safe conservative alive assumption
+    return true;
+  }
+}
+
+function defaultIsPidAlive(pid, expectedExecName = null) {
   if (!Number.isInteger(pid) || pid <= 0) {
     return false;
   }
   try {
     process.kill(pid, 0);
-    return true;
+    return verifyWindowsProcessMatch(pid, expectedExecName);
   } catch (err) {
-    return err?.code === 'EPERM';
+    if (err?.code === 'EPERM') {
+      return verifyWindowsProcessMatch(pid, expectedExecName);
+    }
+    return false;
   }
 }
 
@@ -24,9 +53,17 @@ function readLockInfo(lockPath) {
       typeof parsed?.startedAt === 'number' && Number.isFinite(parsed.startedAt)
         ? parsed.startedAt
         : null;
-    return { pid, startedAt };
+    const instanceId =
+      typeof parsed?.instanceId === 'string' && parsed.instanceId.trim() !== ''
+        ? parsed.instanceId.trim()
+        : null;
+    const execName =
+      typeof parsed?.execName === 'string' && parsed.execName.trim() !== ''
+        ? parsed.execName.trim()
+        : null;
+    return { pid, startedAt, instanceId, execName };
   } catch {
-    return { pid: null, startedAt: null };
+    return { pid: null, startedAt: null, instanceId: null, execName: null };
   }
 }
 
@@ -56,10 +93,13 @@ function writeAtomicLockFile(lockPath, payload) {
   }
 }
 
-function tryRemoveStaleLock(lockPath) {
+function tryRemoveStaleLock(lockPath, isPidAliveFn) {
   const cleanupPath = `${lockPath}.cleanup`;
+  const cleanupInstanceId = crypto.randomUUID();
   const cleanupPayload = JSON.stringify({
     pid: process.pid,
+    instanceId: cleanupInstanceId,
+    execName: path.basename(process.execPath),
     startedAt: Date.now(),
   });
 
@@ -74,7 +114,8 @@ function tryRemoveStaleLock(lockPath) {
     const cleanupInfo = readLockInfo(cleanupPath);
     const isExpired =
       cleanupInfo.startedAt !== null && Date.now() - cleanupInfo.startedAt > 5000;
-    const ownerDead = cleanupInfo.pid === null || !isPidAlive(cleanupInfo.pid);
+    const ownerDead =
+      cleanupInfo.pid === null || !isPidAliveFn(cleanupInfo.pid, cleanupInfo.execName);
     if (ownerDead || isExpired) {
       try {
         fs.unlinkSync(cleanupPath);
@@ -102,9 +143,9 @@ function tryRemoveStaleLock(lockPath) {
   }
 
   try {
-    const currentPid = readLockPid(lockPath);
-    if (currentPid !== null && isPidAlive(currentPid)) {
-      throw new Error(`Another feishu-agy-copilot instance is already running (PID ${currentPid})`);
+    const currentInfo = readLockInfo(lockPath);
+    if (currentInfo.pid !== null && isPidAliveFn(currentInfo.pid, currentInfo.execName)) {
+      throw new Error(`Another feishu-agy-copilot instance is already running (PID ${currentInfo.pid})`);
     }
     try {
       fs.unlinkSync(lockPath);
@@ -114,7 +155,8 @@ function tryRemoveStaleLock(lockPath) {
       }
     }
   } finally {
-    if (readLockPid(cleanupPath) === process.pid) {
+    const cleanupInfo = readLockInfo(cleanupPath);
+    if (cleanupInfo.pid === process.pid && cleanupInfo.instanceId === cleanupInstanceId) {
       try {
         fs.unlinkSync(cleanupPath);
       } catch {
@@ -124,11 +166,21 @@ function tryRemoveStaleLock(lockPath) {
   }
 }
 
-export function acquireSingleInstanceLock(lockPath = resolveProjectPath('data', 'copilot.lock')) {
+export function acquireSingleInstanceLock(
+  lockPath = resolveProjectPath('data', 'copilot.lock'),
+  { isPidAliveFn } = {},
+) {
+  const checkPidAlive =
+    typeof isPidAliveFn === 'function' ? isPidAliveFn : defaultIsPidAlive;
+
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
 
+  const instanceId = crypto.randomUUID();
+  const execName = path.basename(process.execPath);
   const payload = JSON.stringify({
     pid: process.pid,
+    instanceId,
+    execName,
     startedAt: Date.now(),
   });
 
@@ -140,13 +192,14 @@ export function acquireSingleInstanceLock(lockPath = resolveProjectPath('data', 
       return {
         lockPath,
         pid: process.pid,
+        instanceId,
         release() {
           if (released) {
             return;
           }
           released = true;
-          const currentPid = readLockPid(lockPath);
-          if (currentPid === process.pid) {
+          const currentInfo = readLockInfo(lockPath);
+          if (currentInfo.pid === process.pid && currentInfo.instanceId === instanceId) {
             try {
               fs.unlinkSync(lockPath);
             } catch (err) {
@@ -162,19 +215,19 @@ export function acquireSingleInstanceLock(lockPath = resolveProjectPath('data', 
         throw err;
       }
 
-      const existingPid = readLockPid(lockPath);
-      if (existingPid !== null && isPidAlive(existingPid)) {
-        throw new Error(`Another feishu-agy-copilot instance is already running (PID ${existingPid})`);
+      const existingInfo = readLockInfo(lockPath);
+      if (existingInfo.pid !== null && checkPidAlive(existingInfo.pid, existingInfo.execName)) {
+        throw new Error(`Another feishu-agy-copilot instance is already running (PID ${existingInfo.pid})`);
       }
 
       // Stale or corrupt lockfile: remove under cleanup guard and retry atomic acquisition
-      tryRemoveStaleLock(lockPath);
+      tryRemoveStaleLock(lockPath, checkPidAlive);
     }
   }
 
-  const finalPid = readLockPid(lockPath);
-  if (finalPid !== null && isPidAlive(finalPid)) {
-    throw new Error(`Another feishu-agy-copilot instance is already running (PID ${finalPid})`);
+  const finalInfo = readLockInfo(lockPath);
+  if (finalInfo.pid !== null && checkPidAlive(finalInfo.pid, finalInfo.execName)) {
+    throw new Error(`Another feishu-agy-copilot instance is already running (PID ${finalInfo.pid})`);
   }
   throw new Error(`Failed to acquire single-instance lock at "${lockPath}"`);
 }
@@ -189,16 +242,43 @@ export class SingleFlightQueue {
     return this._pending;
   }
 
-  run(fn) {
+  run(fn, { timeoutMs = 0 } = {}) {
     if (typeof fn !== 'function') {
       return Promise.reject(new TypeError('SingleFlightQueue.run requires a function'));
     }
+    if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      return Promise.reject(
+        new RangeError('SingleFlightQueue.run timeoutMs must be a finite non-negative number'),
+      );
+    }
 
     this._pending += 1;
-    const task = this._tail.then(
-      () => fn(),
-      () => fn(),
-    );
+
+    const execute = () => {
+      const execPromise = Promise.resolve().then(() => fn());
+      if (timeoutMs <= 0) {
+        return execPromise;
+      }
+
+      let timer = null;
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`SingleFlightQueue task timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        if (typeof timer.unref === 'function') {
+          timer.unref();
+        }
+      });
+
+      return Promise.race([execPromise, timeoutPromise]).finally(() => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      });
+    };
+
+    const task = this._tail.then(execute, execute);
 
     this._tail = task.then(
       () => {},

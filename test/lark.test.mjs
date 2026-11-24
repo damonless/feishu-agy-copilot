@@ -22,6 +22,8 @@ import {
 import { FlagPoller } from '../src/lark/flag-poller.mjs';
 import {
   buildProgressCard,
+  buildTargetPickerCard,
+  buildDemandApprovalCard,
   buildClarifyCard,
   buildRepoPickerCard,
   buildReplyReviewCard,
@@ -30,7 +32,10 @@ import {
   buildErrorCard,
   buildAuthAlertCard,
   validateCard2Schema,
+  ensureCardWithinSizeLimit,
 } from '../src/lark/cards.mjs';
+import { CARD_ACTIONS } from '../src/types.mjs';
+import { buildTaskIdempotencyKey, createFeishuTask } from '../src/actions/task-writer.mjs';
 
 function createMockDb() {
   const kv = new Map();
@@ -175,7 +180,10 @@ test('buildReplyReviewCard handles >900 char externalReplyDraft overflow cleanly
   const input = form.elements.find((el) => el.tag === 'input');
   assert.ok(input);
   assert.equal(input.default_value, '');
-  assert.equal(input.placeholder.content, '可输入修改意见（正文过长已展示在上方）');
+  assert.equal(
+    input.placeholder.content,
+    '此处输入将追加到文末的补充内容（留空则直接采用上方正文）'
+  );
 });
 
 test('validateCard2Schema rejects invalid Card 2.0 structures', () => {
@@ -540,8 +548,10 @@ test('enrichIncomingBatch unfolds merge_forward, backfills group trailing messag
     assert.ok(result.combinedText.includes('@Joey 帮忙看下下面合并转发'));
     assert.ok(result.combinedText.includes('合并转发内容'));
     assert.ok(result.combinedText.includes('补充一句：机型是 10kW 高压单相'));
+    assert.ok(result.combinedText.includes('早先的无关消息'));
     assert.equal(result.combinedText.includes('无关群聊消息'), false);
-    assert.equal(result.combinedText.includes('早先的无关消息'), false);
+    assert.ok(result.backfilledMessageIds.includes('om_earlier'));
+    assert.ok(result.backfilledMessageIds.includes('om_trail_1'));
 
     assert.equal(result.attachments.length, 1);
     assert.equal(result.attachments[0].key, 'img_in_mf');
@@ -888,9 +898,16 @@ test('extractFeishuDocUrls strips backticks and enrichIncomingBatch handles minu
               {
                 message_id: 'om_same_min_before',
                 create_time: '2026-11-11 10:50',
+                sender: { id: 'ou_colleague_b' },
+                msg_type: 'text',
+                content: '10分钟内前序上下文',
+              },
+              {
+                message_id: 'om_too_old_before',
+                create_time: '2026-11-11 10:35',
                 sender: { id: 'ou_colleague' },
                 msg_type: 'text',
-                content: '早几秒的无关消息',
+                content: '超过10分钟的旧消息',
               },
             ],
           },
@@ -923,7 +940,8 @@ test('extractFeishuDocUrls strips backticks and enrichIncomingBatch handles minu
   });
 
   assert.ok(result.combinedText.includes('补充日志截图说明'));
-  assert.equal(result.combinedText.includes('早几秒的无关消息'), false);
+  assert.ok(result.combinedText.includes('10分钟内前序上下文'));
+  assert.equal(result.combinedText.includes('超过10分钟的旧消息'), false);
   assert.equal(result.docExcerpts.length, 0);
 });
 
@@ -970,4 +988,633 @@ test('LarkEventBus handles split multi-byte UTF-8 chunks and stop()+start() over
   spawned[2].child.emit('close', 0, null);
   spawned[3].child.emit('close', 0, null);
   await finalStop;
+});
+
+// ---------------------------------------------------------------------------
+// 7. New Cards, Size Enforcement, LarkCli Lookup/PlainText, Enricher Fallback,
+//    FlagPoller Page Cap, and TaskWriter Error Checks
+// ---------------------------------------------------------------------------
+
+test('New and upgraded Card 2.0 builders pass validateCard2Schema and enforce size limits', () => {
+  const targetCard = buildTargetPickerCard({
+    caseId: 'case_pick',
+    query: '张三',
+    candidates: [
+      { kind: 'p2p', chatId: 'oc_1', userId: 'ou_1', label: '张三', department: '研发一部' },
+      { kind: 'group', chatId: 'oc_2', label: '张三测试群' },
+    ],
+  });
+  assert.equal(validateCard2Schema(targetCard), true);
+  assert.ok(
+    JSON.stringify(targetCard).includes(CARD_ACTIONS.PICK_LOOKUP_TARGET || 'pick_lookup_target')
+  );
+
+  const demandCard = buildDemandApprovalCard({
+    caseId: 'case_demand',
+    targetLabel: '张三',
+    targetKind: 'p2p',
+    timeRangeLabel: '2026-11-24 10:00 ~ 10:15',
+    messageCount: 6,
+    problemSummary: 'E03 告警复现',
+    demandSummary: '核查母线过压阈值',
+    attachmentsSummary: 'fault.log (已预览)',
+    warnings: ['存在大型附件已跳过'],
+    recommendedRepo: { id: 'repo-a', label: '6-10k-ups-hv-single' },
+    alternativeRepos: [{ id: 'repo-b', label: 'vmhct6ku' }],
+    recommendationReason: '提及 10kW 高压单相',
+    sourceAppLink: 'https://applink.feishu.cn/client/chat/open?openId=ou_1',
+    canLoadMore: true,
+  });
+  assert.equal(validateCard2Schema(demandCard), true);
+  const demandForm = demandCard.body.elements.find((el) => el.tag === 'form');
+  assert.ok(demandForm);
+  assert.ok(demandForm.elements.some((el) => el.name === 'extra_guidance'));
+  assert.ok(
+    demandForm.elements.some(
+      (el) =>
+        el.tag === 'button' &&
+        el.form_action_type === 'submit' &&
+        el.name === (CARD_ACTIONS.APPROVE_RECOMMENDED_REPO || 'approve_recommended_repo')
+    )
+  );
+  const demandJson = JSON.stringify(demandCard);
+  assert.ok(demandJson.includes(CARD_ACTIONS.LOAD_MORE_HISTORY || 'load_more_history'));
+  assert.ok(demandJson.includes(CARD_ACTIONS.CONVERT_TO_TASK || 'convert_to_task'));
+
+  // Without recommendedRepo -> no form, still valid Card 2.0
+  const demandNoRec = buildDemandApprovalCard({
+    caseId: 'case_demand_norec',
+    targetLabel: '研发群',
+    targetKind: 'group',
+    messageCount: 3,
+    allRepos: [{ id: 'repo-a', label: '6-10k-ups-hv-single' }],
+    canLoadMore: false,
+  });
+  assert.equal(validateCard2Schema(demandNoRec), true);
+  assert.equal(
+    demandNoRec.body.elements.some((el) => el.tag === 'form'),
+    false
+  );
+
+  // RepoPicker single-column full-width + recommendedRepoId + CONVERT_TO_TASK
+  const repoCard = buildRepoPickerCard({
+    caseId: 'case_rp',
+    repos: [
+      { id: 'r1', label: 'Repo One', hint: '高压单相' },
+      { id: 'r2', label: 'Repo Two', hint: '三相储能' },
+    ],
+    recommendedRepoId: 'r2',
+  });
+  assert.equal(validateCard2Schema(repoCard), true);
+  const repoBtns = repoCard.body.elements.filter((el) => el.tag === 'button');
+  assert.equal(repoBtns.length, 2);
+  assert.equal(repoBtns[0].width, 'fill');
+  assert.equal(repoBtns[1].type, 'primary_filled');
+  assert.ok(JSON.stringify(repoCard).includes(CARD_ACTIONS.CONVERT_TO_TASK || 'convert_to_task'));
+
+  // ReplyReview with confidence, checkedMacros, needsMoreInfo, followupQuestions
+  const reviewCard = buildReplyReviewCard({
+    caseId: 'case_rr',
+    repoLabel: 'r1',
+    internalAnalysis: '详细分析',
+    confidence: 'HIGH',
+    checkedMacros: ['ENABLE_OVP_FILTER=1'],
+    needsMoreInfo: true,
+    followupQuestions: ['请确认主板版本号'],
+    externalReplyDraft: '建议检查滤波参数',
+  });
+  assert.equal(validateCard2Schema(reviewCard), true);
+  const rrJson = JSON.stringify(reviewCard);
+  assert.ok(rrJson.includes('HIGH'));
+  assert.ok(rrJson.includes('ENABLE_OVP_FILTER=1'));
+  assert.ok(rrJson.includes('请确认主板版本号'));
+
+  // TaskPreview uses native date_picker + CONVERT_TO_CODE_QA
+  const taskCard = buildTaskPreviewCard({
+    caseId: 'case_tp',
+    taskDraft: { summary: '排查任务', due_iso: '2026-12-15' },
+  });
+  assert.equal(validateCard2Schema(taskCard), true);
+  const taskForm = taskCard.body.elements.find((el) => el.tag === 'form');
+  const dueEl = taskForm.elements.find((el) => el.name === 'due');
+  assert.equal(dueEl.tag, 'date_picker');
+  assert.equal(dueEl.initial_date, '2026-12-15');
+  assert.equal(dueEl.placeholder.content, '选择截止日期（可选）');
+  assert.ok(JSON.stringify(taskCard).includes(CARD_ACTIONS.CONVERT_TO_CODE_QA || 'convert_to_code_qa'));
+
+  // Clarify & AuthAlert buttons
+  const clarify = buildClarifyCard({ caseId: 'case_cl', summary: '信息不足' });
+  assert.equal(validateCard2Schema(clarify), true);
+  assert.ok(JSON.stringify(clarify).includes(CARD_ACTIONS.CONVERT_TO_CODE_QA || 'convert_to_code_qa'));
+
+  const authCard = buildAuthAlertCard({ message: 'expired' });
+  assert.equal(validateCard2Schema(authCard), true);
+  assert.ok(JSON.stringify(authCard).includes(CARD_ACTIONS.RECHECK_AUTH || 'recheck_auth'));
+
+  // Card > 30720 bytes fails validateCard2Schema; ensureCardWithinSizeLimit shrinks cleanly
+  const hugeCard = buildCompletedCard({
+    title: '超大卡片',
+    detailMarkdown: '超长正文内容。'.repeat(5000),
+  });
+  assert.equal(validateCard2Schema(hugeCard), false);
+  const shrunk = ensureCardWithinSizeLimit(hugeCard, 29500);
+  assert.ok(Buffer.byteLength(JSON.stringify(shrunk), 'utf8') <= 29500);
+  assert.equal(validateCard2Schema(shrunk), true);
+});
+
+test('LarkCli supports LARK_CLI_BIN, nested data.data.error, searchUsers, searchChats, sendPlainText, and listChatMessages flags', async () => {
+  const prevEnv = process.env.LARK_CLI_BIN;
+  process.env.LARK_CLI_BIN = 'C:\\env\\lark-cli.exe';
+  try {
+    assert.equal(resolveLarkCliBin(), 'C:\\env\\lark-cli.exe');
+    assert.equal(resolveLarkCliBin('C:\\arg\\lark-cli.exe'), 'C:\\arg\\lark-cli.exe');
+  } finally {
+    if (prevEnv === undefined) delete process.env.LARK_CLI_BIN;
+    else process.env.LARK_CLI_BIN = prevEnv;
+  }
+
+  const calls = [];
+  const spawnFn = (bin, args, opts) => {
+    const child = createFakeChild();
+    const rec = { bin, args, opts, stdinData: '' };
+    calls.push(rec);
+    child.stdin.on('data', (c) => {
+      rec.stdinData += c.toString('utf8');
+    });
+    queueMicrotask(() => {
+      if (args.includes('nested_err')) {
+        child.stdout.write(JSON.stringify({ ok: true, data: { error: 'nested permission denied' } }));
+        child.emit('close', 0, null);
+      } else {
+        child.stdout.write(JSON.stringify({ ok: true, data: {} }));
+        child.emit('close', 0, null);
+      }
+    });
+    return child;
+  };
+
+  const cli = new LarkCli({ binPath: 'lark-cli.exe', spawnFn });
+
+  const nestedFail = await cli.exec(['nested_err']);
+  assert.equal(nestedFail.ok, false);
+  assert.equal(nestedFail.error.message, 'nested permission denied');
+
+  await cli.searchUsers({ query: '张三', hasChatted: true, pageSize: 8 });
+  assert.deepEqual(calls[1].args, [
+    'contact',
+    '+search-user',
+    '--as',
+    'user',
+    '--query',
+    '张三',
+    '--has-chatted',
+    '--page-size',
+    '8',
+    '--format',
+    'json',
+  ]);
+
+  await cli.searchChats({ query: '售后群', disableSearchByUser: true, pageSize: 6 });
+  assert.deepEqual(calls[2].args, [
+    'im',
+    '+chat-search',
+    '--as',
+    'user',
+    '--query',
+    '售后群',
+    '--disable-search-by-user',
+    '--search-types',
+    'private,public_joined,external',
+    '--page-size',
+    '6',
+    '--format',
+    'json',
+  ]);
+
+  await cli.sendPlainText({ userId: 'ou_1', text: 'hello world', idempotencyKey: 'k1' });
+  assert.equal(calls[3].args.includes('text'), true);
+  assert.equal(calls[3].stdinData, JSON.stringify({ text: 'hello world' }));
+
+  await cli.listChatMessages({
+    userId: 'ou_col',
+    pageToken: 'pt_2',
+    noReactions: true,
+    pageSize: 25,
+    as: 'user',
+  });
+  assert.ok(calls[4].args.includes('--user-id'));
+  assert.ok(calls[4].args.includes('ou_col'));
+  assert.ok(calls[4].args.includes('--page-token'));
+  assert.ok(calls[4].args.includes('pt_2'));
+  assert.ok(calls[4].args.includes('--no-reactions'));
+});
+
+test('FlagPoller caps pagination at maxPagesPerTick=5 and unrefs timer', async () => {
+  const db = createMockDb();
+  const uatQueue = createPassthroughUatQueue();
+  let calls = 0;
+  const mockCli = {
+    async listFlags({ pageToken }) {
+      calls += 1;
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          data: {
+            flag_items: [{ item_id: `om_${calls}` }],
+            has_more: true,
+            page_token: `tok_${calls}`,
+          },
+        },
+      };
+    },
+  };
+
+  const poller = new FlagPoller({ larkCli: mockCli, uatQueue, db, intervalMs: 60000 });
+  await poller.tick();
+  assert.equal(calls, 5);
+  assert.equal(db.getKv('flag_page_token'), 'tok_5');
+  // Cold start did not finish all pages, so flag_initialized stays unset
+  assert.equal(db.getKv('flag_initialized'), null);
+});
+
+test('enrichIncomingBatch restricts doc URLs, notes sheets/base warnings, chunks mget 50 with user fallback, and extracts file names', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-agy-enrich-'));
+  try {
+    const cFile = path.join(dir, 'sample.c');
+    fs.writeFileSync(cFile, 'void init_ovp(void) {}\n', 'utf8');
+
+    const mgetCalls = [];
+    const docCalls = [];
+    const uatQueue = createPassthroughUatQueue();
+
+    const mockCli = {
+      async mgetMessages(opts) {
+        mgetCalls.push(opts);
+        if (opts.as === 'bot') {
+          return { ok: false, error: { message: 'bot not in chat' } };
+        }
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            data: {
+              messages: opts.messageIds.map((id, idx) => ({
+                message_id: id,
+                msg_type: 'file',
+                content: idx === 0 ? '<file key="fk_0" name="sample.c"/>' : 'file',
+                resources:
+                  idx === 0
+                    ? [
+                        {
+                          message_id: id,
+                          key: 'fk_0',
+                          type: 'file',
+                          local_path: 'sample.c',
+                        },
+                      ]
+                    : [],
+              })),
+            },
+          },
+        };
+      },
+      async fetchDoc({ url }) {
+        docCalls.push(url);
+        return {
+          ok: true,
+          data: { ok: true, data: { document: { document_id: 'D', content: 'Doc text' } } },
+        };
+      },
+    };
+
+    const batch = [
+      {
+        message_id: 'om_text',
+        chat_id: 'oc_1',
+        chat_type: 'p2p',
+        sender_id: 'ou_1',
+        message_type: 'text',
+        create_time: '1000',
+        message_app_link: 'https://applink.feishu.cn/client/message/open?messageId=om_text&position=42',
+        content:
+          '非飞书 https://example.com/docx/FakeDoc ，表格 https://corp.feishu.cn/sheets/Sht1 ，有效文档 https://corp.feishu.cn/docx/RealDoc1',
+      },
+      ...Array.from({ length: 52 }, (_, i) => ({
+        message_id: `om_f_${i}`,
+        chat_id: 'oc_1',
+        chat_type: 'p2p',
+        sender_id: 'ou_1',
+        message_type: 'file',
+        create_time: String(2000 + i),
+        content: `file ${i}`,
+      })),
+    ];
+
+    const res = await enrichIncomingBatch({
+      batch,
+      larkCli: mockCli,
+      uatQueue,
+      resourceDir: dir,
+    });
+
+    // 52 media messages -> 2 chunks (50 + 2), each tried bot then user -> 4 mget calls
+    assert.equal(mgetCalls.length, 4);
+    assert.equal(mgetCalls[0].as, 'bot');
+    assert.equal(mgetCalls[0].messageIds.length, 50);
+    assert.equal(mgetCalls[1].as, 'user');
+    assert.equal(mgetCalls[1].messageIds.length, 50);
+    assert.equal(mgetCalls[2].messageIds.length, 2);
+    assert.equal(mgetCalls[3].as, 'user');
+
+    assert.deepEqual(docCalls, ['https://corp.feishu.cn/docx/RealDoc1']);
+    assert.ok(res.warnings.some((w) => w.includes('sheets/Sht1')));
+    assert.equal(
+      res.sourceAppLink,
+      'https://applink.feishu.cn/client/message/open?messageId=om_text&position=42'
+    );
+    assert.ok(
+      res.attachmentPreviews.some(
+        (p) => p.name === 'sample.c' && p.status === 'previewed' && p.previewText.includes('init_ovp')
+      )
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('task-writer keeps 2-arg idempotency compatibility, supports caseId, and checks nested data.data.error', async () => {
+  const k2a = buildTaskIdempotencyKey('oc_1', 'om_1');
+  const k2b = buildTaskIdempotencyKey('oc_1', 'om_1', '');
+  const k3 = buildTaskIdempotencyKey('oc_1', 'om_1', 'case_99');
+  assert.equal(k2a, k2b);
+  assert.notEqual(k2a, k3);
+
+  const uatQueue = createPassthroughUatQueue();
+  const res = await createFeishuTask({
+    larkCli: {
+      async createTask() {
+        return {
+          ok: true,
+          data: { ok: true, data: { error: 'task quota exceeded' } },
+        };
+      },
+    },
+    uatQueue,
+    ownerOpenId: 'ou_owner',
+    caseData: { chatId: 'oc_1', rootMsgId: 'om_1', case_id: 'case_99' },
+    formValues: { summary: '测试任务' },
+  });
+
+  assert.equal(res.ok, false);
+  assert.equal(res.error.message, 'task quota exceeded');
+});
+
+test('LarkCli recovers JSON from noisy stdout with leading/trailing warning or notice lines', async () => {
+  const spawnFn = (bin, args) => {
+    const child = createFakeChild();
+    queueMicrotask(() => {
+      if (args.includes('single-line-noisy')) {
+        child.stdout.write(
+          '[notice] token refreshed silently\n' +
+            '{"ok":true,"data":{"users":[{"open_id":"ou_recovered"}]}}\n' +
+            '[warn] non-json trailing line\n'
+        );
+        child.emit('close', 0, null);
+      } else if (args.includes('multiline-noisy')) {
+        child.stdout.write(
+          'Warning: cache miss\n' +
+            '{\n' +
+            '  "ok": true,\n' +
+            '  "data": {\n' +
+            '    "recovered": 42\n' +
+            '  }\n' +
+            '}\n' +
+            'Notice: done\n'
+        );
+        child.emit('close', 0, null);
+      } else {
+        child.stderr.write('[warn] pre-error\n{"error":"rate limited"}\n');
+        child.emit('close', 1, null);
+      }
+    });
+    return child;
+  };
+
+  const cli = new LarkCli({ binPath: 'lark-cli.exe', spawnFn });
+
+  const singleRes = await cli.exec(['single-line-noisy']);
+  assert.equal(singleRes.ok, true);
+  assert.equal(singleRes.data.data.users[0].open_id, 'ou_recovered');
+
+  const multiRes = await cli.exec(['multiline-noisy']);
+  assert.equal(multiRes.ok, true);
+  assert.equal(multiRes.data.data.recovered, 42);
+
+  const errRes = await cli.exec(['noisy-stderr']);
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.error.message, 'rate limited');
+});
+
+test('enrichIncomingBatch skips mget pre-download when all message resources exceed maxAttachmentBytes', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-agy-oversize-'));
+  try {
+    const smallFile = path.join(dir, 'notes.txt');
+    fs.writeFileSync(smallFile, 'bus voltage ok\n', 'utf8');
+
+    const mgetCalls = [];
+    const mockCli = {
+      async listChatMessages() {
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            data: {
+              messages: [
+                {
+                  message_id: 'om_anchor',
+                  create_time: '2000',
+                  sender: { id: 'ou_1' },
+                  msg_type: 'file',
+                },
+                {
+                  message_id: 'om_backfill_big',
+                  create_time: '1500',
+                  sender: { id: 'ou_1' },
+                  msg_type: 'file',
+                  content: '<file key="fk_bf_big" name="huge.zip"/>',
+                  resources: [
+                    {
+                      message_id: 'om_backfill_big',
+                      key: 'fk_bf_big',
+                      type: 'file',
+                      name: 'huge.zip',
+                      size_bytes: 4096,
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        };
+      },
+      async mgetMessages(opts) {
+        mgetCalls.push(opts);
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            data: {
+              messages: opts.messageIds.map((id) => ({
+                message_id: id,
+                msg_type: 'file',
+                content: '<file key="fk_small" name="notes.txt"/>',
+                resources: [
+                  {
+                    message_id: id,
+                    key: 'fk_small',
+                    type: 'file',
+                    local_path: 'notes.txt',
+                    size_bytes: 128,
+                  },
+                ],
+              })),
+            },
+          },
+        };
+      },
+    };
+
+    const res = await enrichIncomingBatch({
+      batch: [
+        {
+          message_id: 'om_anchor',
+          chat_id: 'oc_grp_oversize',
+          chat_type: 'group',
+          sender_id: 'ou_1',
+          message_type: 'file',
+          create_time: '2000',
+          content: '<file key="fk_big" name="dump.bin"/>',
+          resources: [
+            {
+              message_id: 'om_anchor',
+              key: 'fk_big',
+              type: 'file',
+              name: 'dump.bin',
+              size_bytes: 2048,
+            },
+          ],
+        },
+        {
+          message_id: 'om_small',
+          chat_id: 'oc_grp_oversize',
+          chat_type: 'group',
+          sender_id: 'ou_1',
+          message_type: 'file',
+          create_time: '2100',
+          content: '<file key="fk_small" name="notes.txt"/>',
+          resources: [
+            {
+              message_id: 'om_small',
+              key: 'fk_small',
+              type: 'file',
+              name: 'notes.txt',
+              size_bytes: 128,
+            },
+          ],
+        },
+      ],
+      larkCli: mockCli,
+      resourceDir: dir,
+      maxAttachmentBytes: 1024,
+    });
+
+    assert.equal(mgetCalls.length, 1);
+    assert.deepEqual(mgetCalls[0].messageIds, ['om_small']);
+
+    const dumpPreview = res.attachmentPreviews.find((p) => p.name === 'dump.bin');
+    const hugePreview = res.attachmentPreviews.find((p) => p.name === 'huge.zip');
+    assert.equal(dumpPreview?.status, 'skipped_large');
+    assert.equal(hugePreview?.status, 'skipped_large');
+    assert.ok(
+      res.attachmentPreviews.some((p) => p.name === 'notes.txt' && p.status === 'previewed')
+    );
+    assert.ok(res.warnings.some((w) => w.includes('dump.bin')));
+    assert.ok(res.warnings.some((w) => w.includes('huge.zip')));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('FlagPoller.stop() clears timer and awaits in-flight tick() (bounded by timeout)', async () => {
+  const db = createMockDb();
+  db.setKv('flag_initialized', '1');
+  db.setKv('flag_page_token', 'tok_prev');
+  const uatQueue = createPassthroughUatQueue();
+
+  let resolveListFlags;
+  let tickEntered;
+  const enteredPromise = new Promise((r) => {
+    tickEntered = r;
+  });
+
+  const mockCli = {
+    listFlags() {
+      tickEntered();
+      return new Promise((resolve) => {
+        resolveListFlags = resolve;
+      });
+    },
+  };
+
+  const poller = new FlagPoller({ larkCli: mockCli, uatQueue, db, intervalMs: 60000 });
+  const emitted = [];
+  poller.on('flag_message', (ev) => emitted.push(ev));
+
+  poller.start();
+  await enteredPromise;
+
+  let stopResolved = false;
+  const stopPromise = poller.stop().then(() => {
+    stopResolved = true;
+  });
+
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(stopResolved, false, 'stop() must wait for in-flight tick()');
+
+  resolveListFlags({
+    ok: true,
+    data: {
+      ok: true,
+      data: {
+        flag_items: [{ item_id: 'om_inflight', chat_id: 'oc_1' }],
+        has_more: false,
+        page_token: 'tok_done',
+      },
+    },
+  });
+
+  await stopPromise;
+  assert.equal(stopResolved, true);
+  assert.equal(poller._tickPromise, null);
+  assert.equal(poller._timer, null);
+  assert.equal(emitted.length, 1);
+  assert.equal(db.getKv('flag_page_token'), 'tok_done');
+
+  // Verify bounded timeout when a tick hangs indefinitely
+  const hangingCli = {
+    listFlags() {
+      return new Promise(() => {});
+    },
+  };
+  const hangingPoller = new FlagPoller({
+    larkCli: hangingCli,
+    uatQueue: createPassthroughUatQueue(),
+    db: createMockDb(),
+    intervalMs: 60000,
+  });
+  hangingPoller.start();
+  const t0 = Date.now();
+  await hangingPoller.stop({ timeoutMs: 30 });
+  assert.ok(Date.now() - t0 < 1000, 'stop() must bound wait by timeout');
 });

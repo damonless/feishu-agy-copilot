@@ -16,17 +16,27 @@ const OWNER_ID = 'ou_owner_joey';
 const COLLEAGUE_ID = 'ou_colleague_bob';
 const STRANGER_ID = 'ou_stranger_eve';
 
-function createTempConfigFile(repos) {
+function createTempConfigFile(repos, extraConfig = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-agy-orch-'));
   const filePath = path.join(dir, 'repos.json');
   const payload = {
     ownerOpenId: OWNER_ID,
+    ...(extraConfig.botOpenId ? { botOpenId: extraConfig.botOpenId } : {}),
     appId: 'cli_test_app',
     defaultTasklistGuid: 'tl_default_1',
-    flagPoller: { enabled: true, intervalMs: 60000 },
-    debounce: { textMs: 15, mediaMs: 25, maxWaitMs: 60 },
+    flagPoller: { enabled: true, intervalMs: 60000, ...(extraConfig.flagPoller || {}) },
+    debounce: { textMs: 15, mediaMs: 25, maxWaitMs: 60, ...(extraConfig.debounce || {}) },
     triage: { mode: 'stream', model: 'gemini-3.8-flash-low', timeoutMs: 5000, recycleAfterTurns: 10 },
     codeQa: { model: 'claude-sonnet-5-5-medium', timeoutMs: 5000 },
+    lookup: {
+      pageSize: 25,
+      maxPages: 3,
+      maxMessages: 60,
+      expandStep: 20,
+      maxLookbackDays: 7,
+      maxAttachmentBytes: 15728640,
+      ...(extraConfig.lookup || {}),
+    },
     authCheckIntervalMs: 0,
     repos: repos || [
       { id: 'repo-ups', label: '6-10k-ups-hv-single', path: 'C:\\repos\\ups', hint: 'UPS firmware' },
@@ -39,16 +49,21 @@ function createTempConfigFile(repos) {
 
 function createHarness({
   triageHandler,
+  extractDemandWindowHandler,
   analyzeHandler,
   mgetHandler,
   listChatHandler,
   listFlagsHandler,
+  searchUsersHandler,
+  searchChatsHandler,
+  sendPlainTextHandler,
   authStatusHandler,
   createTaskHandler,
   repos,
+  extraConfig,
   withRealFlagPoller = false,
 } = {}) {
-  const { dir, filePath, config } = createTempConfigFile(repos);
+  const { dir, filePath, config } = createTempConfigFile(repos, extraConfig);
   const db = new CopilotDb(':memory:');
   const uatQueue = new SingleFlightQueue();
   const eventBus = new EventEmitter();
@@ -57,9 +72,11 @@ function createHarness({
 
   const sentCards = [];
   const patchedCards = [];
+  const sentPlainTexts = [];
   const createdTasks = [];
   const clipboardWrites = [];
   const triageCalls = [];
+  const demandWindowCalls = [];
   const analyzeCalls = [];
   let cardSeq = 0;
 
@@ -75,6 +92,11 @@ function createHarness({
       assert.equal(validateCard2Schema(card), true, 'Patched card must be valid Card 2.0');
       patchedCards.push({ messageId, card });
       return { ok: true, data: { ok: true } };
+    },
+    async sendPlainText(opts) {
+      sentPlainTexts.push(opts);
+      if (sendPlainTextHandler) return sendPlainTextHandler(opts);
+      return { ok: true, data: { ok: true, data: { message_id: `om_txt_${sentPlainTexts.length}` } } };
     },
     async mgetMessages(opts) {
       if (mgetHandler) return mgetHandler(opts);
@@ -129,6 +151,13 @@ function createHarness({
     },
   };
 
+  if (searchUsersHandler) {
+    larkCli.searchUsers = searchUsersHandler;
+  }
+  if (searchChatsHandler) {
+    larkCli.searchChats = searchChatsHandler;
+  }
+
   const agyRunner = {
     disposed: false,
     async triage(prompt) {
@@ -139,6 +168,29 @@ function createHarness({
         structured: {
           intent: INTENTS.READY_CODE_QA,
           summary: '逆变器 E03 故障排查',
+          missing_info: [],
+          suggested_followup_reply: '',
+          task_draft: { summary: '', description: '', due_iso: '' },
+          confidence: 'HIGH',
+        },
+      };
+    },
+    async extractDemandWindow(prompt) {
+      demandWindowCalls.push(prompt);
+      if (extractDemandWindowHandler) {
+        return extractDemandWindowHandler(prompt, demandWindowCalls.length);
+      }
+      return {
+        conversationId: 'conv_dw_1',
+        structured: {
+          decision: INTENTS.READY_CODE_QA,
+          start_message_id: '',
+          end_message_id: '',
+          time_range_label: '',
+          problem_summary: '测试问题摘要',
+          demand_summary: '测试需求摘要',
+          recommended_repo_ids: ['repo-ups'],
+          recommendation_reason: '匹配 UPS 固件',
           missing_info: [],
           suggested_followup_reply: '',
           task_draft: { summary: '', description: '', due_iso: '' },
@@ -198,9 +250,11 @@ function createHarness({
     orchestrator,
     sentCards,
     patchedCards,
+    sentPlainTexts,
     createdTasks,
     clipboardWrites,
     triageCalls,
+    demandWindowCalls,
     analyzeCalls,
     cleanup,
   };
@@ -782,8 +836,9 @@ test('REANALYZE (with & without repo_id), SWITCH_REPO, IGNORE, and >900-char rep
         assert.equal(repoPath, 'C:\\repos\\ups');
         assert.equal(conversationId, 'conv_qa_1');
       } else if (analyzeCount === 3) {
-        // SWITCH_REPO -> SELECT_REPO repo-wt
+        // SWITCH_REPO -> SELECT_REPO repo-wt must clear agy_conversation_id
         assert.equal(repoPath, 'C:\\repos\\wt');
+        assert.equal(conversationId, undefined);
       }
       return {
         conversationId: `conv_qa_${analyzeCount}`,
@@ -857,7 +912,7 @@ test('REANALYZE (with & without repo_id), SWITCH_REPO, IGNORE, and >900-char rep
     });
     assert.equal(h.analyzeCalls.length, 3);
 
-    // 3. Overflow CONFIRM_COPY_REPLY: empty reply_draft copies full draft; non-empty combines note
+    // 3. Overflow CONFIRM_COPY_REPLY: empty reply_draft copies full draft; terminal COMPLETED blocks replay; non-empty note on fresh case combines note
     await h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
       message_id: h.db.getCase(case1.case_id).inbox_card_msg_id,
@@ -866,9 +921,25 @@ test('REANALYZE (with & without repo_id), SWITCH_REPO, IGNORE, and >900-char rep
     });
     assert.equal(h.clipboardWrites[0], longReply);
 
+    // Replaying CONFIRM_COPY_REPLY on COMPLETED case1 must be ignored (no second clipboard write)
     await h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
       message_id: h.db.getCase(case1.case_id).inbox_card_msg_id,
+      action_name: CARD_ACTIONS.CONFIRM_COPY_REPLY,
+      form_value: JSON.stringify({ reply_draft: 'should not replay' }),
+    });
+    assert.equal(h.clipboardWrites.length, 1);
+
+    const overflowNoteCase = h.db.createCase({
+      state: CASE_STATES.PENDING_REPLY_REVIEW,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_overflow_note_case',
+      inbox_card_msg_id: 'om_card_overflow_note',
+      analysis_json: { external_reply_draft: longReply },
+    });
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: overflowNoteCase.inbox_card_msg_id,
       action_name: CARD_ACTIONS.CONFIRM_COPY_REPLY,
       form_value: JSON.stringify({ reply_draft: '另请附带固件版本号' }),
     });
@@ -1089,5 +1160,1105 @@ test('Edge cases: cards.mjs task form fields, group WAITING_MORE sender isolatio
     assert.equal(h.analyzeCalls.length, 1, 'Double click must not start duplicate analyzeCode');
   } finally {
     await h.cleanup();
+  }
+});
+
+
+test('Startup crash recovery, graceful stop draining, GATE-7 group filter, and backfilledMessageIds seen tracking', async () => {
+  let resolveSlowTriage;
+  const slowTriageGate = new Promise((r) => {
+    resolveSlowTriage = r;
+  });
+  let eventBusStoppedAt = 0;
+  let triageFinishedAt = 0;
+
+  const h = createHarness({
+    listChatHandler: async () => ({
+      ok: true,
+      data: {
+        ok: true,
+        data: {
+          messages: [
+            {
+              message_id: 'om_bf_prev_1',
+              chat_id: 'oc_grp_gate7',
+              sender_id: COLLEAGUE_ID,
+              message_type: 'text',
+              content: '前一条上下文：今天测试样机时发现异常',
+              create_time: '900',
+            },
+            {
+              message_id: 'om_gate7_mention',
+              chat_id: 'oc_grp_gate7',
+              sender_id: COLLEAGUE_ID,
+              message_type: 'text',
+              content: '帮我看下这台逆变器',
+              create_time: '1000',
+            },
+          ],
+        },
+      },
+    }),
+    triageHandler: async () => {
+      await slowTriageGate;
+      triageFinishedAt = Date.now();
+      return {
+        conversationId: 'conv_drain',
+        structured: {
+          intent: INTENTS.READY_CODE_QA,
+          summary: 'GATE-7 验收',
+          missing_info: [],
+          suggested_followup_reply: '',
+          task_draft: { summary: '', description: '', due_iso: '' },
+          confidence: 'HIGH',
+        },
+      };
+    },
+  });
+
+  const origStop = h.eventBus.stop.bind(h.eventBus);
+  h.eventBus.stop = async () => {
+    eventBusStoppedAt = Date.now();
+    await origStop();
+  };
+
+  try {
+    // 1. Seed stale in-flight cases before start()
+    const staleEnrich = h.db.createCase({
+      state: CASE_STATES.ENRICHING,
+      source_msg_id: 'om_stale_1',
+      inbox_card_msg_id: 'om_stale_card_1',
+    });
+    const staleAnalyze = h.db.createCase({
+      state: CASE_STATES.ANALYZING_CODE,
+      source_msg_id: 'om_stale_2',
+    });
+
+    h.orchestrator.start();
+    await sleep(20);
+
+    assert.equal(h.db.getCase(staleEnrich.case_id).state, CASE_STATES.ERROR);
+    assert.equal(h.db.getCase(staleAnalyze.case_id).state, CASE_STATES.ERROR);
+    const recoveryPatch = h.patchedCards.find((p) => p.messageId === 'om_stale_card_1');
+    assert.ok(recoveryPatch, 'Should patch error card for stale case with inbox_card_msg_id');
+    assert.equal(recoveryPatch.card.header.title.content, '服务重启中断');
+
+    // 2. GATE-7: random group chatter without @Joey or mentions is ignored BEFORE markMessageSeen
+    await h.orchestrator.handleMessage({
+      message_id: 'om_grp_noise_1',
+      chat_id: 'oc_grp_gate7',
+      chat_type: 'group',
+      sender_id: COLLEAGUE_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '中午吃什么？',
+      create_time: '800',
+    });
+    assert.equal(h.db.isMessageSeen('om_grp_noise_1'), false);
+
+    // 3. GATE-7: group message with mentions array (even without literal @Joey text) is accepted
+    h.eventBus.emit('message', {
+      message_id: 'om_gate7_mention',
+      chat_id: 'oc_grp_gate7',
+      chat_type: 'group',
+      sender_id: COLLEAGUE_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '帮我看下这台逆变器',
+      mentions: [{ id: { open_id: 'ou_bot_joey' }, name: 'Joey' }],
+      create_time: '1000',
+    });
+
+    await sleep(35);
+    assert.equal(h.triageCalls.length, 1);
+
+    // 4. stop() waits for in-flight triage task before closing eventBus, agyRunner, and db
+    const stopPromise = h.orchestrator.stop();
+    await sleep(25);
+    assert.equal(eventBusStoppedAt, 0, 'stop() must drain in-flight tasks before stopping eventBus');
+
+    resolveSlowTriage();
+    await stopPromise;
+
+    assert.ok(triageFinishedAt > 0);
+    assert.ok(eventBusStoppedAt >= triageFinishedAt);
+  } finally {
+    // Re-create closed db only for cleanup dir removal
+    await h.cleanup();
+  }
+});
+
+test('Backfilled message IDs marked seen and Terminal state replay guard blocks all side effects', async () => {
+  const h = createHarness({
+    listChatHandler: async () => ({
+      ok: true,
+      data: {
+        ok: true,
+        data: {
+          messages: [
+            {
+              message_id: 'om_bf_seen_check',
+              chat_id: 'oc_grp_bf',
+              sender_id: COLLEAGUE_ID,
+              message_type: 'text',
+              content: '前情提要',
+              create_time: '950',
+            },
+            {
+              message_id: 'om_bf_anchor',
+              chat_id: 'oc_grp_bf',
+              sender_id: COLLEAGUE_ID,
+              message_type: 'text',
+              content: '@Joey 看下这个问题',
+              create_time: '1000',
+            },
+          ],
+        },
+      },
+    }),
+  });
+
+  try {
+    h.orchestrator.start();
+    h.eventBus.emit('message', {
+      message_id: 'om_bf_anchor',
+      chat_id: 'oc_grp_bf',
+      chat_type: 'group',
+      sender_id: COLLEAGUE_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '@Joey 看下这个问题',
+      create_time: '1000',
+    });
+    await sleep(60);
+
+    assert.equal(h.db.isMessageSeen('om_bf_seen_check'), true, 'Backfilled message ID must be marked seen');
+
+    const completedCase = h.db.createCase({
+      state: CASE_STATES.COMPLETED,
+      repo_id: 'repo-ups',
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_term_1',
+      triage_json: {
+        suggested_followup_reply: '不应重复复制的追问',
+        task_draft: { summary: '不应重复创建的任务', description: 'desc', due_iso: '2026-12-01' },
+      },
+      analysis_json: { external_reply_draft: '不应重复复制的回复' },
+      payload: { recommendedRepoId: 'repo-ups', enriched: { combinedText: 'x' } },
+    });
+
+    const ignoredCase = h.db.createCase({
+      state: CASE_STATES.IGNORED,
+      repo_id: 'repo-ups',
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_term_2',
+    });
+
+    for (const action of [
+      CARD_ACTIONS.CONFIRM_CREATE_TASK,
+      CARD_ACTIONS.CONFIRM_COPY_REPLY,
+      CARD_ACTIONS.COPY_FOLLOWUP,
+      CARD_ACTIONS.REANALYZE,
+      CARD_ACTIONS.SELECT_REPO,
+      CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+    ]) {
+      await h.orchestrator.handleCardAction({
+        operator_id: OWNER_ID,
+        action_value: JSON.stringify({ action, caseId: completedCase.case_id, repoId: 'repo-ups' }),
+      });
+      await h.orchestrator.handleCardAction({
+        operator_id: OWNER_ID,
+        action_value: JSON.stringify({ action, caseId: ignoredCase.case_id, repoId: 'repo-ups' }),
+      });
+    }
+
+    assert.equal(h.createdTasks.length, 0);
+    assert.equal(h.clipboardWrites.length, 0);
+    assert.equal(h.analyzeCalls.length, 0);
+    assert.equal(h.db.getCase(completedCase.case_id).state, CASE_STATES.COMPLETED);
+    assert.equal(h.db.getCase(ignoredCase.case_id).state, CASE_STATES.IGNORED);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('DM Lookup Main Flow: elastic NEED_MORE_HISTORY -> PENDING_APPROVAL -> APPROVE_RECOMMENDED_REPO -> CONFIRM_COPY_REPLY + mobile plain text', async () => {
+  const nowMs = Date.now();
+  let dwCalls = 0;
+
+  const h = createHarness({
+    searchUsersHandler: async ({ query }) => {
+      assert.equal(query, '张三');
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          data: {
+            users: [
+              {
+                open_id: 'ou_zhangsan',
+                name: '张三',
+                p2p_chat_id: 'oc_p2p_zhangsan',
+              },
+            ],
+          },
+        },
+      };
+    },
+    listChatHandler: async ({ chatId, pageToken }) => {
+      assert.equal(chatId, 'oc_p2p_zhangsan');
+      if (!pageToken) {
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            data: {
+              messages: [
+                {
+                  message_id: 'om_zs_3',
+                  sender_id: 'ou_zhangsan',
+                  sender_name: '张三',
+                  message_type: 'text',
+                  content: '对的，就是刚才那个 E03 故障',
+                  create_time: String(nowMs - 60000),
+                },
+                {
+                  message_id: 'om_zs_2',
+                  sender_id: OWNER_ID,
+                  sender_name: 'Joey',
+                  message_type: 'text',
+                  content: '具体是什么机型？',
+                  create_time: String(nowMs - 120000),
+                },
+              ],
+              has_more: true,
+              page_token: 'pt_zs_page_2',
+            },
+          },
+        };
+      }
+      if (pageToken === 'pt_zs_page_2') {
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            data: {
+              messages: [
+                {
+                  message_id: 'om_zs_1',
+                  sender_id: 'ou_zhangsan',
+                  sender_name: '张三',
+                  message_type: 'text',
+                  content: '6-10k UPS 机器在满载切换时偶尔报 E03',
+                  create_time: String(nowMs - 180000),
+                },
+              ],
+              has_more: true,
+              page_token: 'pt_zs_page_3',
+            },
+          },
+        };
+      }
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          data: {
+            messages: [
+              {
+                message_id: 'om_zs_0',
+                sender_id: 'ou_zhangsan',
+                sender_name: '张三',
+                message_type: 'text',
+                content: '更早之前的历史寒暄',
+                create_time: String(nowMs - 300000),
+              },
+            ],
+            has_more: false,
+            page_token: '',
+          },
+        },
+      };
+    },
+    extractDemandWindowHandler: async (prompt) => {
+      dwCalls += 1;
+      if (dwCalls === 1) {
+        assert.ok(prompt.includes('[id:om_zs_3]'));
+        return {
+          conversationId: 'conv_dw_1',
+          structured: {
+            decision: INTENTS.NEED_MORE_HISTORY,
+            start_message_id: 'om_zs_2',
+            end_message_id: 'om_zs_3',
+            time_range_label: '',
+            problem_summary: '',
+            demand_summary: '',
+            recommended_repo_ids: [],
+            recommendation_reason: '',
+            missing_info: [],
+            suggested_followup_reply: '',
+            task_draft: { summary: '', description: '', due_iso: '' },
+            confidence: 'LOW',
+          },
+        };
+      }
+      assert.ok(prompt.includes('[id:om_zs_1]'));
+      return {
+        conversationId: `conv_dw_${dwCalls}`,
+        structured: {
+          decision: INTENTS.READY_CODE_QA,
+          start_message_id: 'om_zs_1',
+          end_message_id: 'om_zs_3',
+          time_range_label: '刚刚 ~ 3分钟前',
+          problem_summary: '6-10k UPS 满载切换偶发 E03 故障',
+          demand_summary: '排查 E03 触发阈值与采样滤波条件',
+          recommended_repo_ids: ['repo-ups', 'repo-wt'],
+          recommendation_reason: '明确提到 6-10k UPS 机型',
+          missing_info: [],
+          suggested_followup_reply: '',
+          task_draft: { summary: '', description: '', due_iso: '' },
+          confidence: 'HIGH',
+        },
+      };
+    },
+    analyzeHandler: async ({ repoPath, prompt }) => {
+      assert.equal(repoPath, 'C:\\repos\\ups');
+      assert.ok(prompt.includes('Owner focus hint:\nE03报错'));
+      assert.ok(prompt.includes('Owner notes:\n重点检查继电器切换时序'));
+      assert.equal(
+        prompt.includes('Owner notes:\nE03报错'),
+        false,
+        'focusHint must not be duplicated into Owner notes'
+      );
+      return {
+        conversationId: 'conv_qa_lookup_1',
+        structured: {
+          internal_analysis: '确认 `UPS_6_10K` 分支下母线过压计数为 3 次',
+          evidence_files: ['src/protect.c:100-140'],
+          external_reply_draft: '张工你好，代码核查是满载切换瞬间母线电压波动触发 3 次连续过压保护。',
+          needs_more_info: false,
+          followup_questions: [],
+          confidence: 'HIGH',
+          checked_macros: ['UPS_6_10K', 'USE_RELAY_FAST_SWITCH'],
+        },
+      };
+    },
+  });
+
+  try {
+    h.orchestrator.start();
+
+    await h.orchestrator.handleMessage({
+      message_id: 'om_dm_lookup_1',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '张三 E03报错',
+      create_time: String(nowMs),
+    });
+
+    assert.equal(dwCalls, 2, 'Should elastically fetch page 2 when NEED_MORE_HISTORY is returned');
+    const c1 = h.db.listRecentCases(5)[0];
+    assert.equal(c1.state, CASE_STATES.PENDING_APPROVAL);
+    assert.equal(c1.payload.recommendedRepoId, 'repo-ups');
+
+    const approvalPatch = h.patchedCards.find(
+      (p) => p.card.header.title.content === '聊天诉求已提取 · 请确认仓库'
+    );
+    assert.ok(approvalPatch, 'Should show buildDemandApprovalCard');
+    assert.ok(JSON.stringify(approvalPatch.card).includes('6-10k-ups-hv-single'));
+
+    // Test LOAD_MORE_HISTORY reuses cached timeline + fetches page 3
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({ action: CARD_ACTIONS.LOAD_MORE_HISTORY, caseId: c1.case_id }),
+    });
+    assert.equal(dwCalls, 3);
+    assert.equal(h.db.getCase(c1.case_id).payload.lookupTimeline.length, 4);
+
+    // Approve recommended repo via form submit with extra_guidance
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: c1.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({ extra_guidance: '重点检查继电器切换时序' }),
+    });
+
+    assert.equal(h.analyzeCalls.length, 1);
+    assert.equal(h.db.getCase(c1.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
+    const reviewPatch = h.patchedCards.at(-1);
+    assert.ok(JSON.stringify(reviewPatch.card).includes('UPS_6_10K'));
+    assert.ok(JSON.stringify(reviewPatch.card).includes('HIGH'));
+
+    // Confirm copy reply -> clipboard + mobile plain text copy
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: c1.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.CONFIRM_COPY_REPLY,
+      form_value: JSON.stringify({ reply_draft: '' }),
+    });
+    assert.equal(h.clipboardWrites.length, 1);
+    assert.equal(h.sentPlainTexts.length, 1);
+    assert.equal(h.sentPlainTexts[0].userId, OWNER_ID);
+    assert.ok(h.sentPlainTexts[0].text.includes('满载切换瞬间母线电压波动'));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('DM Lookup Ambiguous -> PICK_LOOKUP_TARGET -> CONVERT_TO_CODE_QA / CONVERT_TO_TASK, date normalization, RECHECK_AUTH, and Flag Debounce Clustering', async () => {
+  const nowMs = Date.now();
+  let taskFailOnce = true;
+
+  const h = createHarness({
+    extraConfig: {
+      flagPoller: { flagDebounceMs: 25 },
+    },
+    searchUsersHandler: async ({ query }) => {
+      if (query === '王') {
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            data: {
+              users: [
+                { open_id: 'ou_w1', name: '王一', p2p_chat_id: 'oc_p2p_w1' },
+                { open_id: 'ou_w2', name: '王二', p2p_chat_id: 'oc_p2p_w2' },
+              ],
+            },
+          },
+        };
+      }
+      if (query === '无私聊') {
+        return {
+          ok: true,
+          data: { ok: true, data: { users: [{ open_id: 'ou_nop2p', name: '无私聊' }] } },
+        };
+      }
+      return { ok: true, data: { ok: true, data: { users: [] } } };
+    },
+    searchChatsHandler: async () => ({
+      ok: true,
+      data: { ok: true, data: { items: [] } },
+    }),
+    listChatHandler: async ({ chatId }) => ({
+      ok: true,
+      data: {
+        ok: true,
+        data: {
+          messages: [
+            {
+              message_id: `om_msg_${chatId}`,
+              sender_id: 'ou_w2',
+              sender_name: '王二',
+              message_type: 'text',
+              content: '周五前把测试报告整理给我',
+              create_time: String(nowMs - 30000),
+            },
+          ],
+          has_more: false,
+          page_token: '',
+        },
+      },
+    }),
+    extractDemandWindowHandler: async () => ({
+      conversationId: 'conv_dw_task',
+      structured: {
+        decision: INTENTS.READY_TASK,
+        start_message_id: 'om_msg_oc_p2p_w2',
+        end_message_id: 'om_msg_oc_p2p_w2',
+        time_range_label: '刚刚',
+        problem_summary: '王二请求整理测试报告',
+        demand_summary: '周五前整理测试报告',
+        recommended_repo_ids: [],
+        recommendation_reason: '',
+        missing_info: [],
+        suggested_followup_reply: '',
+        task_draft: {
+          summary: '整理测试报告',
+          description: '发送测试报告给王二',
+          due_iso: '2026-12-01',
+        },
+        confidence: 'HIGH',
+      },
+    }),
+    createTaskHandler: async (opts) => {
+      if (taskFailOnce) {
+        taskFailOnce = false;
+        return {
+          ok: true,
+          data: { ok: true, data: { error: { message: 'tasklist permission denied' } } },
+        };
+      }
+      return {
+        ok: true,
+        data: { ok: true, data: { task: { guid: 'task_norm_1', summary: opts.summary } } },
+      };
+    },
+  });
+
+  try {
+    h.orchestrator.start();
+
+    // 1. Ambiguous lookup -> PENDING_TARGET_PICK -> PICK_LOOKUP_TARGET -> READY_TASK -> CONVERT_TO_CODE_QA -> CONVERT_TO_TASK
+    await h.orchestrator.handleMessage({
+      message_id: 'om_ambig_1',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '王',
+    });
+
+    const ambigCase = h.db.listRecentCases(5)[0];
+    assert.equal(ambigCase.state, CASE_STATES.PENDING_TARGET_PICK);
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.PICK_LOOKUP_TARGET,
+        caseId: ambigCase.case_id,
+        candidateIndex: 1,
+      }),
+    });
+    assert.equal(h.db.getCase(ambigCase.case_id).state, CASE_STATES.PENDING_TASK_CONFIRM);
+
+    // Convert task -> code QA -> back to task
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.CONVERT_TO_CODE_QA,
+        caseId: ambigCase.case_id,
+      }),
+    });
+    assert.equal(h.db.getCase(ambigCase.case_id).state, CASE_STATES.PENDING_REPO_SELECT);
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.CONVERT_TO_TASK,
+        caseId: ambigCase.case_id,
+      }),
+    });
+    assert.equal(h.db.getCase(ambigCase.case_id).state, CASE_STATES.PENDING_TASK_CONFIRM);
+
+    // 2. Task creation checks nested data.data.error and normalizes Card 2.0 'YYYY-MM-DD +0800' due date
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: h.db.getCase(ambigCase.case_id).inbox_card_msg_id,
+      action_name: CARD_ACTIONS.CONFIRM_CREATE_TASK,
+      form_value: JSON.stringify({
+        summary: '整理测试报告',
+        description: '详细说明',
+        due: '2026-12-10 +0800',
+      }),
+    });
+    assert.equal(h.createdTasks[0].due, '2026-12-10');
+    assert.equal(h.db.getCase(ambigCase.case_id).state, CASE_STATES.ERROR);
+
+    // 3. not_found and no_p2p lookup outcomes
+    await h.orchestrator.handleMessage({
+      message_id: 'om_nop2p_1',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '无私聊',
+    });
+    await h.orchestrator.handleMessage({
+      message_id: 'om_notfound_1',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '不存在的人',
+    });
+    const recentAfterLookup = h.db.listRecentCases(5);
+    assert.equal(recentAfterLookup[0].state, CASE_STATES.IGNORED);
+    assert.equal(recentAfterLookup[1].state, CASE_STATES.IGNORED);
+
+    // 4. Standalone RECHECK_AUTH card action without caseId works
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: 'om_standalone_auth_card',
+      action_value: JSON.stringify({ action: CARD_ACTIONS.RECHECK_AUTH }),
+    });
+    const authCard = h.sentCards.find((c) => c.card.header.title.content === '飞书鉴权状态');
+    assert.ok(authCard, 'RECHECK_AUTH should send auth status card without requiring a caseId');
+
+    // 5. Flag Debounce Clustering merges adjacent flags from same chat + sender into 1 case
+    await h.orchestrator.handleFlagMessage({
+      message_id: 'om_flag_cluster_1',
+      chat_id: 'oc_flag_cluster',
+      sender_id: COLLEAGUE_ID,
+      message_type: 'text',
+      content: '请看这个报警表格',
+    });
+    await h.orchestrator.handleFlagMessage({
+      message_id: 'om_flag_cluster_2',
+      chat_id: 'oc_flag_cluster',
+      sender_id: COLLEAGUE_ID,
+      message_type: 'file',
+      content: 'fault_table.xlsx',
+      resources: [],
+    });
+
+    await sleep(60);
+    const clusteredCases = h.db
+      .listRecentCases(10)
+      .filter((c) => c.source_chat_id === 'oc_flag_cluster');
+    assert.equal(clusteredCases.length, 1, 'Adjacent flagged messages from same chat+sender must cluster');
+    assert.equal(clusteredCases[0].payload.messages.length, 2);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('Fixes P1/P2: auth needs_refresh, REANALYZE failed lookup/LOAD_MORE_HISTORY, allTimeline #61..#75, @Bob group gate, >900 task desc merge, focusHint dedup', async () => {
+  const nowMs = Date.now();
+
+  // 1. checkAuthStatus: needs_refresh with valid refreshExpiresAt is OK without alerting;
+  //    needs_refresh with expiring refreshExpiresAt still alerts
+  {
+    let mode = 'needs_refresh_ok';
+    const h = createHarness({
+      authStatusHandler: async () => {
+        if (mode === 'needs_refresh_ok') {
+          return {
+            ok: true,
+            data: {
+              identities: {
+                bot: { available: true, verified: true, status: 'ready', appName: 'Joey' },
+                user: {
+                  available: true,
+                  verified: true,
+                  status: 'ready',
+                  tokenStatus: 'needs_refresh',
+                  refreshExpiresAt: new Date(Date.now() + 5 * 24 * 3600 * 1000).toISOString(),
+                },
+              },
+            },
+          };
+        }
+        return {
+          ok: true,
+          data: {
+            identities: {
+              bot: { available: true, verified: true, status: 'ready', appName: 'Joey' },
+              user: {
+                available: true,
+                verified: true,
+                status: 'ready',
+                tokenStatus: 'needs_refresh',
+                refreshExpiresAt: new Date(Date.now() + 2 * 3600 * 1000).toISOString(),
+              },
+            },
+          },
+        };
+      },
+    });
+    try {
+      const okCheck = await h.orchestrator.checkAuthStatus({ alertOnFailure: true });
+      assert.equal(okCheck.ok, true);
+      assert.equal(okCheck.reason, '');
+      assert.equal(h.sentCards.length, 0, 'needs_refresh with valid refreshExpiresAt must not alert');
+
+      mode = 'needs_refresh_expiring';
+      const warnCheck = await h.orchestrator.checkAuthStatus({ alertOnFailure: true });
+      assert.equal(warnCheck.ok, false);
+      assert.equal(h.sentCards.length, 1, 'Expiring refreshExpiresAt must still alert');
+    } finally {
+      await h.cleanup();
+    }
+  }
+
+  // 2. REANALYZE retries failed resolveLookupTarget AND failed LOAD_MORE_HISTORY
+  {
+    let searchFailOnce = true;
+    let page3FailOnce = true;
+    const h = createHarness({
+      searchUsersHandler: async () => {
+        if (searchFailOnce) {
+          searchFailOnce = false;
+          return { ok: false, error: { message: 'transient search timeout' } };
+        }
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            data: {
+              users: [{ open_id: 'ou_lisi', name: '李四', p2p_chat_id: 'oc_p2p_lisi' }],
+            },
+          },
+        };
+      },
+      listChatHandler: async ({ pageToken }) => {
+        if (!pageToken) {
+          return {
+            ok: true,
+            data: {
+              ok: true,
+              data: {
+                messages: [
+                  {
+                    message_id: 'om_ls_1',
+                    sender_id: 'ou_lisi',
+                    sender_name: '李四',
+                    message_type: 'text',
+                    content: 'CAN 帧丢包怎么排查',
+                    create_time: String(nowMs - 60000),
+                  },
+                ],
+                has_more: true,
+                page_token: 'pt_ls_2',
+              },
+            },
+          };
+        }
+        if (pageToken === 'pt_ls_2' && page3FailOnce) {
+          page3FailOnce = false;
+          return { ok: false, error: { message: 'transient history fetch failure' } };
+        }
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            data: {
+              messages: [
+                {
+                  message_id: 'om_ls_0',
+                  sender_id: 'ou_lisi',
+                  sender_name: '李四',
+                  message_type: 'text',
+                  content: '更早的 CAN 波特率配置说明',
+                  create_time: String(nowMs - 120000),
+                },
+              ],
+              has_more: false,
+              page_token: '',
+            },
+          },
+        };
+      },
+    });
+
+    try {
+      h.orchestrator.start();
+      await h.orchestrator.handleMessage({
+        message_id: 'om_lookup_retry_1',
+        chat_id: 'oc_dm_owner',
+        chat_type: 'p2p',
+        sender_id: OWNER_ID,
+        sender_type: 'user',
+        message_type: 'text',
+        content: '李四 CAN丢包',
+        create_time: String(nowMs),
+      });
+
+      const failedLookupCase = h.db.listRecentCases(5)[0];
+      assert.equal(failedLookupCase.state, CASE_STATES.ERROR);
+      assert.equal(failedLookupCase.payload.lookupTarget, undefined);
+
+      // REANALYZE recovers from resolveLookupTarget failure
+      await h.orchestrator.handleCardAction({
+        operator_id: OWNER_ID,
+        action_value: JSON.stringify({
+          action: CARD_ACTIONS.REANALYZE,
+          caseId: failedLookupCase.case_id,
+        }),
+      });
+      const recovered1 = h.db.getCase(failedLookupCase.case_id);
+      assert.equal(recovered1.state, CASE_STATES.PENDING_APPROVAL);
+      assert.equal(recovered1.payload.lookupTarget.chatId, 'oc_p2p_lisi');
+      assert.ok(recovered1.payload.demand, 'Demand must be populated');
+
+      // LOAD_MORE_HISTORY fails on page 2 -> ERROR -> REANALYZE recovers even though payload.demand already exists
+      await h.orchestrator.handleCardAction({
+        operator_id: OWNER_ID,
+        action_value: JSON.stringify({
+          action: CARD_ACTIONS.LOAD_MORE_HISTORY,
+          caseId: failedLookupCase.case_id,
+        }),
+      });
+      assert.equal(h.db.getCase(failedLookupCase.case_id).state, CASE_STATES.ERROR);
+
+      await h.orchestrator.handleCardAction({
+        operator_id: OWNER_ID,
+        action_value: JSON.stringify({
+          action: CARD_ACTIONS.REANALYZE,
+          caseId: failedLookupCase.case_id,
+        }),
+      });
+      assert.equal(h.db.getCase(failedLookupCase.case_id).state, CASE_STATES.PENDING_APPROVAL);
+    } finally {
+      await h.cleanup();
+    }
+  }
+
+  // 3. allTimeline preserves msgs #61..#75 across Page 3 -> LOAD_MORE_HISTORY (no truncation gap)
+  {
+    const makePage = (startNum, count, nextToken) => ({
+      ok: true,
+      data: {
+        ok: true,
+        data: {
+          messages: Array.from({ length: count }, (_, idx) => {
+            const num = startNum + idx;
+            return {
+              message_id: `om_seq_${num}`,
+              sender_id: 'ou_wangwu',
+              sender_name: '王五',
+              message_type: 'text',
+              content: `消息编号_${num}`,
+              create_time: String(nowMs - num * 1000),
+            };
+          }),
+          has_more: Boolean(nextToken),
+          page_token: nextToken,
+        },
+      },
+    });
+
+    let dwTurn = 0;
+    const h = createHarness({
+      searchUsersHandler: async () => ({
+        ok: true,
+        data: {
+          ok: true,
+          data: {
+            users: [{ open_id: 'ou_wangwu', name: '王五', p2p_chat_id: 'oc_p2p_wangwu' }],
+          },
+        },
+      }),
+      listChatHandler: async ({ pageToken }) => {
+        if (!pageToken) return makePage(1, 25, 'pt_2');
+        if (pageToken === 'pt_2') return makePage(26, 25, 'pt_3');
+        if (pageToken === 'pt_3') return makePage(51, 25, 'pt_4');
+        if (pageToken === 'pt_4') return makePage(76, 25, '');
+        return makePage(101, 0, '');
+      },
+      extractDemandWindowHandler: async (prompt) => {
+        dwTurn += 1;
+        if (dwTurn <= 2) {
+          return {
+            conversationId: `conv_seq_${dwTurn}`,
+            structured: {
+              decision: INTENTS.NEED_MORE_HISTORY,
+              start_message_id: '',
+              end_message_id: '',
+              time_range_label: '',
+              problem_summary: '',
+              demand_summary: '',
+              recommended_repo_ids: [],
+              recommendation_reason: '',
+              missing_info: [],
+              suggested_followup_reply: '',
+              task_draft: { summary: '', description: '', due_iso: '' },
+              confidence: 'LOW',
+            },
+          };
+        }
+        return {
+          conversationId: `conv_seq_${dwTurn}`,
+          structured: {
+            decision: INTENTS.READY_CODE_QA,
+            start_message_id: 'om_seq_1',
+            end_message_id: 'om_seq_2',
+            time_range_label: '刚刚',
+            problem_summary: '连续消息窗口',
+            demand_summary: '测试 61-75 不丢失',
+            recommended_repo_ids: ['repo-ups'],
+            recommendation_reason: '匹配',
+            missing_info: [],
+            suggested_followup_reply: '',
+            task_draft: { summary: '', description: '', due_iso: '' },
+            confidence: 'HIGH',
+          },
+        };
+      },
+    });
+
+    try {
+      h.orchestrator.start();
+      await h.orchestrator.handleMessage({
+        message_id: 'om_lookup_seq_1',
+        chat_id: 'oc_dm_owner',
+        chat_type: 'p2p',
+        sender_id: OWNER_ID,
+        sender_type: 'user',
+        message_type: 'text',
+        content: '王五',
+        create_time: String(nowMs),
+      });
+
+      const c = h.db.listRecentCases(5)[0];
+      assert.equal(c.payload.lookupTimeline.length, 75, 'Page 1-3 must preserve all 75 messages');
+
+      await h.orchestrator.handleCardAction({
+        operator_id: OWNER_ID,
+        action_value: JSON.stringify({
+          action: CARD_ACTIONS.LOAD_MORE_HISTORY,
+          caseId: c.case_id,
+        }),
+      });
+
+      const afterMore = h.db.getCase(c.case_id);
+      assert.equal(afterMore.payload.lookupTimeline.length, 100);
+      const lastPrompt = h.demandWindowCalls.at(-1);
+      assert.ok(lastPrompt.includes('消息编号_61'), 'Message #61 must not be dropped');
+      assert.ok(lastPrompt.includes('消息编号_75'), 'Message #75 must not be dropped');
+      assert.ok(lastPrompt.includes('消息编号_76'), 'Message #76 from page 4 must be included');
+      assert.ok(lastPrompt.includes('消息编号_80'), 'Message #80 within targetMaxMessages must be included');
+    } finally {
+      await h.cleanup();
+    }
+  }
+
+  // 4. Group gate ignores @Bob (without @Joey) & accepts configured botOpenId;
+  //    CONFIRM_CREATE_TASK >900-char description merges supplemental note;
+  //    buildCodeQaPrompt does not duplicate focusHint when ownerNotes is empty
+  {
+    const longTaskDesc = '长任务描述正文：请逐项核对继电器保护定值。'.repeat(50);
+    assert.ok(longTaskDesc.length > 900);
+
+    const h = createHarness({
+      extraConfig: { botOpenId: 'ou_bot_joey_exact' },
+      searchUsersHandler: async () => ({
+        ok: true,
+        data: {
+          ok: true,
+          data: { users: [{ open_id: 'ou_zhao', name: '赵六', p2p_chat_id: 'oc_p2p_zhao' }] },
+        },
+      }),
+      listChatHandler: async () => ({
+        ok: true,
+        data: {
+          ok: true,
+          data: {
+            messages: [
+              {
+                message_id: 'om_zhao_1',
+                sender_id: 'ou_zhao',
+                sender_name: '赵六',
+                message_type: 'text',
+                content: '母线欠压告警排查',
+                create_time: String(nowMs - 30000),
+              },
+            ],
+            has_more: false,
+            page_token: '',
+          },
+        },
+      }),
+      analyzeHandler: async ({ prompt }) => {
+        const matches = prompt.match(/母线欠压/g) || [];
+        assert.equal(matches.length, 1, 'focusHint must appear only once in buildCodeQaPrompt');
+        return {
+          conversationId: 'conv_zhao_qa',
+          structured: {
+            internal_analysis: '分析完成',
+            evidence_files: [],
+            external_reply_draft: '已排查完成',
+            needs_more_info: false,
+            followup_questions: [],
+          },
+        };
+      },
+    });
+
+    try {
+      h.orchestrator.start();
+
+      // Mentioning @Bob must be ignored
+      await h.orchestrator.handleMessage({
+        message_id: 'om_grp_at_bob',
+        chat_id: 'oc_grp_mentions',
+        chat_type: 'group',
+        sender_id: COLLEAGUE_ID,
+        sender_type: 'user',
+        message_type: 'text',
+        content: '@_user_1 帮我确认一下这个参数',
+        mentions: [{ id: { open_id: 'ou_colleague_bob' }, name: 'Bob', key: '@_user_1' }],
+        create_time: String(nowMs),
+      });
+      await sleep(50);
+      assert.equal(h.db.isMessageSeen('om_grp_at_bob'), false);
+      assert.equal(h.triageCalls.length, 0);
+
+      // Mentioning configured botOpenId (even without literal @Joey text) is accepted
+      await h.orchestrator.handleMessage({
+        message_id: 'om_grp_at_bot_id',
+        chat_id: 'oc_grp_mentions',
+        chat_type: 'group',
+        sender_id: COLLEAGUE_ID,
+        sender_type: 'user',
+        message_type: 'text',
+        content: '@_user_1 看下这台机器',
+        mentions: [{ id: { open_id: 'ou_bot_joey_exact' }, name: 'CopilotBot', key: '@_user_1' }],
+        create_time: String(nowMs + 1000),
+      });
+      await sleep(50);
+      assert.equal(h.db.isMessageSeen('om_grp_at_bot_id'), true);
+      assert.equal(h.triageCalls.length, 1);
+
+      // CONFIRM_CREATE_TASK >900-char description merges supplemental note
+      const overflowTaskCase = h.db.createCase({
+        state: CASE_STATES.PENDING_TASK_CONFIRM,
+        source_chat_id: 'oc_dm_owner',
+        source_msg_id: 'om_overflow_task_merge',
+        inbox_card_msg_id: 'om_card_overflow_task_merge',
+        triage_json: {
+          intent: INTENTS.READY_TASK,
+          task_draft: {
+            summary: '核对保护定值',
+            description: longTaskDesc,
+            due_iso: '2026-12-12',
+          },
+        },
+      });
+
+      await h.orchestrator.handleCardAction({
+        operator_id: OWNER_ID,
+        message_id: overflowTaskCase.inbox_card_msg_id,
+        action_name: CARD_ACTIONS.CONFIRM_CREATE_TASK,
+        form_value: JSON.stringify({
+          summary: '核对保护定值',
+          description: '优先级高，周五前完成',
+          due: '2026-12-12',
+        }),
+      });
+      assert.equal(h.createdTasks.length, 1);
+      assert.equal(
+        h.createdTasks[0].description,
+        `${longTaskDesc}\n\n补充说明：优先级高，周五前完成`
+      );
+
+      // Lookup with focusHint and empty ownerNotes does not duplicate focusHint in buildCodeQaPrompt
+      await h.orchestrator.handleMessage({
+        message_id: 'om_lookup_dedup',
+        chat_id: 'oc_dm_owner',
+        chat_type: 'p2p',
+        sender_id: OWNER_ID,
+        sender_type: 'user',
+        message_type: 'text',
+        content: '赵六 母线欠压',
+        create_time: String(nowMs + 2000),
+      });
+      const zhaoCase = h.db.listRecentCases(5).find((x) => x.source_msg_id === 'om_lookup_dedup');
+      await h.orchestrator.handleCardAction({
+        operator_id: OWNER_ID,
+        message_id: zhaoCase.inbox_card_msg_id,
+        action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+        form_value: JSON.stringify({ extra_guidance: '' }),
+      });
+      assert.equal(h.analyzeCalls.length, 1);
+    } finally {
+      await h.cleanup();
+    }
   }
 });

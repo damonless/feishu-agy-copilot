@@ -1,11 +1,20 @@
 import { createHash } from 'node:crypto';
 
-export function buildTaskIdempotencyKey(chatId, rootMsgId) {
+export function buildTaskIdempotencyKey(chatId, rootMsgId, caseId = '') {
+  const raw = caseId
+    ? `${String(chatId ?? '')}:${String(rootMsgId ?? '')}:${String(caseId)}`
+    : `${String(chatId ?? '')}:${String(rootMsgId ?? '')}`;
   const digest = createHash('sha256')
-    .update(`${String(chatId ?? '')}:${String(rootMsgId ?? '')}`)
+    .update(raw)
     .digest('hex')
     .slice(0, 32);
   return `feishu-agy-${digest}`;
+}
+
+function hasNonEmptyError(errVal) {
+  if (typeof errVal === 'string') return errVal.trim().length > 0;
+  if (errVal && typeof errVal === 'object') return Object.keys(errVal).length > 0;
+  return Boolean(errVal);
 }
 
 export async function createFeishuTask({
@@ -38,9 +47,10 @@ export async function createFeishuTask({
 
   const chatId = caseData?.chatId ?? caseData?.source_chat_id;
   const rootMsgId = caseData?.rootMsgId ?? caseData?.source_msg_id;
+  const caseId = caseData?.case_id ?? caseData?.caseId ?? '';
   const sourceAppLink = caseData?.sourceAppLink ?? caseData?.source_app_link;
 
-  const idempotencyKey = buildTaskIdempotencyKey(chatId, rootMsgId);
+  const idempotencyKey = buildTaskIdempotencyKey(chatId, rootMsgId, caseId);
 
   const data = sourceAppLink
     ? {
@@ -54,7 +64,7 @@ export async function createFeishuTask({
       }
     : undefined;
 
-  return uatQueue.run(() =>
+  const res = await uatQueue.run(() =>
     larkCli.createTask({
       assignee: ownerOpenId,
       summary,
@@ -65,4 +75,18 @@ export async function createFeishuTask({
       data,
     })
   );
+
+  const nestedError = res?.data?.data?.error;
+  if (res && hasNonEmptyError(nestedError)) {
+    return {
+      ...res,
+      ok: false,
+      error:
+        typeof nestedError === 'string'
+          ? { type: 'cli_error', message: nestedError }
+          : nestedError,
+    };
+  }
+
+  return res;
 }

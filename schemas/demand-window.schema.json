@@ -1,0 +1,101 @@
+{
+  "type": "object",
+  "properties": {
+    "decision": {
+      "type": "string",
+      "enum": [
+        "READY_CODE_QA",
+        "READY_TASK",
+        "NEED_CLARIFICATION",
+        "NEED_MORE_HISTORY",
+        "NO_ACTIVE_DEMAND"
+      ],
+      "description": "Classification decision for the current demand window."
+    },
+    "start_message_id": {
+      "type": "string",
+      "description": "First message_id belonging to the active demand window."
+    },
+    "end_message_id": {
+      "type": "string",
+      "description": "Last message_id belonging to the active demand window."
+    },
+    "time_range_label": {
+      "type": "string",
+      "description": "Human-readable time range label covering the demand window."
+    },
+    "problem_summary": {
+      "type": "string",
+      "description": "Concise summary of the problem or symptom described in the window."
+    },
+    "demand_summary": {
+      "type": "string",
+      "description": "Concise summary of the colleague's core demand or question."
+    },
+    "recommended_repo_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Ordered list of recommended repository IDs."
+    },
+    "recommendation_reason": {
+      "type": "string",
+      "description": "Short justification for the recommended repositories."
+    },
+    "missing_info": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "List of missing logs, hardware info, or reproduction steps."
+    },
+    "suggested_followup_reply": {
+      "type": "string",
+      "description": "Suggested polite follow-up reply to request missing information."
+    },
+    "task_draft": {
+      "type": "object",
+      "properties": {
+        "summary": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "due_iso": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "summary",
+        "description",
+        "due_iso"
+      ],
+      "description": "Draft task details when decision is READY_TASK."
+    },
+    "confidence": {
+      "type": "string",
+      "enum": [
+        "HIGH",
+        "MID",
+        "LOW"
+      ],
+      "description": "Confidence level for the demand window classification."
+    }
+  },
+  "required": [
+    "decision",
+    "start_message_id",
+    "end_message_id",
+    "time_range_label",
+    "problem_summary",
+    "demand_summary",
+    "recommended_repo_ids",
+    "recommendation_reason",
+    "missing_info",
+    "suggested_followup_reply",
+    "task_draft",
+    "confidence"
+  ]
+}

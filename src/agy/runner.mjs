@@ -1,8 +1,14 @@
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { resolveProjectPath } from '../types.mjs';
 import { sanitizeExternalDraft } from './prompts.mjs';
 
 export const DEFAULT_AGY_BIN = 'C:\\Users\\Administrator\\AppData\\Local\\agy\\bin\\agy.exe';
+
+const MAX_STDOUT_BYTES = 2 * 1024 * 1024;
+const MAX_STDERR_TAIL = 16384;
 
 export class DeniedActionsError extends Error {
   constructor(deniedActions) {
@@ -12,6 +18,49 @@ export class DeniedActionsError extends Error {
     super(`agy reported denied_actions (${deniedActions.length}): ${summary}`);
     this.name = 'DeniedActionsError';
     this.deniedActions = deniedActions;
+  }
+}
+
+export class AgyTimeoutError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'AgyTimeoutError';
+    this.isTimeout = true;
+  }
+}
+
+export function killProcessTree(
+  child,
+  { spawnFn = spawn, platform = process.platform, useTaskkill = true } = {}
+) {
+  if (!child) {
+    return;
+  }
+  try {
+    child.kill?.();
+  } catch {
+    // Ignore kill errors
+  }
+
+  const pid = child.pid;
+  if (
+    useTaskkill &&
+    platform === 'win32' &&
+    typeof pid === 'number' &&
+    Number.isInteger(pid) &&
+    pid > 0 &&
+    typeof spawnFn === 'function'
+  ) {
+    try {
+      const killer = spawnFn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        shell: false,
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      killer?.unref?.();
+    } catch {
+      // Ignore taskkill errors
+    }
   }
 }
 
@@ -89,10 +138,12 @@ export function parseResultEnvelope(envelope) {
 
 export class AgyRunner {
   constructor({
-    agyBin = DEFAULT_AGY_BIN,
+    agyBin,
     spawnFn = spawn,
     triageSchemaPath = resolveProjectPath('schemas', 'triage.schema.json'),
+    demandWindowSchemaPath = resolveProjectPath('schemas', 'demand-window.schema.json'),
     codeQaSchemaPath = resolveProjectPath('schemas', 'code-qa.schema.json'),
+    triageCwd,
     triageModel = 'gemini-3.8-flash-low',
     codeQaModel = 'claude-sonnet-5-5-medium',
     triageMode = 'stream',
@@ -100,10 +151,13 @@ export class AgyRunner {
     triageTimeoutMs = 90000,
     codeQaTimeoutMs = 180000,
   } = {}) {
-    this.agyBin = agyBin;
+    this.agyBin = agyBin || process.env.AGY_BIN || DEFAULT_AGY_BIN;
     this.spawnFn = spawnFn;
     this.triageSchemaPath = triageSchemaPath;
+    this.demandWindowSchemaPath =
+      demandWindowSchemaPath || resolveProjectPath('schemas', 'demand-window.schema.json');
     this.codeQaSchemaPath = codeQaSchemaPath;
+    this.triageCwd = triageCwd || path.join(os.tmpdir(), 'feishu-agy-triage-empty');
     this.triageModel = triageModel;
     this.codeQaModel = codeQaModel;
     this.triageMode = triageMode;
@@ -117,6 +171,29 @@ export class AgyRunner {
     this._disposed = false;
   }
 
+  _ensureDir(dirPath) {
+    if (!dirPath || this.spawnFn !== spawn) {
+      return;
+    }
+    fs.mkdirSync(dirPath, { recursive: true });
+  }
+
+  _killChild(child) {
+    killProcessTree(child, {
+      spawnFn: this.spawnFn,
+      useTaskkill: this.spawnFn === spawn,
+    });
+  }
+
+  _sanitizeFollowup(result) {
+    if (result?.structured && result.structured.suggested_followup_reply != null) {
+      result.structured.suggested_followup_reply = sanitizeExternalDraft(
+        result.structured.suggested_followup_reply
+      );
+    }
+    return result;
+  }
+
   async triage(prompt) {
     if (this._disposed) {
       throw new Error('AgyRunner has been disposed');
@@ -128,36 +205,59 @@ export class AgyRunner {
           throw new Error('AgyRunner has been disposed');
         }
         try {
-          return await this._triageViaStream(prompt);
+          const res = await this._triageViaStream(prompt);
+          return this._sanitizeFollowup(res);
         } catch (err) {
           this._closeStreamWorker();
-          if (this._disposed || err instanceof DeniedActionsError) {
+          if (
+            this._disposed ||
+            err instanceof DeniedActionsError ||
+            err instanceof AgyTimeoutError ||
+            err?.isTimeout
+          ) {
             throw err;
           }
-          return this.runOneShot({
+          const fallbackRes = await this.runOneShot({
             prompt,
             model: this.triageModel,
             schemaPath: this.triageSchemaPath,
+            cwd: this.triageCwd,
             timeoutMs: this.triageTimeoutMs,
           });
+          return this._sanitizeFollowup(fallbackRes);
         }
       });
       this._streamQueue = task.catch(() => {});
       return task;
     }
 
-    return this.runOneShot({
+    const res = await this.runOneShot({
       prompt,
       model: this.triageModel,
       schemaPath: this.triageSchemaPath,
+      cwd: this.triageCwd,
       timeoutMs: this.triageTimeoutMs,
     });
+    return this._sanitizeFollowup(res);
+  }
+
+  async extractDemandWindow(prompt) {
+    const res = await this.runOneShot({
+      prompt,
+      model: this.triageModel,
+      schemaPath: this.demandWindowSchemaPath,
+      cwd: this.triageCwd,
+      timeoutMs: this.triageTimeoutMs,
+    });
+    return this._sanitizeFollowup(res);
   }
 
   _ensureStreamWorker() {
     if (this._streamWorker && !this._streamWorker.closed) {
       return this._streamWorker;
     }
+
+    this._ensureDir(this.triageCwd);
 
     const args = [
       '--input-format',
@@ -176,6 +276,7 @@ export class AgyRunner {
     const child = this.spawnFn(this.agyBin, args, {
       shell: false,
       windowsHide: true,
+      cwd: this.triageCwd,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
@@ -246,11 +347,20 @@ export class AgyRunner {
     child.stdout?.on('data', (chunk) => {
       worker.stdoutBuffer += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
       flushBuffer(false);
+      if (!worker.closed && Buffer.byteLength(worker.stdoutBuffer, 'utf8') > MAX_STDOUT_BYTES) {
+        this._killChild(child);
+        worker.closed = true;
+        worker.stdoutBuffer = '';
+        if (this._streamWorker === worker) {
+          this._streamWorker = null;
+        }
+        rejectPending(new Error(`agy stream worker stdout exceeded ${MAX_STDOUT_BYTES} bytes`));
+      }
     });
 
     child.stderr?.on('data', (chunk) => {
       const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
-      worker.stderrTail = (worker.stderrTail + text).slice(-4096);
+      worker.stderrTail = (worker.stderrTail + text).slice(-MAX_STDERR_TAIL);
     });
 
     child.on('error', (err) => {
@@ -308,11 +418,7 @@ export class AgyRunner {
       // Ignore close errors
     }
     if (killIfPending && hadPending) {
-      try {
-        worker.child?.kill?.();
-      } catch {
-        // Ignore kill errors
-      }
+      this._killChild(worker.child);
     }
   }
 
@@ -329,13 +435,9 @@ export class AgyRunner {
         if (worker.pendingTurn) {
           worker.pendingTurn = null;
         }
-        try {
-          worker.child?.kill?.();
-        } catch {
-          // Ignore kill errors
-        }
+        this._killChild(worker.child);
         this._closeStreamWorker();
-        reject(new Error(`agy stream worker timed out after ${this.triageTimeoutMs}ms`));
+        reject(new AgyTimeoutError(`agy stream worker timed out after ${this.triageTimeoutMs}ms`));
       }, this.triageTimeoutMs);
 
       worker.pendingTurn = { resolve, reject, timer };
@@ -358,9 +460,13 @@ export class AgyRunner {
     return result;
   }
 
-  async runOneShot({ prompt, model, schemaPath, addDir, conversationId, timeoutMs } = {}) {
+  async runOneShot({ prompt, model, schemaPath, addDir, conversationId, cwd, timeoutMs } = {}) {
     if (this._disposed) {
       throw new Error('AgyRunner has been disposed');
+    }
+
+    if (cwd) {
+      this._ensureDir(cwd);
     }
 
     const effectiveModel = model || this.triageModel;
@@ -368,8 +474,10 @@ export class AgyRunner {
     const effectiveTimeout = timeoutMs ?? this.codeQaTimeoutMs;
 
     const args = [
-      '-p',
-      prompt,
+      '--input-format',
+      'stream-json',
+      '--output-format',
+      'stream-json',
       '--model',
       effectiveModel,
       '--mode',
@@ -377,8 +485,6 @@ export class AgyRunner {
       '--sandbox',
       ...(addDir ? ['--add-dir', addDir] : []),
       ...(conversationId ? ['--conversation', conversationId] : []),
-      '--output-format',
-      'json',
       '--json-schema',
       effectiveSchema,
     ];
@@ -387,26 +493,16 @@ export class AgyRunner {
       const child = this.spawnFn(this.agyBin, args, {
         shell: false,
         windowsHide: true,
+        ...(cwd ? { cwd } : {}),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
 
-      let stdout = '';
-      let stderr = '';
+      let stdoutBuffer = '';
+      let rawStdout = '';
+      let rawStdoutTruncated = false;
+      let stderrTail = '';
       let settled = false;
       let timer = null;
-
-      const entry = {
-        child,
-        abort: () => {
-          try {
-            child.kill?.();
-          } catch {
-            // Ignore kill errors
-          }
-          finishErr(new Error('AgyRunner has been disposed'));
-        },
-      };
-      this._activeOneShots.add(entry);
 
       const finishErr = (err) => {
         if (settled) return;
@@ -424,21 +520,85 @@ export class AgyRunner {
         resolve(val);
       };
 
+      const entry = {
+        child,
+        abort: () => {
+          this._killChild(child);
+          finishErr(new Error('AgyRunner has been disposed'));
+        },
+      };
+      this._activeOneShots.add(entry);
+
       timer = setTimeout(() => {
-        try {
-          child.kill?.();
-        } catch {
-          // Ignore kill errors
-        }
-        finishErr(new Error(`agy one-shot timed out after ${effectiveTimeout}ms`));
+        this._killChild(child);
+        finishErr(new AgyTimeoutError(`agy one-shot timed out after ${effectiveTimeout}ms`));
       }, effectiveTimeout);
 
+      const processLine = (line) => {
+        if (settled) return;
+        const trimmed = line.trim();
+        if (!trimmed) {
+          return;
+        }
+        let obj;
+        try {
+          obj = JSON.parse(trimmed);
+        } catch {
+          return;
+        }
+        if (!obj || typeof obj !== 'object') {
+          return;
+        }
+        if (obj.event === 'result') {
+          try {
+            const parsed = parseResultEnvelope(obj.result);
+            finishOk(parsed);
+          } catch (err) {
+            finishErr(err);
+          }
+        } else if (obj.event === 'error') {
+          const msg = obj.message || obj.error || JSON.stringify(obj);
+          finishErr(new Error(`agy one-shot error event: ${msg}`));
+        }
+      };
+
+      const flushBuffer = (flushRemainder = false) => {
+        let newlineIdx;
+        while ((newlineIdx = stdoutBuffer.indexOf('\n')) !== -1) {
+          const line = stdoutBuffer.slice(0, newlineIdx);
+          stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1);
+          processLine(line);
+          if (settled) return;
+        }
+        if (flushRemainder && stdoutBuffer.trim()) {
+          const tail = stdoutBuffer;
+          stdoutBuffer = '';
+          processLine(tail);
+        }
+      };
+
       child.stdout?.on('data', (chunk) => {
-        stdout += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        if (settled) return;
+        const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        if (!rawStdoutTruncated) {
+          if (Buffer.byteLength(rawStdout + text, 'utf8') <= MAX_STDOUT_BYTES) {
+            rawStdout += text;
+          } else {
+            rawStdoutTruncated = true;
+          }
+        }
+        stdoutBuffer += text;
+        flushBuffer(false);
+        if (!settled && Buffer.byteLength(stdoutBuffer, 'utf8') > MAX_STDOUT_BYTES) {
+          stdoutBuffer = '';
+          this._killChild(child);
+          finishErr(new Error(`agy one-shot stdout exceeded ${MAX_STDOUT_BYTES} bytes`));
+        }
       });
 
       child.stderr?.on('data', (chunk) => {
-        stderr += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        stderrTail = (stderrTail + text).slice(-MAX_STDERR_TAIL);
       });
 
       child.on('error', (err) => {
@@ -451,11 +611,14 @@ export class AgyRunner {
 
       child.on('close', (code) => {
         if (settled) return;
-        const trimmed = stdout.trim();
+        flushBuffer(true);
+        if (settled) return;
+
+        const trimmed = rawStdout.trim();
         if (code !== 0) {
           finishErr(
             new Error(
-              `agy one-shot exited with code ${code}${stderr.trim() ? `: ${stderr.trim()}` : trimmed ? `: ${trimmed.slice(0, 300)}` : ''}`
+              `agy one-shot exited with code ${code}${stderrTail.trim() ? `: ${stderrTail.trim()}` : trimmed ? `: ${trimmed.slice(0, 300)}` : ''}`
             )
           );
           return;
@@ -465,7 +628,8 @@ export class AgyRunner {
           return;
         }
         try {
-          const envelope = JSON.parse(trimmed);
+          const obj = JSON.parse(trimmed);
+          const envelope = obj && typeof obj === 'object' && obj.event === 'result' ? obj.result : obj;
           const parsed = parseResultEnvelope(envelope);
           finishOk(parsed);
         } catch (err) {
@@ -474,11 +638,13 @@ export class AgyRunner {
       });
 
       try {
-        if (child.stdin && typeof child.stdin.end === 'function') {
+        if (!settled && child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) {
+          const payload = `${JSON.stringify({ event: 'user', message: { content: String(prompt ?? '') } })}\n`;
+          child.stdin.write(payload, 'utf8');
           child.stdin.end();
         }
       } catch {
-        // Ignore stdin end errors
+        // Ignore stdin write/end errors
       }
     });
   }

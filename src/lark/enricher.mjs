@@ -1,12 +1,25 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { extractAttachmentPreviews } from './attachments.mjs';
 
-const FEISHU_DOC_URL_RE =
-  /https?:\/\/[^\s<>"'`|()[\]{}（）【】《》“”‘’，。；：！？、]+?\/(?:docx|wiki)\/[^\s<>"'`|()[\]{}（）【】《》“”‘’，。；：！？、]+/gi;
+const FEISHU_HOST_PATTERN =
+  '(?:[a-zA-Z0-9-]+\\.)*(?:feishu\\.cn|larksuite\\.com|larkoffice\\.com|doubao\\.com)';
+const URL_BOUNDARY = '[^\\s<>"\'`|()[\\]{}（）【】《》“”‘’，。；：！？、]';
 
-export function extractFeishuDocUrls(text) {
+const FEISHU_DOC_URL_RE = new RegExp(
+  `https?:\\/\\/${FEISHU_HOST_PATTERN}\\/(?:[^/\\s<>"'\`|()[\\]{}（）【】《》“”‘’，。；：！？、]+\\/)*(?:docx|wiki)\\/${URL_BOUNDARY}+`,
+  'gi'
+);
+
+const FEISHU_SHEET_BASE_URL_RE = new RegExp(
+  `https?:\\/\\/${FEISHU_HOST_PATTERN}\\/(?:[^/\\s<>"'\`|()[\\]{}（）【】《》“”‘’，。；：！？、]+\\/)*(?:sheets|base)\\/${URL_BOUNDARY}+`,
+  'gi'
+);
+
+function extractUrlsByRegex(text, regex) {
   if (typeof text !== 'string' || !text) return [];
-  const matches = text.match(FEISHU_DOC_URL_RE) || [];
+  regex.lastIndex = 0;
+  const matches = text.match(regex) || [];
   const seen = new Set();
   const result = [];
   for (const raw of matches) {
@@ -19,7 +32,18 @@ export function extractFeishuDocUrls(text) {
   return result;
 }
 
-export function buildSourceAppLink({ chatId, chatType, senderOpenId } = {}) {
+export function extractFeishuDocUrls(text) {
+  return extractUrlsByRegex(text, FEISHU_DOC_URL_RE);
+}
+
+export function extractFeishuSheetOrBaseUrls(text) {
+  return extractUrlsByRegex(text, FEISHU_SHEET_BASE_URL_RE);
+}
+
+export function buildSourceAppLink({ chatId, chatType, senderOpenId, messageAppLink } = {}) {
+  if (typeof messageAppLink === 'string' && messageAppLink.trim()) {
+    return messageAppLink.trim();
+  }
   if (chatType === 'p2p' && senderOpenId) {
     return `https://applink.feishu.cn/client/chat/open?openId=${encodeURIComponent(senderOpenId)}`;
   }
@@ -32,15 +56,15 @@ export function buildSourceAppLink({ chatId, chatType, senderOpenId } = {}) {
   return '';
 }
 
-function getMsgId(msg) {
+export function getMsgId(msg) {
   return msg?.message_id || msg?.id || '';
 }
 
-function getMsgType(msg) {
+export function getMsgType(msg) {
   return msg?.message_type || msg?.msg_type || 'text';
 }
 
-function getSenderId(msg) {
+export function getSenderId(msg) {
   return msg?.sender_id || msg?.sender?.id || msg?.sender?.sender_id?.open_id || '';
 }
 
@@ -57,7 +81,7 @@ function isNumericMsTimestamp(raw) {
   return false;
 }
 
-function getCreateTimeMs(msg) {
+export function getCreateTimeMs(msg) {
   const raw = msg?.create_time ?? msg?.timestamp;
   if (raw === undefined || raw === null || raw === '') return 0;
   const num = Number(raw);
@@ -76,22 +100,89 @@ function unwrapChatMessages(res) {
   return Array.isArray(payload.messages) ? payload.messages : [];
 }
 
-function normalizeResource(resource, resourceDir) {
+function parseAttrMap(attrText) {
+  const attrs = {};
+  const re = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let m;
+  while ((m = re.exec(attrText)) !== null) {
+    attrs[m[1]] = m[2] ?? m[3] ?? '';
+  }
+  return attrs;
+}
+
+export function extractMessageFileNameHints(msg) {
+  const byKey = new Map();
+  let defaultName = '';
+
+  const inspectRawContent = (raw) => {
+    if (!raw) return;
+    if (typeof raw === 'object') {
+      const fn = raw.file_name || raw.name;
+      const fk = raw.file_key || raw.key;
+      if (typeof fn === 'string' && fn.trim()) {
+        if (fk) byKey.set(fk, fn.trim());
+        else if (!defaultName) defaultName = fn.trim();
+      }
+      return;
+    }
+    if (typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        inspectRawContent(parsed);
+      } catch {
+        // Not valid JSON, fall through to tag check
+      }
+    }
+
+    const fileTagRe = /<file\b([^>]*?)\/?>/gi;
+    let m;
+    while ((m = fileTagRe.exec(trimmed)) !== null) {
+      const attrs = parseAttrMap(m[1]);
+      const fn = attrs.name || attrs.file_name || '';
+      const fk = attrs.key || attrs.file_key || '';
+      if (fn) {
+        if (fk) byKey.set(fk, fn);
+        else if (!defaultName) defaultName = fn;
+      }
+    }
+  };
+
+  inspectRawContent(msg?.body?.content);
+  inspectRawContent(msg?.content);
+
+  return { byKey, defaultName };
+}
+
+export function normalizeResource(resource, resourceDir, nameHints) {
   if (!resource || resource.error) return null;
   let localPath = resource.local_path || resource.localPath || '';
   if (localPath && resourceDir && !path.isAbsolute(localPath)) {
     localPath = path.resolve(resourceDir, localPath);
   }
+  const key = resource.key || resource.file_key || '';
+  const hintedName =
+    resource.name ||
+    resource.file_name ||
+    (key && nameHints?.byKey?.get(key)) ||
+    nameHints?.defaultName ||
+    '';
+
   return {
     message_id: resource.message_id || '',
-    key: resource.key || resource.file_key || '',
+    key,
     type: resource.type || 'file',
+    name: hintedName,
     local_path: localPath,
     size_bytes: resource.size_bytes ?? null,
   };
 }
 
-function collectResourcesFromMessage(msg, resourceDir, attachmentMap) {
+export function collectResourcesFromMessage(msg, resourceDir, attachmentMap) {
+  const nameHints = extractMessageFileNameHints(msg);
   const lists = [msg?.resources];
   if (Array.isArray(msg?.thread_replies)) {
     for (const reply of msg.thread_replies) {
@@ -101,11 +192,13 @@ function collectResourcesFromMessage(msg, resourceDir, attachmentMap) {
   for (const list of lists) {
     if (!Array.isArray(list)) continue;
     for (const r of list) {
-      const norm = normalizeResource(r, resourceDir);
+      const norm = normalizeResource(r, resourceDir, nameHints);
       if (!norm) continue;
       const dedupeKey = `${norm.message_id}:${norm.key}:${norm.local_path}`;
       if (!attachmentMap.has(dedupeKey)) {
         attachmentMap.set(dedupeKey, norm);
+      } else if (!attachmentMap.get(dedupeKey).name && norm.name) {
+        attachmentMap.get(dedupeKey).name = norm.name;
       }
     }
   }
@@ -118,18 +211,91 @@ function formatMessageText(msg) {
   return msgType ? `[${msgType}]` : '';
 }
 
-const MEDIA_MESSAGE_TYPES = new Set(['image', 'file', 'audio', 'video', 'media', 'post']);
+export function chunkArray(items, size = 50) {
+  const chunks = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
 
-export async function enrichIncomingBatch({ batch, larkCli, uatQueue, resourceDir } = {}) {
+async function fetchMessagesWithFallback({ messageIds, larkCli, runUat, resourceDir }) {
+  if (!larkCli?.mgetMessages || !Array.isArray(messageIds) || messageIds.length === 0) {
+    return [];
+  }
+
+  const results = [];
+  for (const chunk of chunkArray(messageIds, 50)) {
+    let fetched = [];
+    try {
+      const botRes = await larkCli.mgetMessages({
+        messageIds: chunk,
+        as: 'bot',
+        downloadResources: true,
+        cwd: resourceDir,
+      });
+      if (botRes?.ok) {
+        fetched = unwrapMgetMessages(botRes);
+      }
+    } catch {
+      fetched = [];
+    }
+
+    if (fetched.length === 0) {
+      try {
+        const userRes = await runUat(() =>
+          larkCli.mgetMessages({
+            messageIds: chunk,
+            as: 'user',
+            downloadResources: true,
+            cwd: resourceDir,
+          })
+        );
+        if (userRes?.ok) {
+          fetched = unwrapMgetMessages(userRes);
+        }
+      } catch {
+        // Non-fatal fallback
+      }
+    }
+
+    results.push(...fetched);
+  }
+
+  return results;
+}
+
+const MEDIA_MESSAGE_TYPES = new Set(['image', 'file', 'audio', 'video', 'media', 'post']);
+const DEFAULT_MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024;
+const PRECEDING_WINDOW_MS = 10 * 60 * 1000;
+const PRECEDING_LIMIT = 5;
+
+function hasOnlyOversizedResources(msg, maxAttachmentBytes) {
+  if (!Array.isArray(msg?.resources) || msg.resources.length === 0) return false;
+  return msg.resources.every(
+    (r) => typeof r?.size_bytes === 'number' && r.size_bytes > maxAttachmentBytes
+  );
+}
+
+export async function enrichIncomingBatch({
+  batch,
+  larkCli,
+  uatQueue,
+  resourceDir,
+  maxAttachmentBytes = DEFAULT_MAX_ATTACHMENT_BYTES,
+} = {}) {
   const inputMessages = Array.isArray(batch) ? batch.filter(Boolean) : [];
   if (inputMessages.length === 0) {
     return {
       combinedText: '',
       attachments: [],
+      attachmentPreviews: [],
       docExcerpts: [],
       sourceAppLink: '',
       rawMessages: [],
       originalSenderOpenId: '',
+      warnings: [],
+      backfilledMessageIds: [],
     };
   }
 
@@ -160,49 +326,40 @@ export async function enrichIncomingBatch({ batch, larkCli, uatQueue, resourceDi
 
     const msgType = getMsgType(msg);
     if (msgType === 'merge_forward' && larkCli?.mgetMessages) {
-      try {
-        const res = await larkCli.mgetMessages({
-          messageIds: [messageId],
-          as: 'bot',
-          downloadResources: true,
-          cwd: resourceDir,
-        });
-        if (res?.ok) {
-          for (const fetched of unwrapMgetMessages(res)) {
-            const fid = getMsgId(fetched) || messageId;
-            enrichedById.set(fid, fetched);
-            collectResourcesFromMessage(fetched, resourceDir, attachmentMap);
-          }
-        }
-      } catch {
-        // Keep original message if mget fails
+      const fetchedList = await fetchMessagesWithFallback({
+        messageIds: [messageId],
+        larkCli,
+        runUat,
+        resourceDir,
+      });
+      for (const fetched of fetchedList) {
+        const fid = getMsgId(fetched) || messageId;
+        enrichedById.set(fid, fetched);
+        collectResourcesFromMessage(fetched, resourceDir, attachmentMap);
       }
     } else if (MEDIA_MESSAGE_TYPES.has(msgType)) {
-      nonMergeMediaIds.push(messageId);
+      if (!hasOnlyOversizedResources(msg, maxAttachmentBytes)) {
+        nonMergeMediaIds.push(messageId);
+      }
     }
   }
 
   if (nonMergeMediaIds.length > 0 && larkCli?.mgetMessages) {
-    try {
-      const res = await larkCli.mgetMessages({
-        messageIds: nonMergeMediaIds,
-        as: 'bot',
-        downloadResources: true,
-        cwd: resourceDir,
-      });
-      if (res?.ok) {
-        for (const fetched of unwrapMgetMessages(res)) {
-          const fid = getMsgId(fetched);
-          if (fid) enrichedById.set(fid, fetched);
-          collectResourcesFromMessage(fetched, resourceDir, attachmentMap);
-        }
-      }
-    } catch {
-      // Non-fatal fallback
+    const fetchedList = await fetchMessagesWithFallback({
+      messageIds: nonMergeMediaIds,
+      larkCli,
+      runUat,
+      resourceDir,
+    });
+    for (const fetched of fetchedList) {
+      const fid = getMsgId(fetched);
+      if (fid) enrichedById.set(fid, fetched);
+      collectResourcesFromMessage(fetched, resourceDir, attachmentMap);
     }
   }
 
-  // 2. For group @Joey batches, backfill trailing messages from the same sender
+  // 2. For group @Joey batches, backfill up to 5 preceding messages (within 10 min, any sender)
+  //    plus trailing messages from the same sender
   const batchIds = new Set(inputMessages.map(getMsgId).filter(Boolean));
   const batchTimes = inputMessages.map(getCreateTimeMs).filter((t) => t > 0);
   const minBatchTime = batchTimes.length > 0 ? Math.min(...batchTimes) : 0;
@@ -217,62 +374,86 @@ export async function enrichIncomingBatch({ batch, larkCli, uatQueue, resourceDi
       );
       if (listRes?.ok) {
         const chatMessages = unwrapChatMessages(listRes);
-        // listChatMessages uses --order desc (newest first). If any batch message appears
-        // in the returned page, its index gives exact server ordering free of minute-truncation.
+        // listChatMessages uses --order desc (newest first).
+        let minAnchorIdx = -1;
         let maxAnchorIdx = -1;
         for (let i = 0; i < chatMessages.length; i += 1) {
           const id = getMsgId(chatMessages[i]);
           if (id && batchIds.has(id)) {
+            if (minAnchorIdx === -1) minAnchorIdx = i;
             maxAnchorIdx = i;
           }
         }
 
-        const candidates = chatMessages
-          .filter((m, idx) => {
-            if (!m || m.deleted) return false;
-            const id = getMsgId(m);
-            if (!id || batchIds.has(id)) return false;
-            const senderId = getSenderId(m);
-            if (senderId !== originalSenderOpenId) return false;
-            if (maxAnchorIdx !== -1 && idx > maxAnchorIdx) return false;
+        const trailingCandidates = [];
+        const precedingCandidates = [];
 
-            const t = getCreateTimeMs(m);
+        for (let idx = 0; idx < chatMessages.length; idx += 1) {
+          const m = chatMessages[idx];
+          if (!m || m.deleted) continue;
+          const id = getMsgId(m);
+          if (!id || batchIds.has(id)) continue;
+
+          const t = getCreateTimeMs(m);
+          const senderId = getSenderId(m);
+
+          const isAfterAnchor =
+            maxAnchorIdx !== -1
+              ? idx < minAnchorIdx
+              : minBatchTime > 0 &&
+                t > 0 &&
+                (isMinutePrecisionMsg(m) ? t + 59999 : t) >= minBatchTime;
+
+          const isBeforeAnchor =
+            maxAnchorIdx !== -1
+              ? idx > maxAnchorIdx
+              : minBatchTime > 0 && t > 0 && t < minBatchTime;
+
+          if (isAfterAnchor) {
+            if (senderId !== originalSenderOpenId) continue;
+            if (maxBatchTime > 0 && t > maxBatchTime + 120000) continue;
+            trailingCandidates.push(m);
+          } else if (isBeforeAnchor) {
             if (minBatchTime > 0) {
-              if (t <= 0) return false;
-              if (maxAnchorIdx === -1) {
-                const effectiveMin = isMinutePrecisionMsg(m) ? t + 59999 : t;
-                if (effectiveMin < minBatchTime) return false;
-              }
-              if (maxBatchTime > 0 && t > maxBatchTime + 120000) return false;
+              if (t <= 0) continue;
+              if (minBatchTime - t > PRECEDING_WINDOW_MS) continue;
             }
-            return true;
-          })
-          .sort((a, b) => getCreateTimeMs(a) - getCreateTimeMs(b));
+            if (precedingCandidates.length < PRECEDING_LIMIT) {
+              precedingCandidates.push(m);
+            }
+          }
+        }
 
-        for (const candidate of candidates) {
+        const selectedBackfill = [...precedingCandidates, ...trailingCandidates].sort(
+          (a, b) => getCreateTimeMs(a) - getCreateTimeMs(b)
+        );
+
+        const backfillMediaIds = [];
+        for (const candidate of selectedBackfill) {
           const cid = getMsgId(candidate);
+          if (batchIds.has(cid)) continue;
           batchIds.add(cid);
           backfilledMessages.push(candidate);
           collectResourcesFromMessage(candidate, resourceDir, attachmentMap);
           const cType = getMsgType(candidate);
-          if ((cType === 'merge_forward' || MEDIA_MESSAGE_TYPES.has(cType)) && larkCli?.mgetMessages) {
-            try {
-              const res = await larkCli.mgetMessages({
-                messageIds: [cid],
-                as: 'bot',
-                downloadResources: true,
-                cwd: resourceDir,
-              });
-              if (res?.ok) {
-                for (const fetched of unwrapMgetMessages(res)) {
-                  const fid = getMsgId(fetched) || cid;
-                  enrichedById.set(fid, fetched);
-                  collectResourcesFromMessage(fetched, resourceDir, attachmentMap);
-                }
-              }
-            } catch {
-              // Ignore per-message enrichment error
+          if (cType === 'merge_forward' || MEDIA_MESSAGE_TYPES.has(cType)) {
+            if (cType === 'merge_forward' || !hasOnlyOversizedResources(candidate, maxAttachmentBytes)) {
+              backfillMediaIds.push(cid);
             }
+          }
+        }
+
+        if (backfillMediaIds.length > 0 && larkCli?.mgetMessages) {
+          const fetchedList = await fetchMessagesWithFallback({
+            messageIds: backfillMediaIds,
+            larkCli,
+            runUat,
+            resourceDir,
+          });
+          for (const fetched of fetchedList) {
+            const fid = getMsgId(fetched);
+            if (fid) enrichedById.set(fid, fetched);
+            collectResourcesFromMessage(fetched, resourceDir, attachmentMap);
           }
         }
       }
@@ -310,6 +491,12 @@ export async function enrichIncomingBatch({ batch, larkCli, uatQueue, resourceDi
   }
   const combinedText = textParts.join('\n\n');
 
+  const warnings = [];
+  const sheetOrBaseUrls = extractFeishuSheetOrBaseUrls(combinedText);
+  for (const url of sheetOrBaseUrls) {
+    warnings.push(`检测到飞书表格/多维表格链接（暂未自动读取）：${url}`);
+  }
+
   // 3. Extract /docx/ and /wiki/ URLs and fetch markdown excerpts (capped at 4000 chars, max 2 docs)
   const docUrls = extractFeishuDocUrls(combinedText).slice(0, 2);
   const docExcerpts = [];
@@ -341,18 +528,34 @@ export async function enrichIncomingBatch({ batch, larkCli, uatQueue, resourceDi
     }
   }
 
+  const attachments = Array.from(attachmentMap.values());
+  const { previews: attachmentPreviews, warnings: attachmentWarnings } =
+    extractAttachmentPreviews(attachments, { maxBytes: maxAttachmentBytes });
+  warnings.push(...attachmentWarnings);
+
+  const newestAppLink = [...combinedRaw]
+    .reverse()
+    .map((m) => m?.message_app_link)
+    .find((link) => typeof link === 'string' && link.trim());
+
   const sourceAppLink = buildSourceAppLink({
     chatId,
     chatType,
     senderOpenId: originalSenderOpenId,
+    messageAppLink: newestAppLink,
   });
+
+  const backfilledMessageIds = backfilledMessages.map(getMsgId).filter(Boolean);
 
   return {
     combinedText,
-    attachments: Array.from(attachmentMap.values()),
+    attachments,
+    attachmentPreviews,
     docExcerpts,
     sourceAppLink,
     rawMessages: combinedRaw,
     originalSenderOpenId,
+    warnings,
+    backfilledMessageIds,
   };
 }

@@ -1,0 +1,362 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import {
+  parseLookupQuery,
+  resolveLookupTarget,
+  fetchReverseTimelinePage,
+  formatTimelineForPrompt,
+  selectWindowMessages,
+  materializeSelectedWindow,
+} from '../src/lark/lookup.mjs';
+
+function createPassthroughUatQueue() {
+  const calls = [];
+  return {
+    calls,
+    async run(fn) {
+      calls.push(Date.now());
+      return fn();
+    },
+  };
+}
+
+test('parseLookupQuery recognizes short person/group queries and rejects non-lookup inputs', () => {
+  assert.deepEqual(parseLookupQuery('张三'), {
+    isLookup: true,
+    targetQuery: '张三',
+    focusHint: '',
+    explicitGroup: false,
+  });
+
+  assert.deepEqual(parseLookupQuery('张三 E03告警'), {
+    isLookup: true,
+    targetQuery: '张三',
+    focusHint: 'E03告警',
+    explicitGroup: false,
+  });
+
+  assert.deepEqual(parseLookupQuery('群:研发测试群 母线电压'), {
+    isLookup: true,
+    targetQuery: '研发测试群',
+    focusHint: '母线电压',
+    explicitGroup: true,
+  });
+
+  assert.deepEqual(parseLookupQuery('群： 硬件售后群'), {
+    isLookup: true,
+    targetQuery: '硬件售后群',
+    focusHint: '',
+    explicitGroup: true,
+  });
+
+  for (const invalid of [
+    '',
+    '   ',
+    '/status',
+    '看下 https://x.feishu.cn/docx/123',
+    '第一行\n第二行',
+    '这是一段超过三十个字的长消息用来描述复杂的现场问题和背景信息',
+    '二十一字符的超级长目标名字一二三四五六七八九十',
+  ]) {
+    assert.equal(parseLookupQuery(invalid).isLookup, false, `Expected non-lookup for: ${invalid}`);
+  }
+});
+
+test('resolveLookupTarget handles p2p resolved, hasChatted=false retry, no_p2p, ambiguous, and group fallback', async () => {
+  const uatQueue = createPassthroughUatQueue();
+  const userSearchCalls = [];
+  const chatSearchCalls = [];
+
+  // 1. Retry hasChatted=false -> single resolved p2p
+  let mockCli = {
+    async searchUsers(opts) {
+      userSearchCalls.push(opts);
+      if (opts.hasChatted) {
+        return { ok: true, data: { ok: true, data: { users: [] } } };
+      }
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          data: {
+            users: [
+              {
+                open_id: 'ou_zhangsan',
+                p2p_chat_id: 'oc_p2p_1',
+                localized_name: '张三',
+                department: '研发部',
+                enterprise_email: 'zhangsan@corp.com',
+              },
+            ],
+          },
+        },
+      };
+    },
+    async searchChats(opts) {
+      chatSearchCalls.push(opts);
+      return { ok: true, data: { ok: true, data: { items: [] } } };
+    },
+  };
+
+  const res1 = await resolveLookupTarget({ targetQuery: '张三', larkCli: mockCli, uatQueue });
+  assert.equal(res1.status, 'resolved');
+  assert.equal(res1.target.kind, 'p2p');
+  assert.equal(res1.target.chatId, 'oc_p2p_1');
+  assert.equal(res1.target.userId, 'ou_zhangsan');
+  assert.equal(res1.target.department, '研发部');
+  assert.equal(userSearchCalls.length, 2);
+  assert.equal(chatSearchCalls.length, 0);
+  assert.equal(uatQueue.calls.length, 2);
+
+  // 2. Single user without p2p_chat_id -> no_p2p
+  mockCli.searchUsers = async () => ({
+    ok: true,
+    data: { ok: true, data: { users: [{ open_id: 'ou_nop2p', localized_name: '李四' }] } },
+  });
+  const res2 = await resolveLookupTarget({ targetQuery: '李四', larkCli: mockCli, uatQueue });
+  assert.equal(res2.status, 'no_p2p');
+  assert.equal(res2.target.userId, 'ou_nop2p');
+
+  // 3. Multiple users -> ambiguous capped at 8
+  mockCli.searchUsers = async () => ({
+    ok: true,
+    data: {
+      ok: true,
+      data: {
+        users: Array.from({ length: 10 }, (_, i) => ({
+          open_id: `ou_${i}`,
+          p2p_chat_id: `oc_${i}`,
+          localized_name: `王${i}`,
+        })),
+      },
+    },
+  });
+  const res3 = await resolveLookupTarget({ targetQuery: '王', larkCli: mockCli, uatQueue });
+  assert.equal(res3.status, 'ambiguous');
+  assert.equal(res3.targetKind, 'p2p');
+  assert.equal(res3.candidates.length, 8);
+
+  // 4. explicitGroup=true skips searchUsers, filters normal chats, resolves single chat
+  let userCalledForGroup = false;
+  mockCli.searchUsers = async () => {
+    userCalledForGroup = true;
+    return { ok: true, data: { data: { users: [] } } };
+  };
+  mockCli.searchChats = async () => ({
+    ok: true,
+    data: {
+      ok: true,
+      data: {
+        items: [
+          { chat_id: 'oc_disbanded', name: '旧群', chat_status: 'disbanded' },
+          { chat_id: 'oc_active', name: 'UPS 售后群', chat_status: 'normal' },
+        ],
+      },
+    },
+  });
+  const res4 = await resolveLookupTarget({
+    targetQuery: 'UPS',
+    explicitGroup: true,
+    larkCli: mockCli,
+    uatQueue,
+  });
+  assert.equal(userCalledForGroup, false);
+  assert.equal(res4.status, 'resolved');
+  assert.equal(res4.target.kind, 'group');
+  assert.equal(res4.target.chatId, 'oc_active');
+
+  // 5. Fallback from 0 users to not_found
+  mockCli.searchUsers = async () => ({ ok: true, data: { data: { users: [] } } });
+  mockCli.searchChats = async () => ({ ok: true, data: { data: { items: [] } } });
+  const res5 = await resolveLookupTarget({ targetQuery: '不存在', larkCli: mockCli, uatQueue });
+  assert.equal(res5.status, 'not_found');
+});
+
+test('fetchReverseTimelinePage, formatTimelineForPrompt, and selectWindowMessages process timeline cleanly', async () => {
+  const uatQueue = createPassthroughUatQueue();
+  const listCalls = [];
+  const mockCli = {
+    async listChatMessages(opts) {
+      listCalls.push(opts);
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          data: {
+            has_more: true,
+            page_token: 'next_tok',
+            messages: [
+              {
+                message_id: 'om_3',
+                create_time: '2026-11-24 10:05',
+                sender: { id: 'ou_owner', name: 'Joey' },
+                msg_type: 'text',
+                content: '好的我看下',
+              },
+              {
+                message_id: 'om_deleted',
+                deleted: true,
+                create_time: '2026-11-24 10:03',
+                sender: { id: 'ou_col' },
+                content: '已撤回',
+              },
+              {
+                message_id: 'om_1',
+                create_time: '2026-11-24 10:00',
+                sender: { id: 'ou_col', name: '张三' },
+                msg_type: 'text',
+                content: 'E03 告警',
+              },
+              {
+                message_id: 'om_2',
+                create_time: '2026-11-24 10:02',
+                sender: { id: 'ou_col', name: '张三' },
+                msg_type: 'image',
+                content: '',
+              },
+            ],
+          },
+        },
+      };
+    },
+  };
+
+  const page = await fetchReverseTimelinePage({
+    chatId: 'oc_chat',
+    pageToken: 'prev_tok',
+    pageSize: 25,
+    larkCli: mockCli,
+    uatQueue,
+  });
+  assert.equal(page.ok, true);
+  assert.equal(page.hasMore, true);
+  assert.equal(page.pageToken, 'next_tok');
+  assert.equal(page.messages.length, 3);
+  assert.equal(listCalls[0].noReactions, true);
+  assert.equal(listCalls[0].pageToken, 'prev_tok');
+  assert.equal(listCalls[0].as, 'user');
+
+  const formatted = formatTimelineForPrompt(page.messages, 'ou_owner');
+  assert.deepEqual(
+    formatted.sortedMessages.map((m) => m.message_id),
+    ['om_1', 'om_2', 'om_3']
+  );
+  assert.equal(formatted.timeRangeLabel, '2026-11-24 10:00 ~ 2026-11-24 10:05');
+  assert.ok(formatted.timelineText.includes('[id:om_1][2026-11-24 10:00][同事:张三] E03 告警'));
+  assert.ok(formatted.timelineText.includes('[id:om_2][2026-11-24 10:02][同事:张三] [image]'));
+  assert.ok(formatted.timelineText.includes('[id:om_3][2026-11-24 10:05][我:Joey] 好的我看下'));
+
+  const sliced = selectWindowMessages(formatted.sortedMessages, 'om_1', 'om_2');
+  assert.deepEqual(
+    sliced.map((m) => m.message_id),
+    ['om_1', 'om_2']
+  );
+
+  const fallbackSliced = selectWindowMessages(formatted.sortedMessages, 'om_missing', 'om_other');
+  assert.equal(fallbackSliced.length, 3);
+});
+
+test('materializeSelectedWindow downloads media for selected window as user, chunks <=50, extracts previews/docs, and preserves message_app_link', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-agy-lookup-'));
+  try {
+    const logPath = path.join(dir, 'fault.log');
+    fs.writeFileSync(logPath, 'ERR_CODE=E03\nBUS_VOLT=450V\n', 'utf8');
+
+    const mgetCalls = [];
+    const docCalls = [];
+    const uatQueue = createPassthroughUatQueue();
+    const mockCli = {
+      async mgetMessages(opts) {
+        mgetCalls.push(opts);
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            data: {
+              messages: opts.messageIds.map((id) => ({
+                message_id: id,
+                msg_type: 'file',
+                body: { content: JSON.stringify({ file_key: `fk_${id}`, file_name: 'fault.log' }) },
+                resources: [
+                  {
+                    message_id: id,
+                    key: `fk_${id}`,
+                    type: 'file',
+                    local_path: 'fault.log',
+                    size_bytes: 28,
+                  },
+                ],
+              })),
+            },
+          },
+        };
+      },
+      async fetchDoc({ url }) {
+        docCalls.push(url);
+        return {
+          ok: true,
+          data: { ok: true, data: { document: { document_id: 'D1', content: 'Doc body' } } },
+        };
+      },
+    };
+
+    const selectedMessages = [
+      {
+        message_id: 'om_txt',
+        msg_type: 'text',
+        create_time: '1000',
+        content: '日志和文档见 https://corp.feishu.cn/docx/D1',
+        message_app_link: 'https://applink.feishu.cn/client/message/open?messageId=om_txt&position=10',
+      },
+      {
+        message_id: 'om_big',
+        msg_type: 'file',
+        create_time: '1500',
+        content: '超大附件',
+        resources: [{ message_id: 'om_big', key: 'fk_big', type: 'file', name: 'huge.zip', size_bytes: 20 * 1024 * 1024 }],
+      },
+      ...Array.from({ length: 55 }, (_, i) => ({
+        message_id: `om_media_${i}`,
+        msg_type: 'file',
+        create_time: String(2000 + i),
+        content: `附件 ${i}`,
+        message_app_link: `https://applink.feishu.cn/client/message/open?messageId=om_media_${i}&position=${100 + i}`,
+      })),
+    ];
+
+    const result = await materializeSelectedWindow({
+      selectedMessages,
+      target: { kind: 'p2p', chatId: 'oc_p2p', userId: 'ou_col', label: '张三' },
+      larkCli: mockCli,
+      uatQueue,
+      resourceDir: dir,
+      maxAttachmentBytes: 15 * 1024 * 1024,
+    });
+
+    // 55 eligible media messages -> 2 mget chunks (50 + 5), om_big skipped pre-download
+    assert.equal(mgetCalls.length, 2);
+    assert.equal(mgetCalls[0].as, 'user');
+    assert.equal(mgetCalls[0].messageIds.length, 50);
+    assert.equal(mgetCalls[1].messageIds.length, 5);
+    assert.equal(mgetCalls.flatMap((c) => c.messageIds).includes('om_big'), false);
+
+    assert.equal(docCalls.length, 1);
+    assert.equal(result.docExcerpts.length, 1);
+    assert.ok(result.attachmentPreviews.some((p) => p.status === 'skipped_large' && p.name === 'huge.zip'));
+    assert.ok(
+      result.attachmentPreviews.some(
+        (p) => p.status === 'previewed' && p.name === 'fault.log' && p.previewText.includes('ERR_CODE=E03')
+      )
+    );
+    assert.equal(
+      result.sourceAppLink,
+      'https://applink.feishu.cn/client/message/open?messageId=om_media_54&position=154'
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

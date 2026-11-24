@@ -10,6 +10,11 @@ export function resolveLarkCliBin(preferredPath) {
     return preferredPath.trim();
   }
 
+  const envBin = process.env.LARK_CLI_BIN;
+  if (typeof envBin === 'string' && envBin.trim()) {
+    return envBin.trim();
+  }
+
   if (process.platform === 'win32') {
     if (fs.existsSync(DEFAULT_LARK_CLI_EXE)) {
       return DEFAULT_LARK_CLI_EXE;
@@ -17,12 +22,21 @@ export function resolveLarkCliBin(preferredPath) {
 
     const pathEnv = process.env.PATH || process.env.Path || '';
     const dirs = pathEnv.split(path.delimiter).filter(Boolean);
-    for (const candidateName of ['lark-cli.exe', 'lark-cli.cmd']) {
-      for (const dir of dirs) {
-        const candidate = path.join(dir, candidateName);
-        if (fs.existsSync(candidate)) {
-          return candidate;
+    for (const dir of dirs) {
+      const exeCandidate = path.join(dir, 'lark-cli.exe');
+      if (fs.existsSync(exeCandidate)) {
+        return exeCandidate;
+      }
+    }
+
+    for (const dir of dirs) {
+      const cmdCandidate = path.join(dir, 'lark-cli.cmd');
+      if (fs.existsSync(cmdCandidate)) {
+        const siblingExe = path.join(dir, 'node_modules', '@larksuite', 'cli', 'bin', 'lark-cli.exe');
+        if (fs.existsSync(siblingExe)) {
+          return siblingExe;
         }
+        return cmdCandidate;
       }
     }
 
@@ -38,20 +52,68 @@ function tryParseJson(text) {
   try {
     return JSON.parse(trimmed);
   } catch {
+    // Fallback 1: parse lines from bottom up to recover JSON surrounded by warning/notice lines
+    const lines = trimmed.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i].trim();
+      if (!line || (!line.startsWith('{') && !line.startsWith('['))) continue;
+      try {
+        return JSON.parse(line);
+      } catch {
+        // continue searching upward
+      }
+    }
+
+    // Fallback 2: extract first '{' to last '}' (or '[' to ']') for multi-line JSON with noisy prefix/suffix
+    const firstBrace = trimmed.indexOf('{');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+      } catch {
+        // fall through
+      }
+    }
+
+    const firstBracket = trimmed.indexOf('[');
+    const lastBracket = trimmed.lastIndexOf(']');
+    if (firstBracket !== -1 && lastBracket > firstBracket) {
+      try {
+        return JSON.parse(trimmed.slice(firstBracket, lastBracket + 1));
+      } catch {
+        // fall through
+      }
+    }
+
     return null;
   }
+}
+
+function hasNonEmptyError(errVal) {
+  if (typeof errVal === 'string') return errVal.trim().length > 0;
+  if (errVal && typeof errVal === 'object') return Object.keys(errVal).length > 0;
+  return Boolean(errVal);
 }
 
 function extractError(data, stderr, exitCode, timedOut) {
   if (timedOut) {
     return { type: 'timeout', message: 'lark-cli command timed out', exitCode };
   }
-  if (data && typeof data === 'object' && data.error) {
-    return data.error;
+  if (data && typeof data === 'object') {
+    if (hasNonEmptyError(data.error)) {
+      return typeof data.error === 'string' ? { type: 'cli_error', message: data.error } : data.error;
+    }
+    if (data.data && typeof data.data === 'object' && hasNonEmptyError(data.data.error)) {
+      return typeof data.data.error === 'string'
+        ? { type: 'cli_error', message: data.data.error }
+        : data.data.error;
+    }
   }
   const stderrJson = tryParseJson(stderr);
-  if (stderrJson && typeof stderrJson === 'object' && stderrJson.error) {
-    return stderrJson.error;
+  if (stderrJson && typeof stderrJson === 'object' && hasNonEmptyError(stderrJson.error)) {
+    return typeof stderrJson.error === 'string'
+      ? { type: 'cli_error', message: stderrJson.error }
+      : stderrJson.error;
   }
   const message = (stderr || '').trim() || `lark-cli exited with code ${exitCode}`;
   return { type: 'cli_error', message, exitCode };
@@ -90,13 +152,20 @@ export class LarkCli {
           stdio: ['pipe', 'pipe', 'pipe'],
         });
       } catch (err) {
+        const isWinBatchEinval =
+          process.platform === 'win32' &&
+          /\.(cmd|bat)$/i.test(this.binPath) &&
+          err?.code === 'EINVAL';
+        const message = isWinBatchEinval
+          ? `Cannot execute Windows batch shim "${this.binPath}" with shell: false (EINVAL). Set LARK_CLI_BIN or install lark-cli.exe.`
+          : err?.message || String(err);
         finish({
           ok: false,
           exitCode: -1,
           stdout: '',
-          stderr: err?.message || String(err),
+          stderr: message,
           data: null,
-          error: { type: 'spawn_error', message: err?.message || String(err) },
+          error: { type: 'spawn_error', message },
         });
         return;
       }
@@ -175,10 +244,16 @@ export class LarkCli {
         const stderr = Buffer.concat(stderrChunks).toString('utf8');
         const data = tryParseJson(stdout);
         const exitCode = code ?? (timedOut ? -1 : 1);
+        const nestedError =
+          data && typeof data === 'object' && data.data && typeof data.data === 'object'
+            ? data.data.error
+            : null;
         const ok =
           !timedOut &&
           exitCode === 0 &&
-          !(data && typeof data === 'object' && data.ok === false);
+          !(data && typeof data === 'object' && data.ok === false) &&
+          !hasNonEmptyError(data?.error) &&
+          !hasNonEmptyError(nestedError);
 
         const result = {
           ok,
@@ -213,6 +288,24 @@ export class LarkCli {
       ...(idempotencyKey ? ['--idempotency-key', String(idempotencyKey).slice(0, 50)] : []),
     ];
     const stdin = typeof card === 'string' ? card : JSON.stringify(card);
+    return this.exec(args, { stdin });
+  }
+
+  sendPlainText({ userId, text, idempotencyKey } = {}) {
+    const args = [
+      'im',
+      '+messages-send',
+      '--as',
+      'bot',
+      '--user-id',
+      userId,
+      '--msg-type',
+      'text',
+      '--content',
+      '-',
+      ...(idempotencyKey ? ['--idempotency-key', String(idempotencyKey).slice(0, 50)] : []),
+    ];
+    const stdin = JSON.stringify({ text: String(text ?? '') });
     return this.exec(args, { stdin });
   }
 
@@ -255,21 +348,63 @@ export class LarkCli {
     return this.exec(args, { cwd });
   }
 
-  listChatMessages({ chatId, start, end, pageSize = 20, as = 'user' }) {
+  listChatMessages({ chatId, userId, start, end, pageSize = 20, pageToken, noReactions = false, as = 'user' } = {}) {
     const args = [
       'im',
       '+chat-messages-list',
       '--as',
       as,
-      '--chat-id',
-      chatId,
+      ...(chatId ? ['--chat-id', chatId] : []),
+      ...(!chatId && userId ? ['--user-id', userId] : []),
       '--order',
       'desc',
       '--page-size',
       String(pageSize),
+      ...(pageToken ? ['--page-token', pageToken] : []),
       ...(start ? ['--start', start] : []),
       ...(end ? ['--end', end] : []),
+      ...(noReactions ? ['--no-reactions'] : []),
       '--json',
+    ];
+    return this.exec(args);
+  }
+
+  searchUsers({ query, hasChatted = true, pageSize = 10 } = {}) {
+    const args = [
+      'contact',
+      '+search-user',
+      '--as',
+      'user',
+      '--query',
+      String(query ?? ''),
+      ...(hasChatted ? ['--has-chatted'] : []),
+      '--page-size',
+      String(pageSize),
+      '--format',
+      'json',
+    ];
+    return this.exec(args);
+  }
+
+  searchChats({
+    query,
+    disableSearchByUser = true,
+    searchTypes = 'private,public_joined,external',
+    pageSize = 10,
+  } = {}) {
+    const args = [
+      'im',
+      '+chat-search',
+      '--as',
+      'user',
+      '--query',
+      String(query ?? ''),
+      ...(disableSearchByUser ? ['--disable-search-by-user'] : []),
+      ...(searchTypes ? ['--search-types', searchTypes] : []),
+      '--page-size',
+      String(pageSize),
+      '--format',
+      'json',
     ];
     return this.exec(args);
   }

@@ -10,7 +10,14 @@ import { loadConfig, reloadRepos } from '../src/config.mjs';
 import { MessageDebouncer } from '../src/core/debouncer.mjs';
 import { SingleFlightQueue, acquireSingleInstanceLock } from '../src/core/locks.mjs';
 import { CopilotDb } from '../src/store/db.mjs';
-import { CASE_STATES, resolveProjectPath } from '../src/types.mjs';
+import {
+  CARD_ACTIONS,
+  CASE_STATES,
+  IN_FLIGHT_CASE_STATES,
+  INTENTS,
+  TERMINAL_CASE_STATES,
+  resolveProjectPath,
+} from '../src/types.mjs';
 
 const tempDirs = [];
 
@@ -123,6 +130,148 @@ describe('config', () => {
     assert.equal(cfg.triage.recycleAfterTurns, 10);
     assert.equal(cfg.flagPoller.enabled, true);
     assert.equal(cfg.flagPoller.intervalMs, 60000);
+    assert.equal(cfg.flagPoller.flagDebounceMs, 4000);
+    assert.deepEqual(cfg.lookup, {
+      pageSize: 25,
+      maxPages: 3,
+      maxMessages: 60,
+      expandStep: 20,
+      maxLookbackDays: 7,
+      maxAttachmentBytes: 15728640,
+    });
+    assert.deepEqual(cfg.watchdog, {
+      processName: 'Feishu.exe',
+      pollIntervalMs: 3000,
+      exitGraceMs: 120000,
+      pipeName: '\\\\.\\pipe\\feishu-agy-copilot-ctl',
+    });
+  });
+
+  it('rejects duplicate repo ids, validates triage.mode, handles debounce maxWaitMs < textMs, and applies env bin overrides', () => {
+    const dir = makeTempDir();
+    const cfgPath = path.join(dir, 'repos.json');
+
+    // Duplicate repo.id
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ownerOpenId: 'ou_1',
+        appId: 'cli_1',
+        repos: [
+          { id: 'dup', path: 'D:\\a' },
+          { id: 'dup', path: 'D:\\b' },
+        ],
+      }),
+      'utf8',
+    );
+    assert.throws(() => loadConfig(cfgPath), /duplicate repo id "dup"/);
+    assert.throws(() => reloadRepos(cfgPath), /duplicate repo id "dup"/);
+
+    // triage.mode validation, debounce clamping, lookup/watchdog/flagDebounceMs, bin overrides
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ownerOpenId: 'ou_1',
+        appId: 'cli_1',
+        agyBin: 'C:\\custom\\agy.exe',
+        larkCliBin: 'C:\\custom\\lark-cli.exe',
+        flagPoller: { flagDebounceMs: 0 },
+        debounce: { textMs: 12000, mediaMs: 15000, maxWaitMs: 5000 },
+        triage: { mode: 'oneshot' },
+        lookup: { pageSize: 10, maxPages: 5, maxAttachmentBytes: 1024 },
+        watchdog: { exitGraceMs: 0, pollIntervalMs: 1500 },
+      }),
+      'utf8',
+    );
+
+    const prevAgy = process.env.AGY_BIN;
+    const prevLark = process.env.LARK_CLI_BIN;
+    try {
+      delete process.env.AGY_BIN;
+      delete process.env.LARK_CLI_BIN;
+      const cfg1 = loadConfig(cfgPath);
+      assert.equal(cfg1.agyBin, 'C:\\custom\\agy.exe');
+      assert.equal(cfg1.larkCliBin, 'C:\\custom\\lark-cli.exe');
+      assert.equal(cfg1.triage.mode, 'oneshot');
+      assert.equal(cfg1.flagPoller.flagDebounceMs, 0);
+      assert.equal(cfg1.debounce.maxWaitMs, 12000);
+      assert.equal(cfg1.lookup.pageSize, 10);
+      assert.equal(cfg1.lookup.maxPages, 5);
+      assert.equal(cfg1.lookup.maxAttachmentBytes, 1024);
+      assert.equal(cfg1.watchdog.exitGraceMs, 0);
+      assert.equal(cfg1.watchdog.pollIntervalMs, 1500);
+
+      process.env.AGY_BIN = 'D:\\env\\agy.exe';
+      process.env.LARK_CLI_BIN = 'D:\\env\\lark.exe';
+      const cfg2 = loadConfig(cfgPath);
+      assert.equal(cfg2.agyBin, 'D:\\env\\agy.exe');
+      assert.equal(cfg2.larkCliBin, 'D:\\env\\lark.exe');
+    } finally {
+      if (prevAgy === undefined) delete process.env.AGY_BIN;
+      else process.env.AGY_BIN = prevAgy;
+      if (prevLark === undefined) delete process.env.LARK_CLI_BIN;
+      else process.env.LARK_CLI_BIN = prevLark;
+    }
+
+    // Invalid triage.mode falls back to 'stream'
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ownerOpenId: 'ou_1',
+        appId: 'cli_1',
+        triage: { mode: 'invalid-mode' },
+      }),
+      'utf8',
+    );
+    assert.equal(loadConfig(cfgPath).triage.mode, 'stream');
+  });
+});
+
+describe('schemas and types contracts', () => {
+  it('validates schemas/demand-window.schema.json, schemas/code-qa.schema.json, and src/types.mjs', () => {
+    const dwSchema = JSON.parse(
+      fs.readFileSync(resolveProjectPath('schemas', 'demand-window.schema.json'), 'utf8'),
+    );
+    assert.equal(dwSchema.type, 'object');
+    assert.deepEqual(dwSchema.properties.decision.enum, [
+      'READY_CODE_QA',
+      'READY_TASK',
+      'NEED_CLARIFICATION',
+      'NEED_MORE_HISTORY',
+      'NO_ACTIVE_DEMAND',
+    ]);
+    assert.deepEqual(dwSchema.properties.confidence.enum, ['HIGH', 'MID', 'LOW']);
+    assert.deepEqual(dwSchema.properties.task_draft.required, ['summary', 'description', 'due_iso']);
+    assert.equal(dwSchema.required.length, 12);
+
+    const qaSchema = JSON.parse(
+      fs.readFileSync(resolveProjectPath('schemas', 'code-qa.schema.json'), 'utf8'),
+    );
+    assert.deepEqual(qaSchema.properties.confidence.enum, ['HIGH', 'MID', 'LOW']);
+    assert.equal(qaSchema.properties.checked_macros.type, 'array');
+    assert.deepEqual(qaSchema.required, [
+      'internal_analysis',
+      'evidence_files',
+      'external_reply_draft',
+      'needs_more_info',
+      'followup_questions',
+    ]);
+
+    assert.equal(CASE_STATES.PENDING_TARGET_PICK, 'PENDING_TARGET_PICK');
+    assert.equal(CASE_STATES.PENDING_APPROVAL, 'PENDING_APPROVAL');
+    assert.equal(TERMINAL_CASE_STATES.has(CASE_STATES.COMPLETED), true);
+    assert.equal(TERMINAL_CASE_STATES.has(CASE_STATES.IGNORED), true);
+    assert.equal(IN_FLIGHT_CASE_STATES.has(CASE_STATES.ENRICHING), true);
+    assert.equal(IN_FLIGHT_CASE_STATES.has(CASE_STATES.TRIAGING), true);
+    assert.equal(IN_FLIGHT_CASE_STATES.has(CASE_STATES.ANALYZING_CODE), true);
+    assert.equal(INTENTS.NEED_MORE_HISTORY, 'NEED_MORE_HISTORY');
+    assert.equal(INTENTS.NO_ACTIVE_DEMAND, 'NO_ACTIVE_DEMAND');
+    assert.equal(CARD_ACTIONS.PICK_LOOKUP_TARGET, 'pick_lookup_target');
+    assert.equal(CARD_ACTIONS.APPROVE_RECOMMENDED_REPO, 'approve_recommended_repo');
+    assert.equal(CARD_ACTIONS.LOAD_MORE_HISTORY, 'load_more_history');
+    assert.equal(CARD_ACTIONS.CONVERT_TO_TASK, 'convert_to_task');
+    assert.equal(CARD_ACTIONS.CONVERT_TO_CODE_QA, 'convert_to_code_qa');
+    assert.equal(CARD_ACTIONS.RECHECK_AUTH, 'recheck_auth');
   });
 });
 
@@ -248,12 +397,143 @@ describe('CopilotDb', () => {
     try {
       const modeRow = fileDb.db.prepare('PRAGMA journal_mode').get();
       assert.equal(modeRow.journal_mode, 'wal');
+      const versionRow = fileDb.db.prepare('PRAGMA user_version').get();
+      assert.equal(versionRow.user_version, 2);
+
+      const indexes = fileDb.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+        .all()
+        .map((r) => r.name);
+      assert.ok(indexes.includes('idx_cases_inbox_card'));
+      assert.ok(indexes.includes('idx_cases_source_msg'));
+      assert.ok(indexes.includes('idx_seen_received_at'));
+      assert.ok(indexes.includes('idx_cases_state_updated'));
+
       fileDb.setKv('k', 'v');
       assert.equal(fileDb.getKv('k'), 'v');
       assert.equal(fs.existsSync(fileDbPath), true);
+
+      const cp = fileDb.checkpoint('PASSIVE');
+      assert.ok(cp !== null && typeof cp === 'object');
+      assert.throws(() => fileDb.checkpoint('BOGUS'), RangeError);
     } finally {
       fileDb.close();
       fileDb.close(); // idempotent close
+    }
+  });
+
+  it('supports transitionCase, lookup helpers, listInFlightCases, and pruneExpiredData', () => {
+    const db = new CopilotDb(':memory:');
+    try {
+      assert.equal(db.checkpoint('PASSIVE'), null);
+
+      db.createCase({
+        case_id: 'c_inflight',
+        state: CASE_STATES.ANALYZING_CODE,
+        source_msg_id: 'om_src_1',
+        inbox_card_msg_id: 'om_card_1',
+      });
+      db.createCase({
+        case_id: 'c_pending',
+        state: CASE_STATES.PENDING_APPROVAL,
+        source_msg_id: 'om_src_2',
+        inbox_card_msg_id: 'om_card_2',
+      });
+
+      assert.throws(() => db.transitionCase('c_pending', []), TypeError);
+      assert.throws(() => db.transitionCase('c_pending', new Set()), TypeError);
+      assert.throws(() => db.transitionCase('c_pending', 'COLLECTING'), TypeError);
+
+      // Mismatched expected state fails atomically
+      const failRes = db.transitionCase('c_pending', [CASE_STATES.COLLECTING], {
+        state: CASE_STATES.COMPLETED,
+      });
+      assert.equal(failRes.ok, false);
+      assert.equal(failRes.caseData.state, CASE_STATES.PENDING_APPROVAL);
+
+      // Matching state via Set succeeds atomically
+      const okRes = db.transitionCase(
+        'c_pending',
+        new Set([CASE_STATES.PENDING_APPROVAL, CASE_STATES.PENDING_REPO_SELECT]),
+        { state: CASE_STATES.ANALYZING_CODE, repo_id: 'repo_x' },
+      );
+      assert.equal(okRes.ok, true);
+      assert.equal(okRes.caseData.state, CASE_STATES.ANALYZING_CODE);
+      assert.equal(okRes.caseData.repo_id, 'repo_x');
+
+      // Lookup helpers
+      assert.equal(db.getCaseByInboxCardMsgId('om_card_1')?.case_id, 'c_inflight');
+      assert.equal(db.getCaseByInboxCardMsgId('om_missing'), null);
+      assert.equal(db.getCaseBySourceMsgId('om_src_2')?.case_id, 'c_pending');
+      assert.equal(db.getCaseBySourceMsgId(''), null);
+
+      const inFlight = db.listInFlightCases();
+      assert.deepEqual(
+        inFlight.map((c) => c.case_id).sort(),
+        ['c_inflight', 'c_pending'],
+      );
+
+      // Prune expired data: only terminal cases older than TTL deleted
+      const oldTs = Date.now() - 100 * 24 * 60 * 60 * 1000;
+      const recentTs = Date.now() - 1 * 24 * 60 * 60 * 1000;
+      db.createCase({
+        case_id: 'c_old_completed',
+        state: CASE_STATES.COMPLETED,
+        created_at: oldTs,
+        updated_at: oldTs,
+      });
+      db.createCase({
+        case_id: 'c_old_ignored',
+        state: CASE_STATES.IGNORED,
+        created_at: oldTs,
+        updated_at: oldTs,
+      });
+      db.createCase({
+        case_id: 'c_old_error',
+        state: CASE_STATES.ERROR,
+        created_at: oldTs,
+        updated_at: oldTs,
+      });
+      db.createCase({
+        case_id: 'c_old_active',
+        state: CASE_STATES.WAITING_MORE,
+        created_at: oldTs,
+        updated_at: oldTs,
+      });
+      db.createCase({
+        case_id: 'c_recent_completed',
+        state: CASE_STATES.COMPLETED,
+        created_at: recentTs,
+        updated_at: recentTs,
+      });
+
+      db.db
+        .prepare('INSERT INTO seen_messages (message_id, chat_id, sender_id, received_at) VALUES (?, ?, ?, ?)')
+        .run('om_old', 'oc_1', 'ou_1', oldTs);
+      db.db
+        .prepare('INSERT INTO seen_messages (message_id, chat_id, sender_id, received_at) VALUES (?, ?, ?, ?)')
+        .run('om_new', 'oc_1', 'ou_1', recentTs);
+      db.db
+        .prepare('INSERT INTO audit_log (case_id, event_type, detail, created_at) VALUES (?, ?, ?, ?)')
+        .run('c_old_completed', 'OLD', '{}', oldTs);
+      db.db
+        .prepare('INSERT INTO audit_log (case_id, event_type, detail, created_at) VALUES (?, ?, ?, ?)')
+        .run('c_recent_completed', 'NEW', '{}', recentTs);
+
+      const pruned = db.pruneExpiredData({ seenTtlDays: 30, caseTtlDays: 90, auditTtlDays: 90 });
+      assert.equal(pruned.seenDeleted, 1);
+      assert.equal(pruned.casesDeleted, 3);
+      assert.equal(pruned.auditDeleted, 1);
+
+      assert.equal(db.isMessageSeen('om_old'), false);
+      assert.equal(db.isMessageSeen('om_new'), true);
+      assert.equal(db.getCase('c_old_completed'), null);
+      assert.equal(db.getCase('c_old_ignored'), null);
+      assert.equal(db.getCase('c_old_error'), null);
+      assert.ok(db.getCase('c_old_active') !== null);
+      assert.ok(db.getCase('c_recent_completed') !== null);
+    } finally {
+      db.close();
     }
   });
 });
@@ -286,8 +566,34 @@ describe('acquireSingleInstanceLock', () => {
     // Simulate corrupt lockfile
     fs.writeFileSync(lockPath, '{not valid json', 'utf8');
     const lock3 = acquireSingleInstanceLock(lockPath);
-    assert.equal(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid, process.pid);
+    const lock3Data = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    assert.equal(lock3Data.pid, process.pid);
+    assert.ok(typeof lock3Data.instanceId === 'string' && lock3Data.instanceId.length > 0);
+    assert.equal(lock3Data.execName, path.basename(process.execPath));
+
+    // release() checks both pid and instanceId; if instanceId changed, release does not unlink
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: process.pid, instanceId: 'different-instance-id', startedAt: Date.now() }),
+      'utf8',
+    );
     lock3.release();
+    assert.equal(fs.existsSync(lockPath), true);
+    fs.unlinkSync(lockPath);
+
+    // Custom isPidAliveFn overrides PID liveness check deterministically
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: 424242, instanceId: 'stale-inst', startedAt: Date.now() }),
+      'utf8',
+    );
+    assert.throws(
+      () => acquireSingleInstanceLock(lockPath, { isPidAliveFn: () => true }),
+      /Another feishu-agy-copilot instance is already running/,
+    );
+    const lock4 = acquireSingleInstanceLock(lockPath, { isPidAliveFn: () => false });
+    assert.equal(JSON.parse(fs.readFileSync(lockPath, 'utf8')).instanceId, lock4.instanceId);
+    lock4.release();
   });
 
   it('blocks when a live child process holds the lock and recovers across concurrent stale contenders', async () => {
@@ -415,6 +721,21 @@ describe('SingleFlightQueue', () => {
     const afterSyncErrPromise = queue.run(async () => 'recovered');
     await assert.rejects(syncErrPromise, /sync boom/);
     assert.equal(await afterSyncErrPromise, 'recovered');
+    assert.equal(queue.pending, 0);
+  });
+
+  it('times out hung task without blocking subsequent queued tasks', async () => {
+    const queue = new SingleFlightQueue();
+    const t0 = Date.now();
+    const hungPromise = queue.run(
+      () => delay(200),
+      { timeoutMs: 30 },
+    );
+    const nextPromise = queue.run(async () => 'after-timeout');
+
+    await assert.rejects(hungPromise, /timed out after 30ms/);
+    assert.equal(await nextPromise, 'after-timeout');
+    assert.ok(Date.now() - t0 < 150);
     assert.equal(queue.pending, 0);
   });
 });
@@ -577,6 +898,26 @@ describe('MessageDebouncer', () => {
       assert.equal(debouncer2._buckets.size, 0);
     } finally {
       debouncer2.dispose();
+    }
+
+    // Immediate flush (maxWaitMs = 0) with synchronous throw in onFlush must be caught by onError
+    const syncErrors = [];
+    const debouncer3 = new MessageDebouncer({
+      textMs: 0,
+      mediaMs: 0,
+      maxWaitMs: 0,
+      onFlush: () => {
+        throw new Error('immediate sync boom');
+      },
+      onError: (err, ctx) => syncErrors.push({ message: err.message, key: ctx.key }),
+    });
+
+    try {
+      assert.equal(debouncer3.push('sync-imm', { id: 'm1' }), true);
+      await delay(10);
+      assert.deepEqual(syncErrors, [{ message: 'immediate sync boom', key: 'sync-imm' }]);
+    } finally {
+      debouncer3.dispose();
     }
   });
 });

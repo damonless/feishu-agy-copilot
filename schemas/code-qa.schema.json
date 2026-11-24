@@ -26,6 +26,18 @@
         "type": "string"
       },
       "description": "Specific questions to ask if needs_more_info is true."
+    },
+    "confidence": {
+      "type": "string",
+      "enum": ["HIGH", "MID", "LOW"],
+      "description": "Confidence level for the code root-cause analysis."
+    },
+    "checked_macros": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Build flags, compile-time macros, or feature switches inspected."
     }
   },
   "required": [

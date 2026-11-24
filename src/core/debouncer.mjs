@@ -48,10 +48,7 @@ export class MessageDebouncer {
     const elapsed = now - bucket.firstReceivedAt;
 
     if (elapsed >= this.maxWaitMs) {
-      const result = this._flush(key);
-      if (result && typeof result.catch === 'function') {
-        result.catch((err) => this._handleAsyncError(err, key));
-      }
+      this._scheduleFlushNow(key);
       return true;
     }
 
@@ -62,10 +59,7 @@ export class MessageDebouncer {
     const waitMs = Math.max(0, nextDeadlineAt - now);
 
     if (waitMs === 0 && !hasMedia) {
-      const result = this._flush(key);
-      if (result && typeof result.catch === 'function') {
-        result.catch((err) => this._handleAsyncError(err, key));
-      }
+      this._scheduleFlushNow(key);
       return true;
     }
 
@@ -76,12 +70,16 @@ export class MessageDebouncer {
 
     bucket.deadlineAt = nextDeadlineAt;
     bucket.timer = setTimeout(() => {
-      Promise.resolve()
-        .then(() => this._flush(key))
-        .catch((err) => this._handleAsyncError(err, key));
+      this._scheduleFlushNow(key);
     }, Math.max(1, waitMs));
 
     return true;
+  }
+
+  _scheduleFlushNow(key) {
+    Promise.resolve()
+      .then(() => this._flush(key))
+      .catch((err) => this._handleAsyncError(err, key));
   }
 
   _handleAsyncError(err, key) {
