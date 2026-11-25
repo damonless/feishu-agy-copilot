@@ -10,5 +10,8 @@
     "start": "node src/index.mjs",
     "test": "node --test \"test/**/*.test.mjs\"",
     "smoke": "node scripts/smoke-check.mjs"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.77.0"
   }
 }

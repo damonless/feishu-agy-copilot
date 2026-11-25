@@ -15,6 +15,121 @@ export function parseNdjsonLine(line) {
 }
 
 const DEFAULT_BACKOFF_MS = [2000, 4000, 8000, 16000, 30000];
+const DEFAULT_SYNC_CARD_TIMEOUT_MS = 2200;
+
+function parseJsonObjectSafe(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'object') return raw;
+  if (typeof raw !== 'string') return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function formatPostParagraph(elements) {
+  if (!Array.isArray(elements)) return '';
+  return elements
+    .map((el) => {
+      if (!el || typeof el !== 'object') return '';
+      if (el.tag === 'text') return el.text || '';
+      if (el.tag === 'a') {
+        const href = el.href || '';
+        return el.text ? `[${el.text}](${href})` : href;
+      }
+      if (el.tag === 'at') {
+        return `@${el.user_name || el.user_id || ''}`;
+      }
+      if (el.tag === 'img') return '[image]';
+      if (el.tag === 'media') return '[media]';
+      return el.text || '';
+    })
+    .join('');
+}
+
+export function normalizeSdkMessageEvent(data) {
+  const sender = data?.sender || {};
+  const msg = data?.message || data || {};
+  const messageType = msg.message_type || 'text';
+  let content;
+  let rawContent;
+
+  if (messageType === 'text') {
+    const parsed = parseJsonObjectSafe(msg.content);
+    if (typeof parsed?.text === 'string') {
+      content = parsed.text;
+    } else {
+      content = typeof msg.content === 'string' ? msg.content : String(msg.content ?? '');
+    }
+  } else if (messageType === 'post') {
+    rawContent = msg.content;
+    const obj = parseJsonObjectSafe(msg.content);
+    const post = obj?.zh_cn || obj?.en_us || obj;
+    if (post && typeof post === 'object') {
+      const lines = [];
+      if (typeof post.title === 'string' && post.title.trim()) {
+        lines.push(post.title);
+      }
+      if (Array.isArray(post.content)) {
+        for (const paragraph of post.content) {
+          lines.push(formatPostParagraph(paragraph));
+        }
+      }
+      content =
+        lines.length > 0
+          ? lines.join('\n')
+          : typeof msg.content === 'string'
+            ? msg.content
+            : String(msg.content ?? '');
+    } else {
+      content = typeof msg.content === 'string' ? msg.content : String(msg.content ?? '');
+    }
+  } else {
+    rawContent = msg.content;
+    content = typeof msg.content === 'string' ? msg.content : String(msg.content ?? '');
+  }
+
+  return {
+    message_id: msg.message_id || '',
+    root_id: msg.root_id || '',
+    parent_id: msg.parent_id || '',
+    thread_id: msg.thread_id || '',
+    chat_id: msg.chat_id || '',
+    chat_type: msg.chat_type || '',
+    message_type: messageType,
+    create_time: msg.create_time ? String(msg.create_time) : '',
+    content,
+    ...(rawContent !== undefined ? { raw_content: rawContent } : {}),
+    mentions: Array.isArray(msg.mentions) ? msg.mentions : [],
+    sender_id: sender.sender_id?.open_id || sender.open_id || '',
+    sender_type: sender.sender_type || 'user',
+  };
+}
+
+export function normalizeSdkCardActionEvent(data) {
+  const action = data?.action || {};
+  const context = data?.context || {};
+  const operator = data?.operator || {};
+
+  return {
+    type: 'card.action.trigger',
+    event_id: data?.event_id || data?.header?.event_id || '',
+    timestamp: String(data?.create_time || Date.now()),
+    operator_id: operator.open_id || '',
+    message_id: context.open_message_id || data?.open_message_id || '',
+    chat_id: context.open_chat_id || data?.open_chat_id || '',
+    token: data?.token || '',
+    action_tag: action.tag || '',
+    action_name: action.name || '',
+    action_value: action.value ?? '',
+    form_value: action.form_value ?? '',
+    input_value: action.input_value ?? '',
+    option: action.option ?? '',
+    options: action.options ?? '',
+    checked: action.checked,
+  };
+}
 
 export class LarkEventBus extends EventEmitter {
   constructor({
@@ -24,6 +139,12 @@ export class LarkEventBus extends EventEmitter {
     cwd,
     logger,
     backoffMs = DEFAULT_BACKOFF_MS,
+    appId = '',
+    appSecret = '',
+    useNativeWs,
+    sdkModule = null,
+    cardActionHandler = null,
+    syncCardTimeoutMs = DEFAULT_SYNC_CARD_TIMEOUT_MS,
   } = {}) {
     super();
     this.binPath = larkCli?.binPath || resolveLarkCliBin(binPath);
@@ -31,9 +152,27 @@ export class LarkEventBus extends EventEmitter {
     this.cwd = cwd || larkCli?.cwd || process.cwd();
     this.logger = logger || console;
     this.backoffMs = Array.isArray(backoffMs) && backoffMs.length > 0 ? backoffMs : DEFAULT_BACKOFF_MS;
+    this.appId = typeof appId === 'string' ? appId.trim() : String(appId ?? '').trim();
+    this.appSecret = typeof appSecret === 'string' ? appSecret.trim() : String(appSecret ?? '').trim();
+    this.useNativeWs =
+      useNativeWs !== undefined ? Boolean(useNativeWs) : Boolean(this.appId && this.appSecret);
+    this.mode = this.useNativeWs ? 'native_ws' : 'cli';
+    this.sdkModule = sdkModule;
+    this._cardActionHandler = typeof cardActionHandler === 'function' ? cardActionHandler : null;
+    const parsedTimeout = Number(syncCardTimeoutMs);
+    this.syncCardTimeoutMs =
+      Number.isFinite(parsedTimeout) && parsedTimeout > 0
+        ? parsedTimeout
+        : DEFAULT_SYNC_CARD_TIMEOUT_MS;
+    this._wsClient = null;
+    this._wsStartSeq = 0;
     this.stopping = false;
     this.started = false;
     this.consumers = new Map();
+  }
+
+  setCardActionHandler(fn) {
+    this._cardActionHandler = typeof fn === 'function' ? fn : null;
   }
 
   start() {
@@ -42,8 +181,99 @@ export class LarkEventBus extends EventEmitter {
     }
     this.stopping = false;
     this.started = true;
+    if (this.useNativeWs) {
+      void this.#startNativeWs();
+      return;
+    }
     this.#spawnConsumer('im.message.receive_v1', 'message');
     this.#spawnConsumer('card.action.trigger', 'card_action');
+  }
+
+  async #startNativeWs() {
+    const seq = ++this._wsStartSeq;
+    try {
+      const sdk = this.sdkModule || (await import('@larksuiteoapi/node-sdk'));
+      if (this.stopping || seq !== this._wsStartSeq) return;
+
+      const eventDispatcher = new sdk.EventDispatcher({
+        loggerLevel: sdk.LoggerLevel?.warn ?? 2,
+      }).register({
+        'im.message.receive_v1': async (data) => {
+          if (!this.stopping) {
+            this.emit('message', normalizeSdkMessageEvent(data));
+          }
+        },
+        'card.action.trigger': async (data) => {
+          if (this.stopping) return {};
+          const ev = normalizeSdkCardActionEvent(data);
+          if (!this._cardActionHandler) {
+            this.emit('card_action', ev);
+            return {};
+          }
+          let timer = null;
+          try {
+            const timeoutPromise = new Promise((resolve) => {
+              timer = setTimeout(() => {
+                this.logger.warn?.(
+                  `[LarkEventBus][native_ws] cardActionHandler timed out after ${this.syncCardTimeoutMs}ms`
+                );
+                resolve(null);
+              }, this.syncCardTimeoutMs);
+            });
+            const result = await Promise.race([
+              Promise.resolve().then(() => this._cardActionHandler(ev)),
+              timeoutPromise,
+            ]);
+            if (result && (result.card || result.toast)) {
+              return {
+                ...(result.toast ? { toast: result.toast } : {}),
+                ...(result.card ? { card: { type: 'raw', data: result.card } } : {}),
+              };
+            }
+            return {};
+          } catch (err) {
+            this.logger.error?.(
+              '[LarkEventBus][native_ws] cardActionHandler error:',
+              err?.message || err
+            );
+            return {};
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        },
+      });
+
+      const wsClient = new sdk.WSClient({
+        appId: this.appId,
+        appSecret: this.appSecret,
+        domain: sdk.Domain?.Feishu ?? 0,
+        loggerLevel: sdk.LoggerLevel?.warn ?? 2,
+        onReady: () => {
+          this.logger.info?.('[LarkEventBus][native_ws] connected');
+          this.emit('ready', { eventKey: 'native_ws' });
+        },
+        onReconnecting: () => this.logger.warn?.('[LarkEventBus][native_ws] reconnecting...'),
+        onReconnected: () => this.logger.info?.('[LarkEventBus][native_ws] reconnected'),
+        onError: (err) =>
+          this.logger.error?.('[LarkEventBus][native_ws] error:', err?.message || err),
+      });
+
+      this._wsClient = wsClient;
+      await wsClient.start({ eventDispatcher });
+
+      if (this.stopping || seq !== this._wsStartSeq) {
+        try {
+          wsClient.close?.({ force: true });
+        } catch {
+          // ignore ws close errors
+        }
+        if (this._wsClient === wsClient) {
+          this._wsClient = null;
+        }
+      }
+    } catch (err) {
+      this.logger.error?.('[LarkEventBus][native_ws] failed to start:', err?.message || err);
+    }
   }
 
   #spawnConsumer(eventKey, emitName, attempt = 0) {
@@ -198,6 +428,17 @@ export class LarkEventBus extends EventEmitter {
   async stop() {
     this.stopping = true;
     this.started = false;
+    this._wsStartSeq += 1;
+
+    if (this._wsClient) {
+      const ws = this._wsClient;
+      this._wsClient = null;
+      try {
+        ws.close?.({ force: true });
+      } catch {
+        // ignore ws close errors
+      }
+    }
 
     const closePromises = [];
     for (const state of this.consumers.values()) {

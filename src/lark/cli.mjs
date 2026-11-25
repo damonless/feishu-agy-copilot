@@ -302,7 +302,24 @@ export class LarkCli {
     });
   }
 
-  sendInteractiveCard({ userId, card, idempotencyKey }) {
+  async sendInteractiveCard({ userId, card, idempotencyKey } = {}) {
+    if (this.fastPatcher?.isEnabled?.()) {
+      try {
+        const fastRes = await this.fastPatcher.sendInteractiveCard({ userId, card, idempotencyKey });
+        if (fastRes?.ok) {
+          return fastRes;
+        }
+        this.logger?.warn?.(
+          `[LarkCli] fast_http sendCard failed, falling back to lark-cli: ${fastRes?.error?.message || 'unknown error'}`
+        );
+      } catch (err) {
+        const msg = this.fastPatcher?._sanitize?.(err?.message) || err?.message || 'unknown error';
+        this.logger?.warn?.(
+          `[LarkCli] fast_http sendCard error, falling back to lark-cli: ${msg}`
+        );
+      }
+    }
+
     const args = [
       'im',
       '+messages-send',
@@ -320,7 +337,24 @@ export class LarkCli {
     return this.exec(args, { stdin });
   }
 
-  sendPlainText({ userId, text, idempotencyKey } = {}) {
+  async sendPlainText({ userId, text, idempotencyKey } = {}) {
+    if (this.fastPatcher?.isEnabled?.()) {
+      try {
+        const fastRes = await this.fastPatcher.sendPlainText({ userId, text, idempotencyKey });
+        if (fastRes?.ok) {
+          return fastRes;
+        }
+        this.logger?.warn?.(
+          `[LarkCli] fast_http sendPlainText failed, falling back to lark-cli: ${fastRes?.error?.message || 'unknown error'}`
+        );
+      } catch (err) {
+        const msg = this.fastPatcher?._sanitize?.(err?.message) || err?.message || 'unknown error';
+        this.logger?.warn?.(
+          `[LarkCli] fast_http sendPlainText error, falling back to lark-cli: ${msg}`
+        );
+      }
+    }
+
     const args = [
       'im',
       '+messages-send',

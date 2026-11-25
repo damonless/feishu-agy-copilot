@@ -426,6 +426,29 @@ async function main() {
     });
   }
 
+  // 10. Verify @larksuiteoapi/node-sdk imports cleanly and exposes WSClient, EventDispatcher, Domain
+  try {
+    const larkSdk = await import('@larksuiteoapi/node-sdk');
+    const missingExports = ['WSClient', 'EventDispatcher', 'Domain'].filter(
+      (name) => !larkSdk || !(name in larkSdk) || larkSdk[name] == null
+    );
+    const nativeWsEnabled = Boolean(loadedConfig?.appId && loadedConfig?.appSecret);
+    results.push({
+      name: '@larksuiteoapi/node-sdk',
+      ok: missingExports.length === 0,
+      detail:
+        missingExports.length === 0
+          ? `WSClient/EventDispatcher/Domain available, nativeWs=${nativeWsEnabled ? 'enabled' : 'disabled'}`
+          : `Missing export(s): ${missingExports.join(', ')}`,
+    });
+  } catch (err) {
+    results.push({
+      name: '@larksuiteoapi/node-sdk',
+      ok: false,
+      detail: err?.message || String(err),
+    });
+  }
+
   // Print PASS/FAIL table
   const nameWidth = Math.max(38, ...results.map((r) => r.name.length)) + 2;
   const statusWidth = 8;

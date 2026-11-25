@@ -105,11 +105,54 @@ function isPlainTextOrPostWithoutMedia(msg, rawText) {
   const msgType = getMsgType(msg);
   if (msgType === 'text') return true;
   if (msgType === 'post') {
+    const text = String(rawText || '').trim();
+    if (!text) return false;
+    if (text.startsWith('{') && parseJsonSafe(text)) return false;
     const hasResources = Array.isArray(msg?.resources) && msg.resources.length > 0;
-    const hasMediaTag = /\[(image|file|video|audio|media)\]/i.test(String(rawText || ''));
+    const hasMediaTag = /\[(image|file|video|audio|media)\]/i.test(text);
     return !hasResources && !hasMediaTag;
   }
   return false;
+}
+
+export function createSyncCardContext(timeoutMs = 2000) {
+  let settled = false;
+  let resolvePromise;
+  const promise = new Promise((resolve) => {
+    resolvePromise = resolve;
+  });
+
+  const timer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    resolvePromise(null);
+  }, timeoutMs);
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+
+  return {
+    promise,
+    isSettled() {
+      return settled;
+    },
+    tryConsume(card, toast = null) {
+      if (settled) return false;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise({
+        card: card || null,
+        toast: toast || null,
+      });
+      return true;
+    },
+    finishEmpty() {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise(null);
+    },
+  };
 }
 
 function formatCaseSourceLabel(caseData, ownerOpenId = '') {
@@ -419,6 +462,9 @@ export class CopilotOrchestrator {
     this._listenersBound = true;
     this.eventBus?.on?.('message', this._onMessage);
     this.eventBus?.on?.('card_action', this._onCardAction);
+    if (typeof this.eventBus?.setCardActionHandler === 'function') {
+      this.eventBus.setCardActionHandler((ev) => this.handleCardActionSync(ev));
+    }
     this.flagPoller?.on?.('flag_message', this._onFlagMessage);
   }
 
@@ -427,6 +473,7 @@ export class CopilotOrchestrator {
     this._listenersBound = false;
     this.eventBus?.off?.('message', this._onMessage);
     this.eventBus?.off?.('card_action', this._onCardAction);
+    this.eventBus?.setCardActionHandler?.(null);
     this.flagPoller?.off?.('flag_message', this._onFlagMessage);
   }
 
@@ -608,8 +655,46 @@ export class CopilotOrchestrator {
     return next;
   }
 
-  async _sendOrPatchCaseCard(caseData, card, { allowTerminal = false } = {}) {
+  async _sendOrPatchCaseCard(
+    caseData,
+    card,
+    { allowTerminal = false, syncContext = null, toast = null } = {}
+  ) {
     const caseId = caseData?.case_id;
+    if (syncContext && !syncContext.isSettled()) {
+      const latest = caseId ? this.db.getCase(caseId) : null;
+      if (!allowTerminal && latest?.state === CASE_STATES.IGNORED) {
+        return latest.inbox_card_msg_id || null;
+      }
+
+      const safeCard = ensureCardWithinSizeLimit(card);
+      const cardMsgId = latest?.inbox_card_msg_id || caseData?.inbox_card_msg_id || null;
+      const hasPendingQueue = Boolean(caseId && this._cardPatchQueues.has(caseId));
+      if (syncContext.tryConsume(safeCard, toast)) {
+        if (allowTerminal && hasPendingQueue && cardMsgId) {
+          this._trackTask(
+            this._enqueueCaseCardPatch(caseId, async () => {
+              const newest = caseId ? this.db.getCase(caseId) : null;
+              const targetMsgId = newest?.inbox_card_msg_id || cardMsgId;
+              if (!targetMsgId) return null;
+              const patchRes = await this.larkCli.patchInteractiveCard({
+                messageId: targetMsgId,
+                card: safeCard,
+              });
+              if (!patchRes?.ok) {
+                this.logger.warn?.(
+                  `[Orchestrator] Safety patchInteractiveCard failed for ${targetMsgId}:`,
+                  patchRes?.error?.message || patchRes?.stderr || 'unknown error'
+                );
+              }
+              return targetMsgId;
+            }).catch(() => {})
+          );
+        }
+        return cardMsgId;
+      }
+    }
+
     return this._enqueueCaseCardPatch(caseId, async () => {
       const latest = caseId ? this.db.getCase(caseId) : null;
       if (!allowTerminal && latest?.state === CASE_STATES.IGNORED) {
@@ -1344,6 +1429,7 @@ export class CopilotOrchestrator {
       customBranchOptions = null,
       branchInputDefault = '',
       autoSelectOverride = undefined,
+      syncContext = null,
     } = {}
   ) {
     const repos = this._reloadReposSafe();
@@ -1457,7 +1543,8 @@ export class CopilotOrchestrator {
         branchInputDefault,
         sourceAppLink,
         canLoadMore,
-      })
+      }),
+      { syncContext }
     );
 
     if (typeof this.gitManager?.prewarmRepoBranches === 'function') {
@@ -1819,7 +1906,10 @@ export class CopilotOrchestrator {
     return null;
   }
 
-  async _resolveApprovalRepoAndBranch(caseData, { actionValue = {}, formValues = {} } = {}) {
+  async _resolveApprovalRepoAndBranch(
+    caseData,
+    { actionValue = {}, formValues = {}, syncContext = null } = {}
+  ) {
     const caseId = caseData.case_id;
     const payload = caseData.payload || {};
     const branchSelect = String(formValues.branch_select ?? '').trim();
@@ -1851,6 +1941,7 @@ export class CopilotOrchestrator {
       await this._renderPlatformBranchApprovalCard(workingCase, {
         selectedRepoId: '',
         branchNotice: '⚠️ 请先点击上方目标平台后再开始分析。',
+        syncContext,
       });
       return { ok: false, workingCase };
     }
@@ -1878,6 +1969,7 @@ export class CopilotOrchestrator {
           autoSelectOverride: '',
           branchInputDefault: '',
           branchNotice: `⚠️ 关键词 \`${branchInput}\` 命中 ${resolved.totalMatches} 个分支，请从下方缩小后的下拉列表中选择（或继续输入更精确的分支名）。`,
+          syncContext,
         });
         return { ok: false, workingCase };
       } else {
@@ -1890,6 +1982,7 @@ export class CopilotOrchestrator {
           autoSelectOverride: '',
           branchInputDefault: branchInput,
           branchNotice,
+          syncContext,
         });
         return { ok: false, workingCase };
       }
@@ -1911,6 +2004,7 @@ export class CopilotOrchestrator {
           selectedRepoId: repo.id,
           autoSelectOverride: '',
           branchNotice: '⚠️ 所选分支已不在当前仓库中，请重新选择。',
+          syncContext,
         });
         return { ok: false, workingCase };
       }
@@ -1920,6 +2014,7 @@ export class CopilotOrchestrator {
         selectedRepoId: repo.id,
         autoSelectOverride: '',
         branchNotice: '⚠️ 请先从下拉框选择目标分支，或在输入框填写分支名/关键词后再开始分析。',
+        syncContext,
       });
       return { ok: false, workingCase };
     }
@@ -1939,7 +2034,7 @@ export class CopilotOrchestrator {
     targetRepoId,
     nextOwnerNotes,
     allowedFromStates,
-    { branch = null } = {}
+    { branch = null, syncContext = null } = {}
   ) {
     const caseId = caseData.case_id;
     const payload = caseData.payload || {};
@@ -1961,7 +2056,8 @@ export class CopilotOrchestrator {
           errorMessage: `仓库 \`${targetRepoId || ''}\` 未在 config/repos.json 中找到。`,
           sourceAppLink,
           sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
-        })
+        }),
+        { syncContext }
       );
       return this.db.getCase(caseId);
     }
@@ -1988,6 +2084,7 @@ export class CopilotOrchestrator {
       return await this._renderPlatformBranchApprovalCard(pending, {
         selectedRepoId: repo.id,
         branchNotice: '⚠️ 尚未指定目标分支，请先选择或输入分支。',
+        syncContext,
       });
     }
 
@@ -2075,7 +2172,8 @@ export class CopilotOrchestrator {
         stageText: initialStageText,
         caseId,
         sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
-      })
+      }),
+      { syncContext }
     );
 
     const rawFocusHint = String(payload.lookupQuery?.focusHint || '').trim();
@@ -2305,7 +2403,21 @@ export class CopilotOrchestrator {
     return this._trackTask(this._handleCardActionInternal(event));
   }
 
-  async _handleCardActionInternal(event) {
+  async handleCardActionSync(event) {
+    const syncContext = createSyncCardContext(2000);
+    this._trackTask(
+      this._handleCardActionInternal(event, { syncContext })
+        .catch((err) => {
+          this.logger.error?.('[Orchestrator] handleCardActionSync error:', err?.message || err);
+        })
+        .finally(() => {
+          syncContext.finishEmpty();
+        })
+    );
+    return await syncContext.promise;
+  }
+
+  async _handleCardActionInternal(event, { syncContext = null } = {}) {
     if (!event || typeof event !== 'object') return null;
 
     // Strict Authorization Gate: only ownerOpenId may interact with cards
@@ -2313,6 +2425,7 @@ export class CopilotOrchestrator {
       this.logger.warn?.(
         `[Orchestrator] Ignored unauthorized card_action from operator ${event.operator_id || 'unknown'}`
       );
+      syncContext?.tryConsume(null, { type: 'warning', content: '无权操作该卡片' });
       return null;
     }
 
@@ -2339,6 +2452,7 @@ export class CopilotOrchestrator {
       this.logger.info?.(
         `[Orchestrator] Ignored card_action ${action} for terminal case ${caseId} (${caseData.state})`
       );
+      syncContext?.tryConsume(null, { type: 'info', content: '该卡片已处理完成' });
       return caseData;
     }
 
@@ -2367,7 +2481,11 @@ export class CopilotOrchestrator {
           sourceAppLink,
           sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
         }),
-        { allowTerminal: true }
+        {
+          allowTerminal: true,
+          syncContext,
+          toast: { type: 'info', content: '已忽略' },
+        }
       );
       return current;
     }
@@ -2382,11 +2500,13 @@ export class CopilotOrchestrator {
         this.logger.info?.(
           `[Orchestrator] Coalesced rapid select_repo for case ${caseId} -> ${actionValue.repoId || ''}`
         );
+        syncContext?.tryConsume(null, { type: 'info', content: '正在切换平台...' });
         return this.db.getCase(caseId);
       }
       this.logger.info?.(
         `[Orchestrator] Ignored concurrent card_action ${action} for in-flight case ${caseId}`
       );
+      syncContext?.tryConsume(null, { type: 'info', content: '正在处理中，请稍候' });
       return this.db.getCase(caseId);
     }
     this._activeCaseActions.set(caseId, action);
@@ -2439,7 +2559,7 @@ export class CopilotOrchestrator {
                 detailMarkdown: `已选择同事 **${candidate.label || candidate.userId}**，但当前没有历史私聊会话，无法拉取聊天记录。`,
                 sourceLabel: formatCaseSourceLabel(closed, this.config.ownerOpenId),
               }),
-              { allowTerminal: true }
+              { allowTerminal: true, syncContext }
             );
             break;
           }
@@ -2458,7 +2578,8 @@ export class CopilotOrchestrator {
               stageText: `⏳ 正在拉取「${candidate.label || candidate.chatId}」近期消息与诉求...`,
               caseId,
               sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
-            })
+            }),
+            { syncContext }
           );
           await this._runDemandWindowPipeline(current, candidate);
           break;
@@ -2484,7 +2605,8 @@ export class CopilotOrchestrator {
               stageText: '⏳ 正在往前扩展历史消息窗口并重新提取诉求...',
               caseId,
               sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
-            })
+            }),
+            { syncContext }
           );
           await this._runDemandWindowPipeline(current, payload.lookupTarget, {
             extraMessagesCount: nextExtra,
@@ -2503,6 +2625,7 @@ export class CopilotOrchestrator {
           const resolved = await this._resolveApprovalRepoAndBranch(caseData, {
             actionValue,
             formValues,
+            syncContext,
           });
           if (!resolved.ok) {
             break;
@@ -2513,7 +2636,7 @@ export class CopilotOrchestrator {
             resolved.repo.id,
             resolved.nextNotes,
             [CASE_STATES.PENDING_APPROVAL, CASE_STATES.PENDING_REPO_SELECT],
-            { branch: resolved.targetBranch }
+            { branch: resolved.targetBranch, syncContext }
           );
           break;
         }
@@ -2529,6 +2652,7 @@ export class CopilotOrchestrator {
           const resolved = await this._resolveApprovalRepoAndBranch(caseData, {
             actionValue,
             formValues,
+            syncContext,
           });
           if (!resolved.ok || this.db.getCase(caseId)?.state === CASE_STATES.IGNORED) {
             break;
@@ -2555,7 +2679,8 @@ export class CopilotOrchestrator {
               stageText: '⏳ 正在生成 Antigravity 深度排查上下文...',
               caseId,
               sourceLabel: formatCaseSourceLabel(workingCase, this.config.ownerOpenId),
-            })
+            }),
+            { syncContext }
           );
 
           if (this.db.getCase(caseId)?.state === CASE_STATES.IGNORED) {
@@ -2713,6 +2838,7 @@ export class CopilotOrchestrator {
 
           await this._renderPlatformBranchApprovalCard(current, {
             selectedRepoId: nextRepoId,
+            syncContext,
           });
           break;
         }
@@ -2735,7 +2861,8 @@ export class CopilotOrchestrator {
                 stageText: '⏳ 正在重新拉取上下文与分拣...',
                 caseId,
                 sourceLabel: formatCaseSourceLabel(currentCase, this.config.ownerOpenId),
-              })
+              }),
+              { syncContext }
             );
 
             if (payload.trigger === 'lookup') {
@@ -2780,7 +2907,7 @@ export class CopilotOrchestrator {
               targetRepoId,
               undefined,
               [CASE_STATES.PENDING_REPLY_REVIEW, CASE_STATES.ERROR],
-              { branch: savedBranch }
+              { branch: savedBranch, syncContext }
             );
           } else {
             const { ok, caseData: current } = this.db.transitionCase(
@@ -2797,6 +2924,7 @@ export class CopilotOrchestrator {
             if (ok) {
               await this._renderPlatformBranchApprovalCard(current, {
                 selectedRepoId: targetRepoId || '',
+                syncContext,
               });
             }
           }
@@ -2824,7 +2952,7 @@ export class CopilotOrchestrator {
           );
           if (!ok) break;
 
-          await this._renderPlatformBranchApprovalCard(current);
+          await this._renderPlatformBranchApprovalCard(current, { syncContext });
           break;
         }
 
@@ -2884,7 +3012,8 @@ export class CopilotOrchestrator {
               caseId,
               taskDraft,
               sourceAppLink,
-            })
+            }),
+            { syncContext }
           );
           break;
         }
@@ -2909,7 +3038,7 @@ export class CopilotOrchestrator {
           );
           if (!ok) break;
 
-          await this._renderPlatformBranchApprovalCard(current);
+          await this._renderPlatformBranchApprovalCard(current, { syncContext });
           break;
         }
 
@@ -2948,7 +3077,8 @@ export class CopilotOrchestrator {
               copyableText: textToCopy,
               sourceAppLink,
               sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
-            })
+            }),
+            { syncContext }
           );
           await this._sendPlainTextToOwner(textToCopy, `copy-reply-${caseId}`);
           break;
@@ -2977,7 +3107,8 @@ export class CopilotOrchestrator {
               copyableText: followupText,
               sourceAppLink,
               sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
-            })
+            }),
+            { syncContext }
           );
           await this._sendPlainTextToOwner(followupText, `copy-followup-${caseId}`);
           break;
@@ -3008,7 +3139,8 @@ export class CopilotOrchestrator {
               stageText: '⏳ 正在结合补充上下文重新分拣与分析...',
               caseId,
               sourceLabel: formatCaseSourceLabel(updated, this.config.ownerOpenId),
-            })
+            }),
+            { syncContext }
           );
 
           await this._triageAndRoute(updated);
@@ -3030,7 +3162,8 @@ export class CopilotOrchestrator {
               stageText: '⏳ 正在提交飞书待办任务...',
               caseId,
               sourceLabel: formatCaseSourceLabel(creatingCase, this.config.ownerOpenId),
-            })
+            }),
+            { syncContext }
           );
 
           const normalizedFormValues = { ...formValues };
@@ -3144,7 +3277,8 @@ export class CopilotOrchestrator {
           errorMessage: err?.message || String(err),
           sourceAppLink,
           sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
-        })
+        }),
+        { syncContext }
       );
     } finally {
       this._activeCaseActions.delete(caseId);

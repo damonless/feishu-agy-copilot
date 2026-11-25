@@ -243,7 +243,12 @@ async function main() {
       appSecret: config.appSecret,
       logger: console,
     });
-    const eventBus = new LarkEventBus({ larkCli });
+    const eventBus = new LarkEventBus({
+      larkCli,
+      appId: config.appId,
+      appSecret: config.appSecret,
+      logger: console,
+    });
     const flagPoller = config.flagPoller?.enabled
       ? new FlagPoller({
           larkCli,
@@ -284,7 +289,7 @@ async function main() {
 
     orchestrator.start();
     console.info(
-      `[feishu-agy-copilot] Started (owner=${config.ownerOpenId}, repos=${config.repos.length}, flagPoller=${Boolean(flagPoller)}, pipe=${controlServer ? pipePath : 'disabled'})`
+      `[feishu-agy-copilot] Started (owner=${config.ownerOpenId}, repos=${config.repos.length}, eventTransport=${eventBus.mode || 'cli'}, flagPoller=${Boolean(flagPoller)}, pipe=${controlServer ? pipePath : 'disabled'})`
     );
   } catch (err) {
     console.error('[feishu-agy-copilot] Fatal startup error:', err);

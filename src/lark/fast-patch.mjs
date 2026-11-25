@@ -132,42 +132,38 @@ export class FeishuFastPatcher {
     return { res, data };
   }
 
-  async patchInteractiveCard({ messageId, card } = {}) {
-    const cleanMessageId = typeof messageId === 'string' ? messageId.trim() : String(messageId ?? '').trim();
-    if (!cleanMessageId) {
-      return {
-        ok: false,
-        status: 0,
-        exitCode: 1,
-        data: null,
-        error: { type: 'validation_error', message: 'messageId is required' },
-        transport: 'fast_http',
-      };
-    }
+  async _postMessage({ userId, msgType, content, uuid, token }) {
+    const url = `${this.baseUrl}/open-apis/im/v1/messages?receive_id_type=open_id`;
+    const body = {
+      receive_id: userId,
+      msg_type: msgType,
+      content,
+      ...(uuid ? { uuid } : {}),
+    };
+    const res = await this.fetchFn(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    const data = await readJsonSafe(res);
+    return { res, data };
+  }
 
-    if (!this.isEnabled()) {
-      return {
-        ok: false,
-        status: 0,
-        exitCode: 1,
-        data: null,
-        error: { type: 'not_configured', message: 'FeishuFastPatcher is not enabled' },
-        transport: 'fast_http',
-      };
-    }
-
-    const content = typeof card === 'string' ? card : JSON.stringify(card);
-
+  async _executeWithTokenRetry(requestFn) {
     try {
       let token = await this.getTenantAccessToken();
-      let { res, data } = await this._sendPatch({ messageId: cleanMessageId, content, token });
+      let { res, data } = await requestFn(token);
 
       const isTokenRejected =
         res?.status === 401 || TOKEN_EXPIRED_CODES.has(Number(data?.code));
 
       if (isTokenRejected) {
         token = await this.getTenantAccessToken({ forceRefresh: true });
-        ({ res, data } = await this._sendPatch({ messageId: cleanMessageId, content, token }));
+        ({ res, data } = await requestFn(token));
       }
 
       if (res?.ok && data?.code === 0) {
@@ -207,5 +203,81 @@ export class FeishuFastPatcher {
         transport: 'fast_http',
       };
     }
+  }
+
+  async _sendMessage({ userId, msgType, content, idempotencyKey } = {}) {
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : String(userId ?? '').trim();
+    if (!cleanUserId) {
+      return {
+        ok: false,
+        status: 0,
+        exitCode: 1,
+        data: null,
+        error: { type: 'validation_error', message: 'userId is required' },
+        transport: 'fast_http',
+      };
+    }
+
+    if (!this.isEnabled()) {
+      return {
+        ok: false,
+        status: 0,
+        exitCode: 1,
+        data: null,
+        error: { type: 'not_configured', message: 'FeishuFastPatcher is not enabled' },
+        transport: 'fast_http',
+      };
+    }
+
+    const cleanUuid = idempotencyKey ? String(idempotencyKey).slice(0, 50) : '';
+    return this._executeWithTokenRetry((token) =>
+      this._postMessage({
+        userId: cleanUserId,
+        msgType,
+        content,
+        uuid: cleanUuid,
+        token,
+      })
+    );
+  }
+
+  sendInteractiveCard({ userId, card, idempotencyKey } = {}) {
+    const content = typeof card === 'string' ? card : JSON.stringify(card);
+    return this._sendMessage({ userId, msgType: 'interactive', content, idempotencyKey });
+  }
+
+  sendPlainText({ userId, text, idempotencyKey } = {}) {
+    const content = JSON.stringify({ text: String(text ?? '') });
+    return this._sendMessage({ userId, msgType: 'text', content, idempotencyKey });
+  }
+
+  async patchInteractiveCard({ messageId, card } = {}) {
+    const cleanMessageId = typeof messageId === 'string' ? messageId.trim() : String(messageId ?? '').trim();
+    if (!cleanMessageId) {
+      return {
+        ok: false,
+        status: 0,
+        exitCode: 1,
+        data: null,
+        error: { type: 'validation_error', message: 'messageId is required' },
+        transport: 'fast_http',
+      };
+    }
+
+    if (!this.isEnabled()) {
+      return {
+        ok: false,
+        status: 0,
+        exitCode: 1,
+        data: null,
+        error: { type: 'not_configured', message: 'FeishuFastPatcher is not enabled' },
+        transport: 'fast_http',
+      };
+    }
+
+    const content = typeof card === 'string' ? card : JSON.stringify(card);
+    return this._executeWithTokenRetry((token) =>
+      this._sendPatch({ messageId: cleanMessageId, content, token })
+    );
   }
 }

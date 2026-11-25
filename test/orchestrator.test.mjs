@@ -4806,3 +4806,185 @@ test('Stage2-6: IGNORE serializes behind in-flight progress patch and cancels pe
     await h.cleanup();
   }
 });
+
+test('Stage3-1: handleCardActionSync IGNORE transitions to IGNORED, returns sync card+toast, and sends 0 async PATCHes when idle', async () => {
+  const h = createHarness();
+  let registeredSyncHandler = null;
+  h.eventBus.setCardActionHandler = (fn) => {
+    registeredSyncHandler = fn;
+  };
+
+  try {
+    h.orchestrator.start();
+    assert.equal(typeof registeredSyncHandler, 'function', 'start() must register sync card action handler');
+
+    const seeded = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_sync_ignore_1',
+      inbox_card_msg_id: 'om_card_sync_ignore_1',
+      triage_json: { intent: INTENTS.READY_CODE_QA, summary: '同步忽略测试', recommended_repo_ids: ['repo-ups'] },
+      payload: { trigger: 'message', recommendedRepoId: 'repo-ups', selectedRepoId: 'repo-ups', enriched: { combinedText: '测试' } },
+    });
+
+    const syncRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({ action: CARD_ACTIONS.IGNORE, caseId: seeded.case_id }),
+    });
+
+    assert.ok(syncRes && syncRes.card, 'Should return synchronous card response');
+    assert.equal(validateCard2Schema(syncRes.card), true);
+    assert.equal(syncRes.card.header.title.content, '已忽略');
+    assert.deepEqual(syncRes.toast, { type: 'info', content: '已忽略' });
+    assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.IGNORED);
+    assert.deepEqual(h.cancelCalls, [seeded.case_id]);
+
+    await sleep(20);
+    assert.equal(h.patchedCards.length, 0, 'Idle queue must send 0 async patchInteractiveCard calls');
+
+    await h.orchestrator.stop();
+    assert.equal(registeredSyncHandler, null, 'stop() must clear sync card action handler');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('Stage3-2: handleCardActionSync IGNORE returns immediately and queues safety PATCH behind in-flight onProgress PATCH', async () => {
+  let releaseInFlightProgress;
+  let inFlightPatchStartedResolve;
+  const inFlightPatchStarted = new Promise((r) => {
+    inFlightPatchStartedResolve = r;
+  });
+
+  const h = createHarness({
+    analyzeHandler: async (opts) => {
+      opts.onProgress({
+        stage: 'tool_call',
+        toolName: 'read_file',
+        target: '/repo/App/slow_sync.c',
+        stepCount: 1,
+        elapsedMs: 1000,
+      });
+      await inFlightPatchStarted;
+      return await new Promise((resolve) => {
+        setTimeout(() => resolve({ conversationId: 'conv_never', structured: {} }), 500);
+      });
+    },
+  });
+
+  const origPatch = h.orchestrator.larkCli.patchInteractiveCard.bind(h.orchestrator.larkCli);
+  h.orchestrator.larkCli.patchInteractiveCard = async (args) => {
+    if (JSON.stringify(args.card).includes('slow_sync.c')) {
+      inFlightPatchStartedResolve();
+      await new Promise((r) => {
+        releaseInFlightProgress = r;
+      });
+    }
+    return origPatch(args);
+  };
+
+  try {
+    h.orchestrator.start();
+    const seeded = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_sync_race_1',
+      inbox_card_msg_id: 'om_card_sync_race_1',
+      triage_json: { intent: INTENTS.READY_CODE_QA, summary: '同步抢占队列测试', recommended_repo_ids: ['repo-ups'] },
+      payload: { trigger: 'message', recommendedRepoId: 'repo-ups', selectedRepoId: 'repo-ups', enriched: { combinedText: '测试' } },
+    });
+
+    const pAnalyze = h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({ branch_select: 'refs/heads/main', branch_input: '', extra_guidance: '' }),
+    });
+
+    await inFlightPatchStarted;
+    assert.equal(h.orchestrator._cardPatchQueues.has(seeded.case_id), true);
+
+    const syncRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({ action: CARD_ACTIONS.IGNORE, caseId: seeded.case_id }),
+    });
+
+    // Resolved synchronously BEFORE releasing the in-flight progress PATCH
+    assert.ok(syncRes && syncRes.card);
+    assert.equal(syncRes.card.header.title.content, '已忽略');
+    assert.deepEqual(syncRes.toast, { type: 'info', content: '已忽略' });
+    assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.IGNORED);
+
+    releaseInFlightProgress?.();
+    await pAnalyze;
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+
+    assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.IGNORED);
+    assert.equal(h.patchedCards.at(-1).card.header.title.content, '已忽略');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('Stage3-3: handleCardActionSync APPROVE_RECOMMENDED_REPO returns initial progress card synchronously and patches reply review asynchronously', async () => {
+  let resolveAnalyze;
+  let analyzeEnteredResolve;
+  const analyzeEntered = new Promise((r) => {
+    analyzeEnteredResolve = r;
+  });
+
+  const h = createHarness({
+    analyzeHandler: async () => {
+      analyzeEnteredResolve();
+      return await new Promise((resolve) => {
+        resolveAnalyze = resolve;
+      });
+    },
+  });
+
+  try {
+    h.orchestrator.start();
+    const seeded = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_sync_analyze_1',
+      inbox_card_msg_id: 'om_card_sync_analyze_1',
+      triage_json: { intent: INTENTS.READY_CODE_QA, summary: '同步分析流测试', recommended_repo_ids: ['repo-ups'] },
+      payload: { trigger: 'message', recommendedRepoId: 'repo-ups', selectedRepoId: 'repo-ups', enriched: { combinedText: 'E03 故障排查' } },
+    });
+
+    const syncRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({ branch_select: 'refs/heads/main', branch_input: '', extra_guidance: '' }),
+    });
+
+    await analyzeEntered;
+
+    assert.ok(syncRes && syncRes.card, 'Should synchronously return initial progress card');
+    assert.equal(validateCard2Schema(syncRes.card), true);
+    assert.equal(syncRes.card.header.title.content, '正在分析代码');
+    assert.equal(h.patchedCards.length, 0, 'Initial progress card must not call patchInteractiveCard');
+    assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.ANALYZING_CODE);
+
+    resolveAnalyze?.({
+      conversationId: 'conv_sync_qa_1',
+      structured: {
+        internal_analysis: '母线过压阈值触发',
+        evidence_files: ['src/fault.c:42'],
+        external_reply_draft: '请核查母线采样电阻分压比。',
+        needs_more_info: false,
+        followup_questions: [],
+      },
+    });
+
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+
+    assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
+    assert.equal(h.patchedCards.length, 1);
+    assert.equal(h.patchedCards[0].card.header.title.content, '代码分析完成 · 请确认回复');
+  } finally {
+    await h.cleanup();
+  }
+});

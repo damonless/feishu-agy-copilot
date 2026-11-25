@@ -14,7 +14,12 @@ import {
   resolveLarkCliBin,
 } from '../src/lark/cli.mjs';
 import { FeishuFastPatcher } from '../src/lark/fast-patch.mjs';
-import { LarkEventBus, parseNdjsonLine } from '../src/lark/event-bus.mjs';
+import {
+  LarkEventBus,
+  parseNdjsonLine,
+  normalizeSdkMessageEvent,
+  normalizeSdkCardActionEvent,
+} from '../src/lark/event-bus.mjs';
 import {
   extractFeishuDocUrls,
   buildSourceAppLink,
@@ -2486,4 +2491,450 @@ test('buildProgressCard renders cancel button by default and respects showCancel
   assert.equal(submitBtns[0].text.content, '⚡ 快速查代码（~1-3分钟）：6-10k-ups');
   assert.equal(submitBtns[1].name, CARD_ACTIONS.HANDOFF_DEEP_QA);
   assert.equal(submitBtns[1].text.content, '🚀 转交 Antigravity 深度排查');
+});
+
+// ---------------------------------------------------------------------------
+// 9. Fast HTTP Outbound Messaging, SDK Normalization, and Native WS EventBus
+// ---------------------------------------------------------------------------
+
+test('FeishuFastPatcher.sendInteractiveCard and sendPlainText support 50-char uuid cap, 401 retry, and secret redaction', async () => {
+  const unconfigured = new FeishuFastPatcher({ appId: 'cli_only' });
+  const unconfSend = await unconfigured.sendPlainText({ userId: 'ou_1', text: 'hi' });
+  assert.equal(unconfSend.ok, false);
+  assert.equal(unconfSend.error.type, 'not_configured');
+
+  const secret = 'sec_outbound_999';
+  let tokenCount = 0;
+  let postCount = 0;
+  const requests = [];
+
+  const patcher = new FeishuFastPatcher({
+    appId: 'cli_out_1',
+    appSecret: secret,
+    baseUrl: 'https://open.feishu.cn/',
+    fetchFn: async (url, init) => {
+      requests.push({ url, init });
+      if (url.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
+        tokenCount += 1;
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { code: 0, tenant_access_token: `tok-${tokenCount}`, expire: 7200 };
+          },
+        };
+      }
+      postCount += 1;
+      if (postCount === 1) {
+        return {
+          ok: false,
+          status: 401,
+          async json() {
+            return { code: 99991661, msg: `unauthorized ${secret}` };
+          },
+        };
+      }
+      if (postCount === 4) {
+        return {
+          ok: false,
+          status: 400,
+          async json() {
+            return { code: 230001, msg: `invalid target ${secret} tok-2` };
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { code: 0, msg: 'success', data: { message_id: `om_sent_${postCount}` } };
+        },
+      };
+    },
+  });
+
+  const missingUser = await patcher.sendInteractiveCard({ userId: '   ', card: {} });
+  assert.equal(missingUser.ok, false);
+  assert.equal(missingUser.error.type, 'validation_error');
+
+  const card = { schema: '2.0', body: { elements: [] } };
+  const longKey = 'idem_' + 'x'.repeat(80);
+  const cardRes = await patcher.sendInteractiveCard({
+    userId: 'ou_target',
+    card,
+    idempotencyKey: longKey,
+  });
+  assert.equal(cardRes.ok, true);
+  assert.equal(cardRes.transport, 'fast_http');
+  assert.equal(cardRes.exitCode, 0);
+  assert.equal(cardRes.data.data.message_id, 'om_sent_2');
+  assert.equal(tokenCount, 2);
+  assert.equal(postCount, 2);
+
+  const cardReq = requests[requests.length - 1];
+  assert.equal(cardReq.url, 'https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=open_id');
+  assert.equal(cardReq.init.method, 'POST');
+  assert.equal(cardReq.init.headers.Authorization, 'Bearer tok-2');
+  const parsedBody = JSON.parse(cardReq.init.body);
+  assert.equal(parsedBody.receive_id, 'ou_target');
+  assert.equal(parsedBody.msg_type, 'interactive');
+  assert.equal(parsedBody.content, JSON.stringify(card));
+  assert.equal(parsedBody.uuid.length, 50);
+  assert.equal(parsedBody.uuid, longKey.slice(0, 50));
+
+  const textRes = await patcher.sendPlainText({ userId: 'ou_target', text: 'hello feishu' });
+  assert.equal(textRes.ok, true);
+  assert.equal(textRes.data.data.message_id, 'om_sent_3');
+  const textBody = JSON.parse(requests[requests.length - 1].init.body);
+  assert.equal(textBody.msg_type, 'text');
+  assert.equal(textBody.content, JSON.stringify({ text: 'hello feishu' }));
+  assert.equal('uuid' in textBody, false);
+
+  const failRes = await patcher.sendPlainText({ userId: 'ou_bad', text: 'oops' });
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.status, 400);
+  assert.equal(failRes.error.type, 'http_error');
+  assert.equal(failRes.error.code, 230001);
+  assert.equal(failRes.error.message.includes(secret), false);
+  assert.equal(failRes.error.message.includes('tok-2'), false);
+  assert.ok(failRes.error.message.includes('[REDACTED]'));
+});
+
+test('LarkCli.sendInteractiveCard and sendPlainText use fastPatcher first and fall back to lark-cli on failure', async () => {
+  const secret = 'sec_cli_send_xyz';
+  const spawnedCalls = [];
+  const warns = [];
+
+  const spawnFn = (bin, args) => {
+    const child = createFakeChild();
+    const rec = { bin, args, stdinData: '' };
+    spawnedCalls.push(rec);
+    child.stdin.on('data', (c) => {
+      rec.stdinData += c.toString('utf8');
+    });
+    queueMicrotask(() => {
+      child.stdout.write(JSON.stringify({ ok: true, fallback: true }));
+      child.emit('close', 0, null);
+    });
+    return child;
+  };
+
+  let mode = 'ok';
+  const mockFastPatcher = {
+    isEnabled: () => true,
+    _sanitize: (msg) => String(msg ?? '').split(secret).join('[REDACTED]'),
+    async sendInteractiveCard() {
+      if (mode === 'ok') {
+        return {
+          ok: true,
+          status: 200,
+          exitCode: 0,
+          data: { code: 0, data: { message_id: 'om_fast_card' } },
+          transport: 'fast_http',
+        };
+      }
+      if (mode === 'throw') {
+        throw new Error(`network burst ${secret}`);
+      }
+      return {
+        ok: false,
+        status: 502,
+        exitCode: 1,
+        data: null,
+        error: { type: 'http_error', message: 'bad gateway 502' },
+        transport: 'fast_http',
+      };
+    },
+    async sendPlainText() {
+      if (mode === 'ok') {
+        return {
+          ok: true,
+          status: 200,
+          exitCode: 0,
+          data: { code: 0, data: { message_id: 'om_fast_text' } },
+          transport: 'fast_http',
+        };
+      }
+      return {
+        ok: false,
+        status: 503,
+        exitCode: 1,
+        data: null,
+        error: { type: 'http_error', message: 'service unavailable' },
+        transport: 'fast_http',
+      };
+    },
+  };
+
+  const cli = new LarkCli({
+    binPath: 'lark-cli.exe',
+    spawnFn,
+    fastPatcher: mockFastPatcher,
+    logger: { warn: (msg) => warns.push(msg) },
+  });
+
+  const card = { schema: '2.0', body: { elements: [] } };
+  const okCard = await cli.sendInteractiveCard({ userId: 'ou_1', card, idempotencyKey: 'k_card' });
+  assert.equal(okCard.ok, true);
+  assert.equal(okCard.transport, 'fast_http');
+  assert.equal(spawnedCalls.length, 0);
+
+  const okText = await cli.sendPlainText({ userId: 'ou_1', text: 'hi', idempotencyKey: 'k_text' });
+  assert.equal(okText.ok, true);
+  assert.equal(okText.transport, 'fast_http');
+  assert.equal(spawnedCalls.length, 0);
+
+  mode = 'fail';
+  const fbCard = await cli.sendInteractiveCard({ userId: 'ou_1', card, idempotencyKey: 'k_card_2' });
+  assert.equal(fbCard.ok, true);
+  assert.equal(fbCard.data.fallback, true);
+  assert.equal(spawnedCalls.length, 1);
+  assert.ok(spawnedCalls[0].args.includes('interactive'));
+
+  const fbText = await cli.sendPlainText({ userId: 'ou_1', text: 'fallback text', idempotencyKey: 'k_text_2' });
+  assert.equal(fbText.ok, true);
+  assert.equal(fbText.data.fallback, true);
+  assert.equal(spawnedCalls.length, 2);
+  assert.ok(spawnedCalls[1].args.includes('text'));
+
+  mode = 'throw';
+  const fbThrow = await cli.sendInteractiveCard({ userId: 'ou_1', card });
+  assert.equal(fbThrow.ok, true);
+  assert.equal(fbThrow.data.fallback, true);
+  assert.equal(spawnedCalls.length, 3);
+
+  assert.equal(warns.length, 3);
+  assert.ok(warns[0].includes('bad gateway 502'));
+  assert.ok(warns[1].includes('service unavailable'));
+  assert.equal(warns[2].includes(secret), false);
+  assert.ok(warns[2].includes('[REDACTED]'));
+});
+
+test('normalizeSdkMessageEvent unwraps text JSON, formats post rich text, and preserves raw_content for media', () => {
+  const textEv = normalizeSdkMessageEvent({
+    sender: { sender_id: { open_id: 'ou_sender_1' }, sender_type: 'user' },
+    message: {
+      message_id: 'om_txt_1',
+      root_id: 'om_root',
+      parent_id: 'om_parent',
+      thread_id: 'omt_1',
+      chat_id: 'oc_1',
+      chat_type: 'group',
+      message_type: 'text',
+      create_time: '1700000000000',
+      content: JSON.stringify({ text: '@_user_1 请排查 E03' }),
+      mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Joey' }],
+    },
+  });
+  assert.equal(textEv.message_id, 'om_txt_1');
+  assert.equal(textEv.sender_id, 'ou_sender_1');
+  assert.equal(textEv.content, '@_user_1 请排查 E03');
+  assert.equal('raw_content' in textEv, false);
+  assert.equal(textEv.mentions.length, 1);
+
+  const postRaw = JSON.stringify({
+    zh_cn: {
+      title: '告警通知',
+      content: [
+        [
+          { tag: 'at', user_name: 'Joey', user_id: 'ou_bot' },
+          { tag: 'text', text: ' 请查看 ' },
+          { tag: 'a', text: '日志文档', href: 'https://x.feishu.cn/docx/D1' },
+        ],
+        [{ tag: 'img', image_key: 'img_1' }, { tag: 'media', file_key: 'med_1' }],
+      ],
+    },
+  });
+  const postEv = normalizeSdkMessageEvent({
+    sender: { sender_id: { open_id: 'ou_sender_2' } },
+    message: {
+      message_id: 'om_post_1',
+      chat_id: 'oc_2',
+      chat_type: 'p2p',
+      message_type: 'post',
+      create_time: '1700000001000',
+      content: postRaw,
+    },
+  });
+  assert.equal(
+    postEv.content,
+    '告警通知\n@Joey 请查看 [日志文档](https://x.feishu.cn/docx/D1)\n[image][media]'
+  );
+  assert.equal(postEv.raw_content, postRaw);
+
+  const imgRaw = JSON.stringify({ image_key: 'img_v3_abc' });
+  const imgEv = normalizeSdkMessageEvent({
+    sender: { sender_id: { open_id: 'ou_sender_3' }, sender_type: 'user' },
+    message: {
+      message_id: 'om_img_1',
+      chat_id: 'oc_3',
+      chat_type: 'p2p',
+      message_type: 'image',
+      create_time: '1700000002000',
+      content: imgRaw,
+    },
+  });
+  assert.equal(imgEv.message_type, 'image');
+  assert.equal(imgEv.content, imgRaw);
+  assert.equal(imgEv.raw_content, imgRaw);
+});
+
+test('normalizeSdkCardActionEvent extracts v2 context, operator, and object action/form values', () => {
+  const ev = normalizeSdkCardActionEvent({
+    event_id: 'ev_123',
+    create_time: '1700000009000',
+    token: 'tok_cb_1',
+    operator: { open_id: 'ou_owner' },
+    context: { open_message_id: 'om_card_9', open_chat_id: 'oc_owner_p2p' },
+    action: {
+      tag: 'button',
+      name: 'approve_recommended_repo',
+      value: { action: 'approve_recommended_repo', case_id: 'case_1' },
+      form_value: { branch_select: 'refs/remotes/origin/main', extra_guidance: '查阈值' },
+      input_value: 'raw_input',
+      option: 'opt_1',
+      options: ['opt_1'],
+      checked: true,
+    },
+  });
+
+  assert.deepEqual(ev, {
+    type: 'card.action.trigger',
+    event_id: 'ev_123',
+    timestamp: '1700000009000',
+    operator_id: 'ou_owner',
+    message_id: 'om_card_9',
+    chat_id: 'oc_owner_p2p',
+    token: 'tok_cb_1',
+    action_tag: 'button',
+    action_name: 'approve_recommended_repo',
+    action_value: { action: 'approve_recommended_repo', case_id: 'case_1' },
+    form_value: { branch_select: 'refs/remotes/origin/main', extra_guidance: '查阈值' },
+    input_value: 'raw_input',
+    option: 'opt_1',
+    options: ['opt_1'],
+    checked: true,
+  });
+});
+
+test('LarkEventBus native WS mode handles sync Card 2.0 response, timeout fallback, message dispatch, and force close', async () => {
+  let registeredHandlers = null;
+  let wsInstance = null;
+  let wsConfig = null;
+  let startedWithDispatcher = null;
+  const closeCalls = [];
+
+  const mockSdk = {
+    Domain: { Feishu: 0 },
+    LoggerLevel: { warn: 2, error: 1 },
+    EventDispatcher: class MockEventDispatcher {
+      register(handlers) {
+        registeredHandlers = handlers;
+        return this;
+      }
+    },
+    WSClient: class MockWSClient {
+      constructor(cfg) {
+        wsConfig = cfg;
+        wsInstance = this;
+      }
+      async start({ eventDispatcher }) {
+        startedWithDispatcher = eventDispatcher;
+        wsConfig.onReady?.();
+      }
+      close(opts) {
+        closeCalls.push(opts);
+      }
+    },
+  };
+
+  const bus = new LarkEventBus({
+    appId: 'cli_ws_app',
+    appSecret: 'sec_ws_app',
+    sdkModule: mockSdk,
+    syncCardTimeoutMs: 30,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  assert.equal(bus.useNativeWs, true);
+  assert.equal(bus.mode, 'native_ws');
+
+  const readyEvents = [];
+  const messages = [];
+  const cardActions = [];
+  bus.on('ready', (r) => readyEvents.push(r));
+  bus.on('message', (m) => messages.push(m));
+  bus.on('card_action', (a) => cardActions.push(a));
+
+  bus.start();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.ok(wsInstance);
+  assert.ok(startedWithDispatcher);
+  assert.equal(wsConfig.domain, 0);
+  assert.equal(wsConfig.loggerLevel, 2);
+  assert.deepEqual(readyEvents, [{ eventKey: 'native_ws' }]);
+
+  // 1. im.message.receive_v1 normalizes and emits 'message'
+  await registeredHandlers['im.message.receive_v1']({
+    sender: { sender_id: { open_id: 'ou_user_1' } },
+    message: {
+      message_id: 'om_ws_1',
+      chat_id: 'oc_ws_1',
+      chat_type: 'p2p',
+      message_type: 'text',
+      content: JSON.stringify({ text: 'ws hello' }),
+    },
+  });
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].content, 'ws hello');
+  assert.equal(messages[0].sender_id, 'ou_user_1');
+
+  // 2. card.action.trigger without handler emits 'card_action' and returns {}
+  const baseCardPayload = {
+    event_id: 'ev_ws_1',
+    operator: { open_id: 'ou_owner' },
+    context: { open_message_id: 'om_c1', open_chat_id: 'oc_c1' },
+    action: { tag: 'button', name: 'btn', value: { action: 'test' } },
+  };
+  const noHandlerRes = await registeredHandlers['card.action.trigger'](baseCardPayload);
+  assert.deepEqual(noHandlerRes, {});
+  assert.equal(cardActions.length, 1);
+  assert.equal(cardActions[0].message_id, 'om_c1');
+
+  // 3. setCardActionHandler returning { card, toast } produces Card 2.0 sync raw response
+  const syncCard = { schema: '2.0', body: { elements: [] } };
+  const syncToast = { type: 'info', content: '已收到，正在处理' };
+  bus.setCardActionHandler(async (ev) => {
+    assert.equal(ev.action_name, 'btn');
+    return { card: syncCard, toast: syncToast };
+  });
+  const syncRes = await registeredHandlers['card.action.trigger'](baseCardPayload);
+  assert.deepEqual(syncRes, {
+    toast: syncToast,
+    card: { type: 'raw', data: syncCard },
+  });
+
+  // 4. Handler error is caught cleanly and returns {}
+  bus.setCardActionHandler(async () => {
+    throw new Error('handler boom');
+  });
+  const errRes = await registeredHandlers['card.action.trigger'](baseCardPayload);
+  assert.deepEqual(errRes, {});
+
+  // 5. Slow handler exceeding syncCardTimeoutMs falls back to {}
+  bus.setCardActionHandler(
+    () =>
+      new Promise((resolve) => {
+        const t = setTimeout(() => resolve({ card: syncCard }), 120);
+        t.unref?.();
+      })
+  );
+  const timeoutRes = await registeredHandlers['card.action.trigger'](baseCardPayload);
+  assert.deepEqual(timeoutRes, {});
+
+  // 6. stop() calls close({ force: true })
+  await bus.stop();
+  assert.deepEqual(closeCalls, [{ force: true }]);
+  assert.equal(bus._wsClient, null);
 });
