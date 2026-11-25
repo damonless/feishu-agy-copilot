@@ -42,8 +42,10 @@ describe('config', () => {
     assert.ok(Array.isArray(exampleCfg.repos) && exampleCfg.repos.length > 0);
 
     assert.equal(exampleCfg.triage.model, 'gemini-4-hydrogen-low');
+    assert.equal(exampleCfg.demandWindow.mode, 'stream');
     assert.equal(exampleCfg.demandWindow.model, 'gemini-4-hydrogen-medium');
     assert.equal(exampleCfg.demandWindow.timeoutMs, 120000);
+    assert.equal(exampleCfg.demandWindow.recycleAfterTurns, 10);
     assert.equal(exampleCfg.codeQa.model, 'gemini-4-hydrogen-medium');
     assert.equal(exampleCfg.codeQa.timeoutMs, 240000);
     assert.equal(exampleCfg.appSecret, '');
@@ -74,8 +76,10 @@ describe('config', () => {
     assert.equal(cfg.debounce.mediaMs, 15000);
     assert.equal(cfg.debounce.maxWaitMs, 45000);
     assert.equal(cfg.triage.model, 'gemini-4-hydrogen-low');
+    assert.equal(cfg.demandWindow.mode, 'stream');
     assert.equal(cfg.demandWindow.model, 'gemini-4-hydrogen-medium');
     assert.equal(cfg.demandWindow.timeoutMs, 120000);
+    assert.equal(cfg.demandWindow.recycleAfterTurns, 10);
     assert.equal(cfg.codeQa.model, 'gemini-4-hydrogen-medium');
     assert.equal(cfg.codeQa.timeoutMs, 240000);
     assert.equal(cfg.flagPoller.enabled, true);
@@ -133,7 +137,7 @@ describe('config', () => {
         appId: 'cli_1',
         debounce: { textMs: null, mediaMs: -5, maxWaitMs: 'bad' },
         triage: { mode: '', timeoutMs: 0, recycleAfterTurns: -1 },
-        demandWindow: { model: '   ', timeoutMs: -10 },
+        demandWindow: { mode: 'bogus', model: '   ', timeoutMs: -10, recycleAfterTurns: 0 },
         codeQa: { model: '', timeoutMs: 0 },
         flagPoller: { enabled: 'yes', intervalMs: null },
       }),
@@ -147,8 +151,10 @@ describe('config', () => {
     assert.equal(cfg.triage.model, 'gemini-4-hydrogen-low');
     assert.equal(cfg.triage.timeoutMs, 90000);
     assert.equal(cfg.triage.recycleAfterTurns, 10);
+    assert.equal(cfg.demandWindow.mode, 'stream');
     assert.equal(cfg.demandWindow.model, 'gemini-4-hydrogen-medium');
     assert.equal(cfg.demandWindow.timeoutMs, 120000);
+    assert.equal(cfg.demandWindow.recycleAfterTurns, 10);
     assert.equal(cfg.codeQa.model, 'gemini-4-hydrogen-medium');
     assert.equal(cfg.codeQa.timeoutMs, 240000);
     assert.equal(cfg.flagPoller.enabled, true);
@@ -258,26 +264,35 @@ describe('config', () => {
       JSON.stringify({
         ownerOpenId: 'ou_1',
         appId: 'cli_1',
-        demandWindow: { model: '  custom-dw-model  ', timeoutMs: 45000 },
+        demandWindow: {
+          mode: ' oneshot ',
+          model: '  custom-dw-model  ',
+          timeoutMs: 45000,
+          recycleAfterTurns: 5,
+        },
       }),
       'utf8',
     );
     const customCfg = loadConfig(cfgPath);
+    assert.equal(customCfg.demandWindow.mode, 'oneshot');
     assert.equal(customCfg.demandWindow.model, 'custom-dw-model');
     assert.equal(customCfg.demandWindow.timeoutMs, 45000);
+    assert.equal(customCfg.demandWindow.recycleAfterTurns, 5);
 
     fs.writeFileSync(
       cfgPath,
       JSON.stringify({
         ownerOpenId: 'ou_1',
         appId: 'cli_1',
-        demandWindow: { model: null, timeoutMs: 'fast' },
+        demandWindow: { mode: 'invalid', model: null, timeoutMs: 'fast', recycleAfterTurns: 1.5 },
       }),
       'utf8',
     );
     const fallbackCfg = loadConfig(cfgPath);
+    assert.equal(fallbackCfg.demandWindow.mode, 'stream');
     assert.equal(fallbackCfg.demandWindow.model, 'gemini-4-hydrogen-medium');
     assert.equal(fallbackCfg.demandWindow.timeoutMs, 120000);
+    assert.equal(fallbackCfg.demandWindow.recycleAfterTurns, 10);
   });
 
   it('parses appSecret (env override), ideHandoff, and validates repo projectSubdir', () => {

@@ -10,7 +10,7 @@ import { CASE_STATES, CARD_ACTIONS, INTENTS } from '../src/types.mjs';
 import { CopilotDb } from '../src/store/db.mjs';
 import { SingleFlightQueue } from '../src/core/locks.mjs';
 import { FlagPoller } from '../src/lark/flag-poller.mjs';
-import { validateCard2Schema } from '../src/lark/cards.mjs';
+import { buildDemandApprovalCard, validateCard2Schema } from '../src/lark/cards.mjs';
 import {
   createGitBranchManager,
   formatBranchOptionLabel,
@@ -2987,8 +2987,8 @@ test('Phase B-1: 5-platform recommendation + branch hints on Triage -> auto-pres
     for (const r of fiveRepos) {
       assert.ok(cardJson.includes(r.label), `Card must include platform button ${r.label}`);
     }
-    const formEl = approvalPatch.card.body.elements.find((e) => e.tag === 'form');
-    const selectEl = formEl.elements.find((e) => e.name === 'branch_select');
+    const selectEl = approvalPatch.card.body.elements.find((e) => e.name === 'branch_select');
+    assert.ok(selectEl, 'Standalone branch_select must sit directly in card.body.elements');
     assert.equal(
       selectEl.initial_option,
       'refs/remotes/origin/Customization_天科纳能_V156',
@@ -3125,9 +3125,7 @@ test('Phase B-3: APPROVE_RECOMMENDED_REPO validation (empty branch, manual overr
     assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.PENDING_APPROVAL);
     const ambigCard = h.patchedCards.at(-1).card;
     assert.ok(JSON.stringify(ambigCard).includes('命中 2 个分支'));
-    const ambigSelect = ambigCard.body.elements
-      .find((e) => e.tag === 'form')
-      .elements.find((e) => e.name === 'branch_select');
+    const ambigSelect = ambigCard.body.elements.find((e) => e.name === 'branch_select');
     assert.equal(ambigSelect.options.length, 2);
 
     // 3. Invalid manual input ('bad..ref') -> inline invalid notice, preserves branchInputDefault
@@ -3610,9 +3608,7 @@ test('L2-2: Compact default branch dropdown (6 options) + non-blocking prewarmRe
     )?.card;
     assert.ok(approvalCard);
 
-    const selectEl = approvalCard.body.elements
-      .find((e) => e.tag === 'form')
-      .elements.find((e) => e.name === 'branch_select');
+    const selectEl = approvalCard.body.elements.find((e) => e.name === 'branch_select');
     assert.equal(selectEl.options.length, 6, 'Default dropdown must cap to 6 concise options');
     assert.equal(selectEl.options[0].value, 'refs/heads/Feature_E03_Hotfix');
     assert.equal(selectEl.options[1].value, 'refs/heads/main');
@@ -4984,6 +4980,363 @@ test('Stage3-3: handleCardActionSync APPROVE_RECOMMENDED_REPO returns initial pr
     assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
     assert.equal(h.patchedCards.length, 1);
     assert.equal(h.patchedCards[0].card.header.title.content, '代码分析完成 · 请确认回复');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('Stage3-4: buildDemandApprovalCard places branch_select and HANDOFF_DEEP_QA outside form_demand_approval and passes validateCard2Schema', () => {
+  const repos = [
+    { id: 'repo-ups', label: '6-10k-ups-hv-single' },
+    { id: 'repo-wt', label: 'vmh_ct3k_wt' },
+  ];
+  const card = buildDemandApprovalCard({
+    caseId: 'case_layout_1',
+    demandSummary: '排查过流保护',
+    recommendedRepo: repos[0],
+    allRepos: repos,
+    branchOptions: [
+      { text: 'main (2026-11-24)', value: 'refs/heads/main' },
+      { text: 'Dev_zy (2026-11-23)', value: 'refs/heads/Dev_zy' },
+    ],
+    selectedBranchRef: 'refs/heads/Dev_zy',
+  });
+  assert.equal(validateCard2Schema(card), true);
+
+  const elements = card.body.elements;
+  const selectIdx = elements.findIndex((e) => e.tag === 'select_static' && e.name === 'branch_select');
+  const formIdx = elements.findIndex((e) => e.tag === 'form' && e.name === 'form_demand_approval');
+  const handoffIdx = elements.findIndex(
+    (e) =>
+      e.tag === 'button' &&
+      e.behaviors?.[0]?.type === 'callback' &&
+      e.behaviors?.[0]?.value?.action === CARD_ACTIONS.HANDOFF_DEEP_QA
+  );
+
+  assert.ok(selectIdx >= 0 && formIdx > selectIdx && handoffIdx > formIdx);
+  const selectEl = elements[selectIdx];
+  assert.equal(selectEl.initial_option, 'refs/heads/Dev_zy');
+  assert.deepEqual(selectEl.behaviors, [
+    {
+      type: 'callback',
+      value: {
+        action: CARD_ACTIONS.SELECT_BRANCH,
+        caseId: 'case_layout_1',
+        repoId: 'repo-ups',
+      },
+    },
+  ]);
+
+  const formEl = elements[formIdx];
+  const submitBtns = formEl.elements.filter((e) => e.tag === 'button' && e.form_action_type === 'submit');
+  assert.equal(submitBtns.length, 1);
+  assert.equal(submitBtns[0].name, CARD_ACTIONS.APPROVE_RECOMMENDED_REPO);
+  assert.equal(formEl.elements.some((e) => e.tag === 'select_static'), false);
+
+  const handoffBtn = elements[handoffIdx];
+  assert.equal(handoffBtn.width, 'fill');
+  assert.equal(handoffBtn.type, 'default');
+  assert.equal(handoffBtn.text.content, '🚀 转交 Antigravity 深度排查：6-10k-ups-hv-single');
+  assert.deepEqual(handoffBtn.behaviors[0].value, {
+    action: CARD_ACTIONS.HANDOFF_DEEP_QA,
+    caseId: 'case_layout_1',
+    repoId: 'repo-ups',
+  });
+
+  const noRepoCard = buildDemandApprovalCard({
+    caseId: 'case_layout_2',
+    demandSummary: '待选平台',
+    allRepos: repos,
+  });
+  assert.equal(validateCard2Schema(noRepoCard), true);
+  assert.equal(noRepoCard.body.elements.some((e) => e.tag === 'form'), false);
+});
+
+test('Stage3-5: SELECT_BRANCH persists branch, returns sync success toast without overwriting card, and enables standalone HANDOFF_DEEP_QA and Track A submit', async () => {
+  const h = createHarness();
+  try {
+    h.orchestrator.start();
+    const seeded = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_sel_br_1',
+      inbox_card_msg_id: 'om_card_sel_br_1',
+      triage_json: {
+        intent: INTENTS.READY_CODE_QA,
+        summary: '分支回调测试',
+        recommended_repo_ids: ['repo-ups'],
+      },
+      payload: {
+        trigger: 'message',
+        recommendedRepoId: 'repo-ups',
+        selectedRepoId: 'repo-ups',
+        demand: { problem_summary: '过流保护', demand_summary: '核对门限' },
+        enriched: { combinedText: '核对过流门限' },
+      },
+    });
+
+    // 1. Missing branch on standalone HANDOFF_DEEP_QA -> sync card with branchNotice + warning toast
+    const missingSync = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.HANDOFF_DEEP_QA,
+        caseId: seeded.case_id,
+        repoId: 'repo-ups',
+      }),
+      form_value: '',
+    });
+    assert.ok(missingSync?.card);
+    assert.equal(validateCard2Schema(missingSync.card), true);
+    assert.ok(JSON.stringify(missingSync.card).includes('请先从下拉框选择目标分支'));
+    assert.equal(missingSync.toast?.type, 'warning');
+    assert.equal(h.patchedCards.length, 0);
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+
+    // 2. SELECT_BRANCH persists selectedBranchRef + snapshot and returns sync success toast without card replacement
+    const selectRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_tag: 'select_static',
+      option: 'refs/heads/Dev_zy',
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.SELECT_BRANCH,
+        caseId: seeded.case_id,
+        repoId: 'repo-ups',
+      }),
+    });
+    assert.equal(selectRes?.card, null);
+    assert.equal(selectRes?.toast?.type, 'success');
+    assert.ok(selectRes?.toast?.content.includes('Dev_zy'));
+    assert.equal(h.patchedCards.length, 0);
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+
+    const afterSelect = h.db.getCase(seeded.case_id);
+    assert.equal(afterSelect.payload.selectedBranchRef, 'refs/heads/Dev_zy');
+    assert.equal(afterSelect.payload.selectedBranch?.ref, 'refs/heads/Dev_zy');
+
+    // 3. Standalone HANDOFF_DEEP_QA callback (empty form_value) returns completed card directly in WS sync on fast clipboard_file path (0 progress/PATCH race)
+    const handoffSync = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.HANDOFF_DEEP_QA,
+        caseId: seeded.case_id,
+        repoId: 'repo-ups',
+      }),
+      form_value: '',
+    });
+    assert.ok(handoffSync?.card);
+    assert.equal(handoffSync.card.header.title.content, '🚀 已转交 Antigravity 深度排查');
+    assert.deepEqual(handoffSync.toast, { type: 'success', content: '已转交深度排查' });
+
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+
+    const completed = h.db.getCase(seeded.case_id);
+    assert.equal(completed.state, CASE_STATES.COMPLETED);
+    assert.equal(completed.payload.selectedBranchRef, 'refs/heads/Dev_zy');
+    assert.equal(h.clipboardWrites.length, 1);
+    assert.equal(fs.existsSync(completed.payload.deepHandoff.filePath), true);
+    assert.equal(h.patchedCards.length, 0, 'Fast handoff returns completed card synchronously with 0 redundant PATCH');
+
+    // 4. Track A APPROVE_RECOMMENDED_REPO submit with extra_guidance and absent form_value.branch_select
+    const seeded2 = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_sel_br_2',
+      inbox_card_msg_id: 'om_card_sel_br_2',
+      triage_json: {
+        intent: INTENTS.READY_CODE_QA,
+        summary: 'Track A 持久化分支测试',
+        recommended_repo_ids: ['repo-ups'],
+      },
+      payload: {
+        trigger: 'message',
+        recommendedRepoId: 'repo-ups',
+        selectedRepoId: 'repo-ups',
+        selectedBranchRef: 'refs/heads/Dev_zy',
+        enriched: { combinedText: '排查母线采样' },
+      },
+    });
+    const approveSync = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: seeded2.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({
+        branch_input: '',
+        extra_guidance: '重点查过流保护',
+      }),
+    });
+    assert.ok(approveSync?.card);
+    assert.equal(approveSync.card.header.title.content, '正在分析代码');
+
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    assert.equal(h.analyzeCalls.length, 1);
+    assert.equal(h.createdWorktrees[0].ref, 'refs/heads/Dev_zy');
+    assert.ok(h.analyzeCalls[0].prompt.includes('重点查过流保护'));
+    assert.equal(h.db.getCase(seeded2.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
+
+    // 5. Empty/unknown action warns + returns sync warning toast
+    const unknownRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: seeded2.inbox_card_msg_id,
+      action_tag: 'button',
+      action_name: '',
+      action_value: '',
+      form_value: JSON.stringify({ secret_user_text: 'should_not_crash' }),
+    });
+    assert.equal(unknownRes?.card, null);
+    assert.deepEqual(unknownRes?.toast, { type: 'warning', content: '未能识别卡片操作，请重试' });
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('Stage3-6: SELECT_BRANCH guards stale repo, serializes rapid clicks/HANDOFF_DEEP_QA, and defers slow progressCard safely', async () => {
+  // Part A: Rapid SELECT_BRANCH -> immediate HANDOFF_DEEP_QA while listRepoBranches is slow + stale repo guard
+  let resolveFirstBranches;
+  let firstBranchesStartedResolve;
+  const firstBranchesStarted = new Promise((r) => {
+    firstBranchesStartedResolve = r;
+  });
+  let listCalls = 0;
+  let clipboardDelayMs = 0;
+
+  const h = createHarness({
+    gitManager: {
+      listRepoBranches: async (repoPath) => {
+        listCalls += 1;
+        if (listCalls === 1) {
+          firstBranchesStartedResolve();
+          await new Promise((r) => {
+            resolveFirstBranches = r;
+          });
+        }
+        if (repoPath.includes('wt')) {
+          return [{ ref: 'refs/heads/main', shortName: 'main', refShort: 'main', shortSha: '999bbbb' }];
+        }
+        return [
+          { ref: 'refs/heads/main', shortName: 'main', refShort: 'main', shortSha: '111aaaa' },
+          { ref: 'refs/heads/Dev_zy', shortName: 'Dev_zy', refShort: 'Dev_zy', shortSha: '222cccc' },
+        ];
+      },
+      rankBranchCandidates: (branches) => ({
+        options: branches.map((b) => ({ text: b.shortName, value: b.ref })),
+        ranked: branches,
+        autoSelectedRef: '',
+        autoSelectedBranch: null,
+        matchedCount: branches.length,
+      }),
+      resolveManualBranchInput: () => ({ status: 'not_found' }),
+      createDetachedWorktree: async () => ({ worktreePath: 'C:\\wt\\unused', commitSha: '111', shortSha: '111' }),
+      removeDetachedWorktree: async () => {},
+    },
+    writeClipboard: async () => {
+      if (clipboardDelayMs > 0) {
+        await sleep(clipboardDelayMs);
+      }
+    },
+  });
+
+  try {
+    h.orchestrator.start();
+    const c1 = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_p1_race_1',
+      inbox_card_msg_id: 'om_card_p1_race_1',
+      triage_json: { intent: INTENTS.READY_CODE_QA, summary: '竞态门禁', recommended_repo_ids: ['repo-ups'] },
+      payload: {
+        trigger: 'message',
+        recommendedRepoId: 'repo-ups',
+        selectedRepoId: 'repo-ups',
+        enriched: { combinedText: '测试' },
+      },
+    });
+
+    // 1. Stale SELECT_BRANCH from another repo (repo-wt when selectedRepoId=repo-ups) is ignored
+    const staleRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: c1.inbox_card_msg_id,
+      action_tag: 'select_static',
+      option: 'refs/heads/Dev_zy',
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.SELECT_BRANCH,
+        caseId: c1.case_id,
+        repoId: 'repo-wt',
+      }),
+    });
+    assert.deepEqual(staleRes?.toast, { type: 'info', content: '当前平台已切换，请查看最新卡片' });
+    assert.equal(h.db.getCase(c1.case_id).payload.selectedBranchRef || '', '');
+
+    // 2. Start slow SELECT_BRANCH on repo-ups (listCalls === 1)
+    listCalls = 0;
+    const pSelect = h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: c1.inbox_card_msg_id,
+      action_tag: 'select_static',
+      option: 'refs/heads/Dev_zy',
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.SELECT_BRANCH,
+        caseId: c1.case_id,
+        repoId: 'repo-ups',
+      }),
+    });
+    await firstBranchesStarted;
+
+    // Immediately click HANDOFF_DEEP_QA while SELECT_BRANCH is still awaiting listRepoBranches
+    const pHandoff = h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: c1.inbox_card_msg_id,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.HANDOFF_DEEP_QA,
+        caseId: c1.case_id,
+        repoId: 'repo-ups',
+      }),
+    });
+    await sleep(25);
+    resolveFirstBranches?.();
+
+    const [selSync, handoffSync] = await Promise.all([pSelect, pHandoff]);
+    assert.equal(selSync?.toast?.type, 'success');
+    assert.equal(handoffSync?.card?.header?.title?.content, '🚀 已转交 Antigravity 深度排查');
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    const finalCase = h.db.getCase(c1.case_id);
+    assert.equal(finalCase.state, CASE_STATES.COMPLETED);
+    assert.equal(finalCase.payload.selectedBranchRef, 'refs/heads/Dev_zy');
+
+    // 3. Slow HANDOFF_DEEP_QA (>1300ms) emits sync progressCard, waits safe gap, then patches completedCard
+    const c2 = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_p1_race_2',
+      inbox_card_msg_id: 'om_card_p1_race_2',
+      triage_json: { intent: INTENTS.READY_CODE_QA, summary: '慢交接测试', recommended_repo_ids: ['repo-ups'] },
+      payload: {
+        trigger: 'message',
+        recommendedRepoId: 'repo-ups',
+        selectedRepoId: 'repo-ups',
+        selectedBranchRef: 'refs/heads/main',
+        enriched: { combinedText: '测试' },
+      },
+    });
+    h.orchestrator.writeClipboard = async () => {
+      await sleep(1500);
+    };
+    const slowSync = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: c2.inbox_card_msg_id,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.HANDOFF_DEEP_QA,
+        caseId: c2.case_id,
+        repoId: 'repo-ups',
+      }),
+    });
+    assert.equal(slowSync?.card?.header?.title?.content, '正在生成深度排查交接');
+    assert.equal(slowSync?.toast?.type, 'info');
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    assert.equal(h.db.getCase(c2.case_id).state, CASE_STATES.COMPLETED);
+    assert.equal(h.patchedCards.at(-1).card.header.title.content, '🚀 已转交 Antigravity 深度排查');
   } finally {
     await h.cleanup();
   }

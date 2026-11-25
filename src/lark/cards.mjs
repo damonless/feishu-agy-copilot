@@ -6,6 +6,7 @@ const INPUT_MAX_LENGTH = 1000;
 const MAX_CARD_SCHEMA_BYTES = 30720;
 
 const ACTION_PICK_LOOKUP_TARGET = CARD_ACTIONS.PICK_LOOKUP_TARGET || 'pick_lookup_target';
+const ACTION_SELECT_BRANCH = CARD_ACTIONS.SELECT_BRANCH || 'select_branch';
 const ACTION_APPROVE_RECOMMENDED_REPO =
   CARD_ACTIONS.APPROVE_RECOMMENDED_REPO || 'approve_recommended_repo';
 const ACTION_HANDOFF_DEEP_QA = CARD_ACTIONS.HANDOFF_DEEP_QA || 'handoff_deep_qa';
@@ -345,7 +346,6 @@ export function buildDemandApprovalCard({
 
   if (activeRepo) {
     const activeLabel = activeRepo.label || activeRepo.id;
-    const formElements = [];
 
     if (Array.isArray(branchOptions) && branchOptions.length > 0) {
       const opts = [];
@@ -370,6 +370,16 @@ export function buildDemandApprovalCard({
           width: 'fill',
           placeholder: { tag: 'plain_text', content: '选择工作区/常用分支（其他分支请在下方输入搜索）' },
           options: opts,
+          behaviors: [
+            {
+              type: 'callback',
+              value: {
+                action: ACTION_SELECT_BRANCH,
+                caseId,
+                repoId: activeRepo.id,
+              },
+            },
+          ],
         };
         if (
           typeof selectedBranchRef === 'string' &&
@@ -378,11 +388,11 @@ export function buildDemandApprovalCard({
         ) {
           selectEl.initial_option = selectedBranchRef;
         }
-        formElements.push(selectEl);
+        elements.push(selectEl);
       }
     }
 
-    formElements.push(
+    const formElements = [
       {
         tag: 'input',
         name: 'branch_input',
@@ -420,21 +430,26 @@ export function buildDemandApprovalCard({
         width: 'fill',
         form_action_type: 'submit',
       },
-      {
-        tag: 'button',
-        name: ACTION_HANDOFF_DEEP_QA,
-        text: { tag: 'plain_text', content: '🚀 转交 Antigravity 深度排查' },
-        type: 'default',
-        width: 'fill',
-        form_action_type: 'submit',
-      }
-    );
+    ];
 
     elements.push({
       tag: 'form',
       name: 'form_demand_approval',
       elements: formElements,
     });
+
+    elements.push(
+      callbackButton({
+        text: `🚀 转交 Antigravity 深度排查：${activeLabel}`,
+        type: 'default',
+        width: 'fill',
+        value: {
+          action: ACTION_HANDOFF_DEEP_QA,
+          caseId,
+          repoId: activeRepo.id,
+        },
+      })
+    );
   } else {
     elements.push({
       tag: 'markdown',

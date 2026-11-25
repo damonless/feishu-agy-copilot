@@ -551,6 +551,7 @@ test('enrichIncomingBatch unfolds merge_forward, backfills group trailing messag
       as: 'bot',
       downloadResources: true,
       cwd: resourceDir,
+      maxAttachmentBytes: 15 * 1024 * 1024,
     });
 
     assert.ok(result.combinedText.includes('@Joey 帮忙看下下面合并转发'));
@@ -714,6 +715,7 @@ test('LarkCli builds expected arguments, writes stdin, and parses stdout JSON / 
   await cli.mgetMessages({ messageIds: ['om_1'], as: 'bot', downloadResources: true, cwd: 'C:\\res' });
   assert.equal(calls[2].opts.cwd, 'C:\\res');
   assert.ok(calls[2].args.includes('--download-resources'));
+  assert.ok(calls[2].args.includes('--no-reactions'));
 
   await cli.listChatMessages({ chatId: 'oc_1', pageSize: 20, as: 'user' });
   assert.ok(calls[3].args.includes('--order'));
@@ -1886,15 +1888,21 @@ test('buildDemandApprovalCard supports unified platform switcher, branch select/
   const formIdx = preselected.body.elements.findIndex((el) => el.tag === 'form');
   assert.ok(noticeIdx > 0 && formIdx > noticeIdx);
 
-  const form = preselected.body.elements[formIdx];
-  const selectEl = form.elements.find((el) => el.tag === 'select_static');
+  const selectEl = preselected.body.elements.find((el) => el.tag === 'select_static');
   assert.ok(selectEl);
   assert.equal(selectEl.name, 'branch_select');
   assert.equal(selectEl.initial_option, 'refs/remotes/origin/Dev_zy');
+  assert.equal(selectEl.behaviors?.[0]?.value?.action, CARD_ACTIONS.SELECT_BRANCH);
+  assert.equal(selectEl.behaviors?.[0]?.value?.repoId, 'p2');
   assert.equal(
     selectEl.placeholder.content,
     '选择工作区/常用分支（其他分支请在下方输入搜索）'
   );
+  const selectIdx = preselected.body.elements.findIndex((el) => el.tag === 'select_static');
+  assert.ok(selectIdx > noticeIdx && formIdx > selectIdx);
+
+  const form = preselected.body.elements[formIdx];
+  assert.equal(form.elements.some((el) => el.tag === 'select_static'), false);
   const branchInput = form.elements.find((el) => el.name === 'branch_input');
   assert.ok(branchInput);
   assert.equal(branchInput.input_type, 'text');
@@ -1905,13 +1913,19 @@ test('buildDemandApprovalCard supports unified platform switcher, branch select/
     '输入分支名或关键词，如 Dev_zy、天科纳能、V156（留空用上方下拉）'
   );
   const submitButtons = form.elements.filter((el) => el.tag === 'button' && el.form_action_type === 'submit');
-  assert.equal(submitButtons.length, 2);
+  assert.equal(submitButtons.length, 1);
   assert.equal(submitButtons[0].name, CARD_ACTIONS.APPROVE_RECOMMENDED_REPO);
   assert.equal(submitButtons[0].text.content, '⚡ 快速查代码（~1-3分钟）：Platform 2');
   assert.equal(submitButtons[0].behaviors, undefined);
-  assert.equal(submitButtons[1].name, CARD_ACTIONS.HANDOFF_DEEP_QA);
-  assert.equal(submitButtons[1].text.content, '🚀 转交 Antigravity 深度排查');
-  assert.equal(submitButtons[1].behaviors, undefined);
+
+  const handoffBtn = preselected.body.elements[formIdx + 1];
+  assert.ok(handoffBtn);
+  assert.equal(handoffBtn.tag, 'button');
+  assert.equal(handoffBtn.text.content, '🚀 转交 Antigravity 深度排查：Platform 2');
+  assert.equal(handoffBtn.width, 'fill');
+  assert.equal(handoffBtn.behaviors?.[0]?.type, 'callback');
+  assert.equal(handoffBtn.behaviors?.[0]?.value?.action, CARD_ACTIONS.HANDOFF_DEEP_QA);
+  assert.equal(handoffBtn.behaviors?.[0]?.value?.repoId, 'p2');
 
   // Footer should not have standalone SWITCH_REPO button
   assert.equal(preJson.includes(`"action":"${CARD_ACTIONS.SWITCH_REPO}"`), false);
@@ -1943,7 +1957,7 @@ test('buildDemandApprovalCard supports unified platform switcher, branch select/
     false
   );
   const unselForm = unselected.body.elements.find((el) => el.tag === 'form');
-  const unselSelect = unselForm.elements.find((el) => el.tag === 'select_static');
+  const unselSelect = unselected.body.elements.find((el) => el.tag === 'select_static');
   assert.equal(unselSelect.options.length, 20);
   assert.equal(unselSelect.initial_option, undefined);
   const unselInput = unselForm.elements.find((el) => el.name === 'branch_input');
@@ -2486,11 +2500,15 @@ test('buildProgressCard renders cancel button by default and respects showCancel
   assert.equal(validateCard2Schema(demandCard), true);
   const form = demandCard.body.elements.find((el) => el.tag === 'form');
   const submitBtns = form.elements.filter((el) => el.tag === 'button');
-  assert.equal(submitBtns.length, 2);
+  assert.equal(submitBtns.length, 1);
   assert.equal(submitBtns[0].name, CARD_ACTIONS.APPROVE_RECOMMENDED_REPO);
   assert.equal(submitBtns[0].text.content, '⚡ 快速查代码（~1-3分钟）：6-10k-ups');
-  assert.equal(submitBtns[1].name, CARD_ACTIONS.HANDOFF_DEEP_QA);
-  assert.equal(submitBtns[1].text.content, '🚀 转交 Antigravity 深度排查');
+  const handoffBtn = demandCard.body.elements.find(
+    (el) => el.tag === 'button' && el.behaviors?.[0]?.value?.action === CARD_ACTIONS.HANDOFF_DEEP_QA
+  );
+  assert.ok(handoffBtn);
+  assert.equal(handoffBtn.text.content, '🚀 转交 Antigravity 深度排查：6-10k-ups');
+  assert.equal(handoffBtn.behaviors?.[0]?.value?.repoId, 'r1');
 });
 
 // ---------------------------------------------------------------------------
@@ -2937,4 +2955,621 @@ test('LarkEventBus native WS mode handles sync Card 2.0 response, timeout fallba
   await bus.stop();
   assert.deepEqual(closeCalls, [{ force: true }]);
   assert.equal(bus._wsClient, null);
+});
+
+// ---------------------------------------------------------------------------
+// 10. Fast HTTP Bot mgetMessages, Resource Downloads, & LarkCli Fallback
+// ---------------------------------------------------------------------------
+
+test('FeishuFastPatcher.mgetMessages handles empty input, not_configured, multi-ID normalization, and merge_forward unfolding', async () => {
+  const unconfigured = new FeishuFastPatcher({ appId: 'cli_only' });
+  const emptyRes = await unconfigured.mgetMessages({ messageIds: [] });
+  assert.equal(emptyRes.ok, true);
+  assert.equal(emptyRes.transport, 'fast_http');
+  assert.deepEqual(emptyRes.data, { ok: true, data: { messages: [] } });
+
+  const unconfRes = await unconfigured.mgetMessages({ messageIds: ['om_1'] });
+  assert.equal(unconfRes.ok, false);
+  assert.equal(unconfRes.error.type, 'not_configured');
+
+  const requests = [];
+  const patcher = new FeishuFastPatcher({
+    appId: 'cli_mget',
+    appSecret: 'sec_mget_123',
+    fetchFn: async (url, init) => {
+      requests.push({ url, init });
+      if (url.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { code: 0, tenant_access_token: 'tok-mget-1', expire: 7200 };
+          },
+        };
+      }
+      if (url.includes('/open-apis/im/v1/messages/mget?')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              code: 0,
+              data: {
+                items: [
+                  {
+                    message_id: 'om_txt',
+                    msg_type: 'text',
+                    create_time: '1700000001000',
+                    chat_id: 'oc_1',
+                    message_position: 10,
+                    sender: { id: 'ou_a', sender_name: 'Alice' },
+                    body: { content: JSON.stringify({ text: 'hello world' }) },
+                  },
+                  {
+                    message_id: 'om_post',
+                    msg_type: 'post',
+                    create_time: '1700000002000',
+                    sender: { id: 'ou_b', sender_name: 'Bob' },
+                    body: {
+                      content: JSON.stringify({
+                        zh_cn: {
+                          title: '排查报告',
+                          content: [
+                            [
+                              { tag: 'at', user_name: 'Joey' },
+                              { tag: 'text', text: ' 看下 ' },
+                              { tag: 'a', text: '文档', href: 'https://x.feishu.cn/docx/D1' },
+                            ],
+                            [{ tag: 'img', image_key: 'img_p1' }, { tag: 'media', file_key: 'med_p1' }],
+                          ],
+                          files: [
+                            { file_key: 'fk_p1', file_name: 'log.txt', is_folder: false },
+                            { file_key: 'fld_p1', file_name: 'logs_dir', is_folder: true },
+                          ],
+                        },
+                      }),
+                    },
+                  },
+                  {
+                    message_id: 'om_img',
+                    msg_type: 'image',
+                    create_time: '1700000003000',
+                    sender: { id: 'ou_c', sender_name: 'Carol' },
+                    body: { content: JSON.stringify({ image_key: 'img_direct' }) },
+                  },
+                  {
+                    message_id: 'om_file',
+                    msg_type: 'file',
+                    create_time: '1700000004000',
+                    sender: { id: 'ou_d', sender_name: 'Dave' },
+                    body: { content: JSON.stringify({ file_key: 'fk_direct', file_name: 'wave.csv' }) },
+                  },
+                  {
+                    message_id: 'om_mf',
+                    msg_type: 'merge_forward',
+                    create_time: '1700000005000',
+                    sender: { id: 'ou_e', sender_name: 'Eve' },
+                    body: { content: 'Merged and Forwarded Message' },
+                  },
+                ],
+              },
+            };
+          },
+        };
+      }
+      if (url.endsWith('/open-apis/im/v1/messages/om_mf')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              code: 0,
+              data: {
+                items: [
+                  {
+                    message_id: 'om_mf',
+                    msg_type: 'merge_forward',
+                    create_time: '1700000005000',
+                    sender: { id: 'ou_e', sender_name: 'Eve' },
+                    body: { content: 'Merged and Forwarded Message' },
+                  },
+                  {
+                    message_id: 'om_sub_2',
+                    msg_type: 'file',
+                    create_time: '1700000004200',
+                    sender: { id: 'ou_b', sender_name: 'Bob' },
+                    body: { content: JSON.stringify({ file_key: 'fk_sub', file_name: 'sub.log' }) },
+                  },
+                  {
+                    message_id: 'om_sub_1',
+                    msg_type: 'text',
+                    create_time: '1700000004100',
+                    sender: { id: 'ou_a', sender_name: 'Alice' },
+                    body: { content: JSON.stringify({ text: '先看下这条' }) },
+                  },
+                ],
+              },
+            };
+          },
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  const res = await patcher.mgetMessages({
+    messageIds: ['om_txt', 'om_post', 'om_img', 'om_file', 'om_mf'],
+    downloadResources: false,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.transport, 'fast_http');
+  const mgetReq = requests.find((r) => r.url.includes('/messages/mget?'));
+  assert.ok(mgetReq);
+  assert.equal(mgetReq.init.method, 'GET');
+  assert.equal(mgetReq.init.headers.Authorization, 'Bearer tok-mget-1');
+  const parsedUrl = new URL(mgetReq.url);
+  assert.equal(parsedUrl.searchParams.get('with_sender_name'), 'true');
+  assert.equal(parsedUrl.searchParams.get('card_msg_content_type'), 'raw_card_content');
+  assert.deepEqual(parsedUrl.searchParams.getAll('message_ids'), [
+    'om_txt',
+    'om_post',
+    'om_img',
+    'om_file',
+    'om_mf',
+  ]);
+
+  const msgs = res.data.data.messages;
+  assert.equal(msgs.length, 5);
+  assert.equal(msgs[0].content, 'hello world');
+  assert.equal(msgs[0].sender.name, 'Alice');
+  assert.equal(msgs[0].sender_id, 'ou_a');
+  assert.equal(msgs[0].message_position, 10);
+
+  assert.equal(
+    msgs[1].content,
+    '排查报告\n@Joey 看下 [文档](https://x.feishu.cn/docx/D1)\n![Image](img_p1)[media]\n<file key="fk_p1" name="log.txt"/>\n<folder key="fld_p1" name="logs_dir"/>'
+  );
+  assert.equal(msgs[2].content, '![Image](img_direct)');
+  assert.equal(msgs[3].content, '<file key="fk_direct" name="wave.csv"/>');
+  assert.equal(
+    msgs[4].content,
+    '[Alice] 先看下这条\n[Bob] <file key="fk_sub" name="sub.log"/>'
+  );
+});
+
+test('FeishuFastPatcher.mgetMessages downloads resources concurrently, enforces maxAttachmentBytes, neutralizes traversal, and retries 401 safely', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-agy-mget-dl-'));
+  try {
+    const secret = 'sec_dl_super_secret';
+    let tokenCounter = 0;
+    let inFlight = 0;
+    let maxObservedConcurrency = 0;
+    let subImgAttempts = 0;
+    const downloadUrls = [];
+
+    const patcher = new FeishuFastPatcher({
+      appId: 'cli_dl',
+      appSecret: secret,
+      fetchFn: async (url) => {
+        if (url.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
+          tokenCounter += 1;
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return { code: 0, tenant_access_token: `tok-dl-${tokenCounter}`, expire: 7200 };
+            },
+          };
+        }
+        if (url.includes('/messages/mget?')) {
+          if (tokenCounter === 1) {
+            // Simulate 99991663 on mget first attempt -> single refresh retry
+            return {
+              ok: true,
+              status: 200,
+              async json() {
+                return { code: 99991663, msg: `expired ${secret}` };
+              },
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                code: 0,
+                data: {
+                  items: [
+                    {
+                      message_id: 'om_traversal',
+                      msg_type: 'file',
+                      sender: { id: 'ou_1', sender_name: 'U1' },
+                      body: {
+                        content: JSON.stringify({
+                          file_key: 'fk_trav',
+                          file_name: '../../evil/..\\..\\secret.txt',
+                        }),
+                      },
+                    },
+                    {
+                      message_id: 'om_cl_big',
+                      msg_type: 'file',
+                      sender: { id: 'ou_1', sender_name: 'U1' },
+                      body: {
+                        content: JSON.stringify({ file_key: 'fk_cl_big', file_name: 'cl_big.bin' }),
+                      },
+                    },
+                    {
+                      message_id: 'om_stream_big',
+                      msg_type: 'file',
+                      sender: { id: 'ou_1', sender_name: 'U1' },
+                      body: {
+                        content: JSON.stringify({
+                          file_key: 'fk_stream_big',
+                          file_name: 'stream_big.bin',
+                        }),
+                      },
+                    },
+                    {
+                      message_id: 'om_mf_res',
+                      msg_type: 'merge_forward',
+                      sender: { id: 'ou_2', sender_name: 'U2' },
+                      body: { content: 'MF' },
+                    },
+                    {
+                      message_id: 'om_err_res',
+                      msg_type: 'file',
+                      sender: { id: 'ou_3', sender_name: 'U3' },
+                      body: {
+                        content: JSON.stringify({ file_key: 'fk_missing', file_name: 'gone.log' }),
+                      },
+                    },
+                  ],
+                },
+              };
+            },
+          };
+        }
+        if (url.endsWith('/open-apis/im/v1/messages/om_mf_res')) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                code: 0,
+                data: {
+                  items: [
+                    {
+                      message_id: 'om_mf_res',
+                      msg_type: 'merge_forward',
+                    },
+                    {
+                      message_id: 'om_child_img',
+                      msg_type: 'image',
+                      create_time: '100',
+                      sender: { id: 'ou_c', sender_name: 'Child' },
+                      body: { content: JSON.stringify({ image_key: 'img_child_1' }) },
+                    },
+                    {
+                      message_id: 'om_child_sticker',
+                      msg_type: 'sticker',
+                      create_time: '200',
+                      sender: { id: 'ou_c', sender_name: 'Child' },
+                      body: { content: JSON.stringify({ file_key: 'stk_1' }) },
+                    },
+                  ],
+                },
+              };
+            },
+          };
+        }
+        if (url.includes('/resources/')) {
+          downloadUrls.push(url);
+          inFlight += 1;
+          if (inFlight > maxObservedConcurrency) maxObservedConcurrency = inFlight;
+          try {
+            await new Promise((r) => setTimeout(r, 15));
+
+            if (url.includes('/om_traversal/resources/fk_trav')) {
+              return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'content-type': 'text/plain', 'content-length': '11' }),
+                async arrayBuffer() {
+                  return Buffer.from('safe-inside');
+                },
+              };
+            }
+            if (url.includes('/om_cl_big/resources/fk_cl_big')) {
+              let bodyCancelled = false;
+              return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'content-length': '5000' }),
+                body: {
+                  async cancel() {
+                    bodyCancelled = true;
+                  },
+                  getReader() {
+                    throw new Error('Should not read body when Content-Length exceeds limit');
+                  },
+                },
+                get _cancelled() {
+                  return bodyCancelled;
+                },
+              };
+            }
+            if (url.includes('/om_stream_big/resources/fk_stream_big')) {
+              const stream = new ReadableStream({
+                start(controller) {
+                  controller.enqueue(Buffer.alloc(60, 0x41));
+                  controller.enqueue(Buffer.alloc(60, 0x42)); // exceeds 100 bytes
+                  controller.close();
+                },
+              });
+              return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'content-type': 'application/octet-stream' }),
+                body: stream,
+              };
+            }
+            if (url.includes('/om_child_img/resources/img_child_1')) {
+              subImgAttempts += 1;
+              if (subImgAttempts === 1) {
+                return {
+                  ok: false,
+                  status: 401,
+                  async json() {
+                    return { code: 99991661, msg: `token expired ${secret}` };
+                  },
+                };
+              }
+              return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'content-type': 'image/png' }),
+                async arrayBuffer() {
+                  return Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+                },
+              };
+            }
+            if (url.includes('/om_err_res/resources/fk_missing')) {
+              return {
+                ok: false,
+                status: 400,
+                async json() {
+                  return { code: 234043, msg: `not found ${secret} tok-dl-3` };
+                },
+              };
+            }
+          } finally {
+            inFlight -= 1;
+          }
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    const res = await patcher.mgetMessages({
+      messageIds: ['om_traversal', 'om_cl_big', 'om_stream_big', 'om_mf_res', 'om_err_res'],
+      downloadResources: true,
+      cwd: tmpDir,
+      maxAttachmentBytes: 100,
+      maxConcurrency: 2,
+    });
+
+    assert.equal(res.ok, true);
+    assert.ok(maxObservedConcurrency <= 2);
+    assert.equal(tokenCounter, 3); // initial + mget 99991663 refresh + resource 401 refresh
+
+    const outDir = path.resolve(tmpDir, 'lark-im-resources');
+    const msgs = res.data.data.messages;
+
+    // 1. Path traversal neutralized inside outDir
+    const travRes = msgs[0].resources[0];
+    assert.equal(travRes.error, undefined);
+    assert.equal(path.dirname(travRes.local_path), outDir);
+    assert.ok(path.basename(travRes.local_path).endsWith('secret.txt'));
+    assert.equal(travRes.local_path.includes('..'), false);
+    assert.equal(fs.readFileSync(travRes.local_path, 'utf8'), 'safe-inside');
+
+    // 2. Content-Length oversize skipped without writing file
+    const clBigRes = msgs[1].resources[0];
+    assert.equal(clBigRes.error, 'exceeds_max_attachment_bytes');
+    assert.equal(clBigRes.size_bytes, 5000);
+    assert.equal(clBigRes.local_path, undefined);
+
+    // 3. Stream chunk overflow aborted without writing partial file
+    const streamBigRes = msgs[2].resources[0];
+    assert.equal(streamBigRes.error, 'exceeds_max_attachment_bytes');
+    assert.ok(streamBigRes.size_bytes > 100);
+    assert.equal(streamBigRes.local_path, undefined);
+
+    // 4. merge_forward child uses child message_id (om_child_img, NEVER om_mf_res), ignores sticker, retries 401, derives .png
+    assert.ok(downloadUrls.some((u) => u.includes('/om_child_img/resources/img_child_1?type=image')));
+    assert.equal(downloadUrls.some((u) => u.includes('/om_mf_res/resources/')), false);
+    assert.equal(msgs[3].resources.length, 1);
+    assert.equal(msgs[3].resources[0].message_id, 'om_child_img');
+    assert.ok(msgs[3].resources[0].local_path.endsWith('.png'));
+    assert.equal(msgs[3].resources[0].size_bytes, 4);
+
+    // 5. Single resource HTTP failure (234043) does not fail batch and redacts secrets
+    const errRes = msgs[4].resources[0];
+    assert.ok(errRes.error);
+    assert.equal(errRes.error.includes(secret), false);
+    assert.equal(errRes.error.includes('tok-dl-3'), false);
+    assert.ok(errRes.error.includes('[REDACTED]'));
+
+    // Verify no oversize/partial files exist in outDir
+    const writtenFiles = fs.readdirSync(outDir);
+    assert.equal(writtenFiles.length, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('LarkCli.mgetMessages uses fastPatcher for bot, bypasses for user, and falls back with --no-reactions on error', async () => {
+  const secret = 'sec_mget_cli_secret';
+  const spawnedCalls = [];
+  const warns = [];
+  const fastCalls = [];
+
+  const spawnFn = (bin, args, opts) => {
+    const child = createFakeChild();
+    spawnedCalls.push({ bin, args, opts });
+    queueMicrotask(() => {
+      child.stdout.write(JSON.stringify({ ok: true, data: { messages: [{ message_id: 'om_cli' }] } }));
+      child.emit('close', 0, null);
+    });
+    return child;
+  };
+
+  let fastMode = 'ok';
+  const mockFastPatcher = {
+    isEnabled: () => true,
+    _sanitize: (msg) => String(msg ?? '').split(secret).join('[REDACTED]'),
+    async mgetMessages(opts) {
+      fastCalls.push(opts);
+      if (fastMode === 'ok') {
+        return {
+          ok: true,
+          status: 200,
+          exitCode: 0,
+          data: { ok: true, data: { messages: [] } },
+          transport: 'fast_http',
+        };
+      }
+      if (fastMode === 'throw') {
+        throw new Error(`boom ${secret}`);
+      }
+      return {
+        ok: false,
+        status: 500,
+        exitCode: 1,
+        data: null,
+        error: { type: 'http_error', message: `upstream fail ${secret}` },
+        transport: 'fast_http',
+      };
+    },
+  };
+
+  const cli = new LarkCli({
+    binPath: 'lark-cli.exe',
+    spawnFn,
+    cwd: 'C:\\default-cwd',
+    fastPatcher: mockFastPatcher,
+    logger: { warn: (m) => warns.push(m) },
+  });
+
+  // 1. as: 'bot' uses fastPatcher even when messages: [] (so enricher can fall back to user)
+  const fastEmptyOk = await cli.mgetMessages({
+    messageIds: ['om_1'],
+    as: 'bot',
+    downloadResources: true,
+    maxAttachmentBytes: 2048,
+  });
+  assert.equal(fastEmptyOk.ok, true);
+  assert.equal(fastEmptyOk.transport, 'fast_http');
+  assert.equal(fastCalls.length, 1);
+  assert.equal(fastCalls[0].cwd, 'C:\\default-cwd');
+  assert.equal(fastCalls[0].maxAttachmentBytes, 2048);
+  assert.equal(spawnedCalls.length, 0);
+
+  // 2. as: 'user' bypasses fastPatcher and invokes CLI with --no-reactions
+  const userRes = await cli.mgetMessages({ messageIds: ['om_2'], as: 'user' });
+  assert.equal(userRes.ok, true);
+  assert.equal(fastCalls.length, 1);
+  assert.equal(spawnedCalls.length, 1);
+  assert.ok(spawnedCalls[0].args.includes('user'));
+  assert.ok(spawnedCalls[0].args.includes('--no-reactions'));
+
+  // 3. Bot HTTP error falls back to lark-cli with --no-reactions and redacts warning
+  fastMode = 'fail';
+  const fbFail = await cli.mgetMessages({ messageIds: ['om_3'], as: 'bot' });
+  assert.equal(fbFail.ok, true);
+  assert.equal(spawnedCalls.length, 2);
+  assert.ok(spawnedCalls[1].args.includes('--no-reactions'));
+  assert.equal(warns.length, 1);
+  assert.equal(warns[0].includes(secret), false);
+  assert.ok(warns[0].includes('[REDACTED]'));
+
+  // 4. Bot thrown error falls back cleanly and redacts warning
+  fastMode = 'throw';
+  const fbThrow = await cli.mgetMessages({ messageIds: ['om_4'], as: 'bot' });
+  assert.equal(fbThrow.ok, true);
+  assert.equal(spawnedCalls.length, 3);
+  assert.equal(warns.length, 2);
+  assert.equal(warns[1].includes(secret), false);
+  assert.ok(warns[1].includes('[REDACTED]'));
+});
+
+test('FeishuFastPatcher.mgetMessages strips trailing dots in NTFS paths and chunks >50 IDs', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'fast-mget-edge-'));
+  const mgetBatchSizes = [];
+  const patcher = new FeishuFastPatcher({
+    appId: 'cli_edge_1',
+    appSecret: 'sec_edge_1',
+    fetchFn: async (url) => {
+      if (url.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
+        return new Response(JSON.stringify({ code: 0, tenant_access_token: 't_edge', expire: 7200 }), {
+          status: 200,
+        });
+      }
+      if (url.includes('/open-apis/im/v1/messages/mget?')) {
+        const u = new URL(url);
+        const ids = u.searchParams.getAll('message_ids');
+        mgetBatchSizes.push(ids.length);
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              items: ids.map((id, idx) =>
+                idx === 0 && ids.length === 50
+                  ? {
+                      message_id: id,
+                      msg_type: 'file',
+                      sender: { sender_name: 'Alice', id: 'ou_a' },
+                      body: { content: JSON.stringify({ file_key: 'fk_dot', file_name: 'report.' }) },
+                    }
+                  : {
+                      message_id: id,
+                      msg_type: 'text',
+                      sender: { sender_name: 'Alice', id: 'ou_a' },
+                      body: { content: JSON.stringify({ text: `msg ${id}` }) },
+                    }
+              ),
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/resources/fk_dot')) {
+        return new Response(Buffer.from('PNGDATA'), {
+          status: 200,
+          headers: { 'content-type': 'image/png' },
+        });
+      }
+      return new Response(JSON.stringify({ code: 0 }), { status: 200 });
+    },
+  });
+
+  try {
+    const fiftyFiveIds = Array.from({ length: 55 }, (_, i) => `om_bulk_${i}`);
+    const res = await patcher.mgetMessages({
+      messageIds: fiftyFiveIds,
+      downloadResources: true,
+      cwd: tmpRoot,
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(mgetBatchSizes, [50, 5]);
+    assert.equal(res.data.data.messages.length, 55);
+    const att = res.data.data.messages[0].resources[0];
+    assert.equal(att.local_path.endsWith('.png'), true);
+    assert.equal(att.local_path.endsWith('..png'), false);
+    assert.equal(fs.existsSync(att.local_path), true);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

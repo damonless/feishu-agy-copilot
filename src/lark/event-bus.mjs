@@ -121,7 +121,7 @@ export function normalizeSdkCardActionEvent(data) {
     chat_id: context.open_chat_id || data?.open_chat_id || '',
     token: data?.token || '',
     action_tag: action.tag || '',
-    action_name: action.name || '',
+    action_name: action.name || action.element_id || '',
     action_value: action.value ?? '',
     form_value: action.form_value ?? '',
     input_value: action.input_value ?? '',
@@ -205,13 +205,25 @@ export class LarkEventBus extends EventEmitter {
         },
         'card.action.trigger': async (data) => {
           if (this.stopping) return {};
+          const startedAt = Date.now();
           const ev = normalizeSdkCardActionEvent(data);
-          if (!this._cardActionHandler) {
-            this.emit('card_action', ev);
-            return {};
-          }
+          const parsedActionVal = parseJsonObjectSafe(ev.action_value);
+          const parsedForm = parseJsonObjectSafe(ev.form_value);
+          const formKeys =
+            parsedForm && typeof parsedForm === 'object' && !Array.isArray(parsedForm)
+              ? Object.keys(parsedForm)
+              : [];
+          const actionValueAction =
+            parsedActionVal && typeof parsedActionVal === 'object'
+              ? String(parsedActionVal.action || '')
+              : '';
+          let reply = {};
           let timer = null;
           try {
+            if (!this._cardActionHandler) {
+              this.emit('card_action', ev);
+              return reply;
+            }
             const timeoutPromise = new Promise((resolve) => {
               timer = setTimeout(() => {
                 this.logger.warn?.(
@@ -225,20 +237,31 @@ export class LarkEventBus extends EventEmitter {
               timeoutPromise,
             ]);
             if (result && (result.card || result.toast)) {
-              return {
+              reply = {
                 ...(result.toast ? { toast: result.toast } : {}),
                 ...(result.card ? { card: { type: 'raw', data: result.card } } : {}),
               };
             }
-            return {};
+            return reply;
           } catch (err) {
             this.logger.error?.(
               '[LarkEventBus][native_ws] cardActionHandler error:',
               err?.message || err
             );
-            return {};
+            return reply;
           } finally {
             if (timer) clearTimeout(timer);
+            this.logger.info?.('[LarkEventBus][native_ws] card.action.trigger', {
+              action_tag: ev.action_tag || '',
+              action_name: ev.action_name || '',
+              action_value_action: actionValueAction,
+              form_keys: formKeys,
+              has_option: Boolean(ev.option),
+              message_id: ev.message_id || '',
+              sync_card: Boolean(reply.card),
+              sync_toast: Boolean(reply.toast),
+              elapsed_ms: Date.now() - startedAt,
+            });
           }
         },
       });

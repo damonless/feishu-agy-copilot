@@ -23,8 +23,10 @@ const DEFAULT_CONFIG = Object.freeze({
     recycleAfterTurns: 10,
   }),
   demandWindow: Object.freeze({
+    mode: 'stream',
     model: 'gemini-4-hydrogen-medium',
     timeoutMs: 120000,
+    recycleAfterTurns: 10,
   }),
   codeQa: Object.freeze({
     model: 'gemini-4-hydrogen-medium',
@@ -253,8 +255,10 @@ export function loadConfig(configPath = resolveProjectPath('config', 'repos.json
       recycleAfterTurns: positiveIntOrDefault,
     }),
     demandWindow: mergeSection(DEFAULT_CONFIG.demandWindow, raw.demandWindow, {
+      mode: triageModeOrDefault,
       model: nonEmptyStringOrDefault,
       timeoutMs: positiveNumberOrDefault,
+      recycleAfterTurns: positiveIntOrDefault,
     }),
     codeQa: mergeSection(DEFAULT_CONFIG.codeQa, raw.codeQa, {
       model: nonEmptyStringOrDefault,

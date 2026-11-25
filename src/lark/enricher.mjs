@@ -345,7 +345,13 @@ export function chunkArray(items, size = 50) {
   return chunks;
 }
 
-async function fetchMessagesWithFallback({ messageIds, larkCli, runUat, resourceDir }) {
+async function fetchMessagesWithFallback({
+  messageIds,
+  larkCli,
+  runUat,
+  resourceDir,
+  maxAttachmentBytes,
+}) {
   if (!larkCli?.mgetMessages || !Array.isArray(messageIds) || messageIds.length === 0) {
     return [];
   }
@@ -359,6 +365,7 @@ async function fetchMessagesWithFallback({ messageIds, larkCli, runUat, resource
         as: 'bot',
         downloadResources: true,
         cwd: resourceDir,
+        maxAttachmentBytes,
       });
       if (botRes?.ok) {
         fetched = unwrapMgetMessages(botRes);
@@ -375,6 +382,7 @@ async function fetchMessagesWithFallback({ messageIds, larkCli, runUat, resource
             as: 'user',
             downloadResources: true,
             cwd: resourceDir,
+            maxAttachmentBytes,
           })
         );
         if (userRes?.ok) {
@@ -457,6 +465,7 @@ export async function enrichIncomingBatch({
         larkCli,
         runUat,
         resourceDir,
+        maxAttachmentBytes,
       });
       for (const fetched of fetchedList) {
         const fid = getMsgId(fetched) || messageId;
@@ -476,6 +485,7 @@ export async function enrichIncomingBatch({
       larkCli,
       runUat,
       resourceDir,
+      maxAttachmentBytes,
     });
     for (const fetched of fetchedList) {
       const fid = getMsgId(fetched);
@@ -580,6 +590,7 @@ export async function enrichIncomingBatch({
             larkCli,
             runUat,
             resourceDir,
+            maxAttachmentBytes,
           });
           for (const fetched of fetchedList) {
             const fid = getMsgId(fetched);

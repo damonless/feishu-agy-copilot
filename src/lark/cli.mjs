@@ -383,8 +383,9 @@ export class LarkCli {
           `[LarkCli] fast_http patchCard failed, falling back to lark-cli: ${fastRes?.error?.message || 'unknown error'}`
         );
       } catch (err) {
+        const msg = this.fastPatcher?._sanitize?.(err?.message) || err?.message || 'unknown error';
         this.logger?.warn?.(
-          `[LarkCli] fast_http patchCard error, falling back to lark-cli: ${err?.message || 'unknown error'}`
+          `[LarkCli] fast_http patchCard error, falling back to lark-cli: ${msg}`
         );
       }
     }
@@ -404,16 +405,47 @@ export class LarkCli {
     return this.exec(args, { stdin: JSON.stringify({ content }) });
   }
 
-  mgetMessages({ messageIds, as = 'bot', downloadResources = false, cwd } = {}) {
+  async mgetMessages({ messageIds, as = 'bot', downloadResources = false, cwd, maxAttachmentBytes } = {}) {
     if (!Array.isArray(messageIds) || messageIds.length === 0) {
-      return Promise.resolve({
+      return {
         ok: true,
         exitCode: 0,
         stdout: '',
         stderr: '',
         data: { ok: true, data: { messages: [] } },
-      });
+      };
     }
+
+    const effectiveCwd = cwd || this.cwd;
+    if (
+      as === 'bot' &&
+      this.fastPatcher?.isEnabled?.() &&
+      typeof this.fastPatcher.mgetMessages === 'function'
+    ) {
+      try {
+        const fastRes = await this.fastPatcher.mgetMessages({
+          messageIds,
+          downloadResources,
+          cwd: effectiveCwd,
+          maxAttachmentBytes,
+        });
+        if (fastRes?.ok) {
+          return fastRes;
+        }
+        const rawErr = fastRes?.error?.message || 'unknown error';
+        const msg = this.fastPatcher?._sanitize?.(rawErr) || rawErr;
+        this.logger?.warn?.(
+          `[LarkCli] fast_http mgetMessages failed, falling back to lark-cli: ${msg}`
+        );
+      } catch (err) {
+        const rawErr = err?.message || 'unknown error';
+        const msg = this.fastPatcher?._sanitize?.(rawErr) || rawErr;
+        this.logger?.warn?.(
+          `[LarkCli] fast_http mgetMessages error, falling back to lark-cli: ${msg}`
+        );
+      }
+    }
+
     const args = [
       'im',
       '+messages-mget',
@@ -422,6 +454,7 @@ export class LarkCli {
       '--message-ids',
       messageIds.join(','),
       ...(downloadResources ? ['--download-resources'] : []),
+      '--no-reactions',
       '--json',
     ];
     return this.exec(args, { cwd });

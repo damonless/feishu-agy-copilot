@@ -20,8 +20,10 @@
     "recycleAfterTurns": 10
   },
   "demandWindow": {
+    "mode": "stream",
     "model": "gemini-4-hydrogen-medium",
-    "timeoutMs": 120000
+    "timeoutMs": 120000,
+    "recycleAfterTurns": 10
   },
   "codeQa": {
     "model": "gemini-4-hydrogen-medium",

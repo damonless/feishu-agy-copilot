@@ -168,6 +168,9 @@ test('buildDemandWindowPrompt includes repos, reverse-chronological rules, focus
 
   assert.ok(prompt.startsWith('System instruction:'));
   assert.ok(prompt.includes('Do NOT invoke ANY tools'));
+  assert.ok(prompt.includes('Turn isolation:'));
+  assert.ok(/independent/i.test(prompt));
+  assert.ok(/prior turns/i.test(prompt));
   assert.ok(prompt.includes('call_mcp_tool'));
   assert.ok(prompt.includes('codegraph_explore'));
   assert.ok(prompt.includes('evo_search'));
@@ -1222,46 +1225,49 @@ test('AgyRunner extractDemandWindow uses demandWindowSchemaPath, triageCwd, safe
       const child = createMockChild();
       child.stdin.on('data', (c) => {
         stdinLine += c.toString('utf8');
-      });
-      child.stdin.on('end', () => {
-        child.stdout.write(
-          `${JSON.stringify({
-            event: 'result',
-            result: {
-              status: 'SUCCESS',
-              denied_actions: [],
-              structured_output: {
-                start_message_id: 'om_10',
-                end_message_id: 'om_12',
-                problem_summary: 'Bus overvoltage E02',
-                demand_summary: 'Check threshold',
-                recommended_repo_ids: ['repo1'],
-                recommendation_reason: 'Matches HV UPS',
-                suggested_followup_reply: '请提供 C:\\Users\\Admin\\wave.csv 波形 [HIGH]',
+        if (stdinLine.includes('\n')) {
+          child.stdout.write(
+            `${JSON.stringify({
+              event: 'result',
+              result: {
+                status: 'SUCCESS',
+                denied_actions: [],
+                structured_output: {
+                  start_message_id: 'om_10',
+                  end_message_id: 'om_12',
+                  problem_summary: 'Bus overvoltage E02',
+                  demand_summary: 'Check threshold',
+                  recommended_repo_ids: ['repo1'],
+                  recommendation_reason: 'Matches HV UPS',
+                  suggested_followup_reply: '请提供 C:\\Users\\Admin\\wave.csv 波形 [HIGH]',
+                },
               },
-            },
-          })}\n`
-        );
-        child.emit('close', 0, null);
+            })}\n`
+          );
+        }
       });
       return child;
     },
   });
 
-  const res = await runner.extractDemandWindow('timeline prompt');
-  assert.equal(captured.bin, 'D:\\custom\\agy.exe');
-  assert.equal(captured.opts.cwd, 'C:\\tmp\\dw-cwd');
-  assert.equal(captured.opts.shell, false);
-  assert.equal(captured.args.includes('-p'), false);
-  assert.equal(captured.args.includes('--disable-slash-commands'), false);
-  assert.equal(captured.args.includes('--dangerously-skip-permissions'), false);
-  assert.equal(captured.args[captured.args.indexOf('--model') + 1], 'gemini-custom');
-  assert.equal(
-    captured.args[captured.args.indexOf('--json-schema') + 1],
-    'C:\\schemas\\demand-window.schema.json'
-  );
-  assert.equal(JSON.parse(stdinLine.trim()).message.content, 'timeline prompt');
-  assert.equal(res.structured.suggested_followup_reply, '请提供 波形');
+  try {
+    const res = await runner.extractDemandWindow('timeline prompt');
+    assert.equal(captured.bin, 'D:\\custom\\agy.exe');
+    assert.equal(captured.opts.cwd, 'C:\\tmp\\dw-cwd');
+    assert.equal(captured.opts.shell, false);
+    assert.equal(captured.args.includes('-p'), false);
+    assert.equal(captured.args.includes('--disable-slash-commands'), false);
+    assert.equal(captured.args.includes('--dangerously-skip-permissions'), false);
+    assert.equal(captured.args[captured.args.indexOf('--model') + 1], 'gemini-custom');
+    assert.equal(
+      captured.args[captured.args.indexOf('--json-schema') + 1],
+      'C:\\schemas\\demand-window.schema.json'
+    );
+    assert.equal(JSON.parse(stdinLine.trim()).message.content, 'timeline prompt');
+    assert.equal(res.structured.suggested_followup_reply, '请提供 波形');
+  } finally {
+    runner.dispose();
+  }
 });
 
 test('AgyRunner triage sanitizes suggested_followup_reply and supports process.env.AGY_BIN', async () => {
@@ -1352,10 +1358,19 @@ test('AgyRunner enforces 3-tier Hydrogen defaults and triageModel-only backwards
   const defaultRunner = new AgyRunner();
   assert.equal(defaultRunner.triageModel, 'gemini-4-hydrogen-low');
   assert.equal(defaultRunner.triageTimeoutMs, 90000);
+  assert.equal(defaultRunner.demandWindowMode, 'stream');
   assert.equal(defaultRunner.demandWindowModel, 'gemini-4-hydrogen-medium');
   assert.equal(defaultRunner.demandWindowTimeoutMs, 120000);
+  assert.equal(defaultRunner.demandWindowRecycleAfterTurns, 10);
   assert.equal(defaultRunner.codeQaModel, 'gemini-4-hydrogen-medium');
   assert.equal(defaultRunner.codeQaTimeoutMs, 240000);
+
+  const invalidOptRunner = new AgyRunner({
+    demandWindowMode: 'bogus',
+    demandWindowRecycleAfterTurns: 0,
+  });
+  assert.equal(invalidOptRunner.demandWindowMode, 'stream');
+  assert.equal(invalidOptRunner.demandWindowRecycleAfterTurns, 10);
 
   const legacyRunner = new AgyRunner({
     triageModel: 'custom-triage-model',
@@ -2009,4 +2024,402 @@ test('AgyRunner triage and extractDemandWindow support cancelKey preemption and 
   } finally {
     runner.dispose();
   }
+});
+
+test('AgyRunner extractDemandWindow reuses persistent stream worker and recycles after demandWindowRecycleAfterTurns', async () => {
+  const spawns = [];
+  const runner = new AgyRunner({
+    demandWindowMode: 'stream',
+    demandWindowModel: 'gemini-4-hydrogen-medium',
+    demandWindowRecycleAfterTurns: 2,
+    triageCwd: 'C:\\tmp\\dw-stream-cwd',
+    demandWindowSchemaPath: 'C:\\schemas\\demand-window.schema.json',
+    spawnFn: (bin, args, opts) => {
+      const child = createMockChild();
+      const writes = [];
+      spawns.push({ bin, args, opts, child, writes });
+
+      let buf = '';
+      child.stdin.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          writes.push(msg);
+          child.stdout.write(
+            `${JSON.stringify({
+              event: 'result',
+              result: {
+                status: 'SUCCESS',
+                denied_actions: [],
+                conversation_id: `dw-conv-${spawns.length}-${writes.length}`,
+                structured_output: {
+                  decision: 'READY_CODE_QA',
+                  start_message_id: 'om_1',
+                  end_message_id: 'om_2',
+                  problem_summary: `spawn-${spawns.length}-turn-${writes.length}`,
+                  demand_summary: 'check',
+                  recommended_repo_ids: [],
+                  recommendation_reason: '',
+                  branch_hints: [],
+                },
+              },
+            })}\n`
+          );
+        }
+      });
+
+      return child;
+    },
+  });
+
+  try {
+    const r1 = await runner.extractDemandWindow('dw prompt 1');
+    assert.equal(spawns.length, 1);
+    assert.ok(runner._demandWindowWorker !== null);
+    assert.equal(runner._streamWorker, null);
+
+    const r2 = await runner.extractDemandWindow('dw prompt 2');
+    assert.equal(spawns.length, 1); // Reused single persistent stream worker across 2 turns
+    assert.equal(r1.structured.problem_summary, 'spawn-1-turn-1');
+    assert.equal(r2.structured.problem_summary, 'spawn-1-turn-2');
+    assert.equal(spawns[0].child.stdin.writableEnded, true); // Recycled after 2 turns
+    assert.equal(runner._demandWindowWorker, null);
+
+    const r3 = await runner.extractDemandWindow('dw prompt 3');
+    assert.equal(spawns.length, 2); // Fresh worker spawned on turn 3
+    assert.equal(r3.structured.problem_summary, 'spawn-2-turn-1');
+
+    for (const s of spawns) {
+      assert.equal(s.bin, DEFAULT_AGY_BIN);
+      assert.equal(s.opts.shell, false);
+      assert.equal(s.opts.cwd, 'C:\\tmp\\dw-stream-cwd');
+      assert.equal(s.args[s.args.indexOf('--input-format') + 1], 'stream-json');
+      assert.equal(s.args[s.args.indexOf('--output-format') + 1], 'stream-json');
+      assert.equal(s.args[s.args.indexOf('--model') + 1], 'gemini-4-hydrogen-medium');
+      assert.equal(s.args[s.args.indexOf('--mode') + 1], 'plan');
+      assert.ok(s.args.includes('--sandbox'));
+      assert.equal(s.args[s.args.indexOf('--json-schema') + 1], 'C:\\schemas\\demand-window.schema.json');
+      assert.equal(s.args.includes('--disable-slash-commands'), false);
+      assert.equal(s.args.includes('--dangerously-skip-permissions'), false);
+    }
+  } finally {
+    runner.dispose();
+  }
+  assert.equal(spawns[1].child.stdin.writableEnded, true);
+});
+
+test('AgyRunner extractDemandWindow cancelByKey aborts both in-flight and queued turns without one-shot fallback', async () => {
+  const spawns = [];
+  const runner = new AgyRunner({
+    demandWindowMode: 'stream',
+    demandWindowTimeoutMs: 5000,
+    demandWindowSchemaPath: 'C:\\schemas\\demand-window.schema.json',
+    spawnFn: (_bin, args) => {
+      const child = createMockChild();
+      const writes = [];
+      spawns.push({ args, child, writes });
+
+      let buf = '';
+      child.stdin.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          writes.push(msg.message.content);
+          // Respond automatically only to prompt-3
+          if (msg.message.content === 'prompt-3') {
+            queueMicrotask(() => {
+              child.stdout.write(
+                `${JSON.stringify({
+                  event: 'result',
+                  result: {
+                    status: 'SUCCESS',
+                    denied_actions: [],
+                    structured_output: {
+                      decision: 'NO_ACTIVE_DEMAND',
+                      start_message_id: '',
+                      end_message_id: '',
+                      problem_summary: 'recovered',
+                      demand_summary: '',
+                    },
+                  },
+                })}\n`
+              );
+            });
+          }
+        }
+      });
+      return child;
+    },
+  });
+
+  try {
+    // 1. Queue turn 1 (in-flight) and turn 2 (waiting behind turn 1)
+    const p1 = runner.extractDemandWindow('prompt-1-inflight', { cancelKey: 'dw-k1' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(spawns.length, 1);
+    assert.deepEqual(spawns[0].writes, ['prompt-1-inflight']);
+
+    const p2 = runner.extractDemandWindow('prompt-2-queued', { cancelKey: 'dw-k2' });
+
+    // Cancel queued turn 2 BEFORE turn 1 settles -> rejects immediately, does not touch turn 1 worker
+    assert.equal(runner.cancelByKey('dw-k2'), true);
+    await assert.rejects(p2, (err) => err instanceof AgyCancelledError && err.isCancelled === true);
+    assert.equal(runner.cancelByKey('dw-k2'), false);
+    assert.equal(spawns.length, 1);
+    assert.equal(spawns[0].child.killed, false);
+    assert.deepEqual(spawns[0].writes, ['prompt-1-inflight']);
+
+    // Cancel in-flight turn 1 -> kills & closes worker, rejects without one-shot fallback
+    assert.equal(runner.cancelByKey('dw-k1'), true);
+    await assert.rejects(p1, (err) => err instanceof AgyCancelledError && err.isCancelled === true);
+    assert.equal(spawns[0].child.killed, true);
+    assert.equal(spawns.length, 1);
+
+    // Queued turn 2 must have been skipped (never wrote to stdin or spawned fallback), and turn 3 runs on a fresh worker
+    const r3 = await runner.extractDemandWindow('prompt-3', { cancelKey: 'dw-k3' });
+    assert.equal(r3.structured.problem_summary, 'recovered');
+    assert.equal(spawns.length, 2);
+    assert.deepEqual(spawns[0].writes, ['prompt-1-inflight']);
+    assert.deepEqual(spawns[1].writes, ['prompt-3']);
+  } finally {
+    runner.dispose();
+  }
+});
+
+test('AgyRunner extractDemandWindow falls back to runOneShot on crash but not on timeout, DeniedActionsError, AgyCancelledError, or dispose', async () => {
+  // 1. Crash triggers one-shot fallback
+  const crashSpawns = [];
+  const crashRunner = new AgyRunner({
+    demandWindowMode: 'stream',
+    demandWindowSchemaPath: 'C:\\schemas\\demand-window.schema.json',
+    spawnFn: () => {
+      const idx = crashSpawns.length + 1;
+      const child = createMockChild();
+      crashSpawns.push(child);
+      if (idx === 1) {
+        child.stdin.on('data', () => {
+          child.stderr.write('dw stream crash');
+          queueMicrotask(() => child.emit('close', 1, null));
+        });
+      } else {
+        let stdinBuf = '';
+        child.stdin.on('data', (c) => {
+          stdinBuf += c.toString('utf8');
+        });
+        child.stdin.on('end', () => {
+          child.stdout.write(
+            `${JSON.stringify({
+              event: 'result',
+              result: {
+                status: 'SUCCESS',
+                denied_actions: [],
+                structured_output: {
+                  decision: 'READY_TASK',
+                  problem_summary: 'fallback-dw-ok',
+                  suggested_followup_reply: '请补充信息 C:\\secret\\x.log [MID]',
+                },
+              },
+            })}\n`
+          );
+          child.emit('close', 0, null);
+        });
+      }
+      return child;
+    },
+  });
+
+  const fallbackRes = await crashRunner.extractDemandWindow('crash prompt');
+  assert.equal(crashSpawns.length, 2);
+  assert.equal(fallbackRes.structured.problem_summary, 'fallback-dw-ok');
+  assert.equal(fallbackRes.structured.suggested_followup_reply, '请补充信息');
+  crashRunner.dispose();
+
+  // 2. Timeout does NOT fall back
+  let timeoutSpawns = 0;
+  const timeoutRunner = new AgyRunner({
+    demandWindowMode: 'stream',
+    demandWindowTimeoutMs: 25,
+    demandWindowSchemaPath: 'C:\\schemas\\demand-window.schema.json',
+    spawnFn: () => {
+      timeoutSpawns += 1;
+      return createMockChild();
+    },
+  });
+  await assert.rejects(() => timeoutRunner.extractDemandWindow('slow dw'), AgyTimeoutError);
+  assert.equal(timeoutSpawns, 1);
+  timeoutRunner.dispose();
+
+  // 3. DeniedActionsError does NOT fall back
+  let deniedSpawns = 0;
+  const deniedRunner = new AgyRunner({
+    demandWindowMode: 'stream',
+    demandWindowSchemaPath: 'C:\\schemas\\demand-window.schema.json',
+    spawnFn: () => {
+      deniedSpawns += 1;
+      const child = createMockChild();
+      child.stdin.on('data', () => {
+        child.stdout.write(
+          `${JSON.stringify({
+            event: 'result',
+            result: {
+              status: 'SUCCESS',
+              denied_actions: ['write_file'],
+              structured_output: { decision: 'READY_TASK' },
+            },
+          })}\n`
+        );
+      });
+      return child;
+    },
+  });
+  await assert.rejects(() => deniedRunner.extractDemandWindow('denied dw'), DeniedActionsError);
+  assert.equal(deniedSpawns, 1);
+  deniedRunner.dispose();
+
+  // 4. Synchronous dispose before microtask runs -> rejects without spawning or fallback
+  let disposeSpawns = 0;
+  const disposeRunner = new AgyRunner({
+    demandWindowMode: 'stream',
+    demandWindowSchemaPath: 'C:\\schemas\\demand-window.schema.json',
+    spawnFn: () => {
+      disposeSpawns += 1;
+      return createMockChild();
+    },
+  });
+  const pendingDisposed = disposeRunner.extractDemandWindow('queued dw');
+  disposeRunner.dispose();
+  await assert.rejects(() => pendingDisposed, /disposed/i);
+  assert.equal(disposeSpawns, 0);
+  await assert.rejects(() => disposeRunner.extractDemandWindow('after dispose'), /disposed/i);
+});
+
+test('AgyRunner demandWindowMode=oneshot uses runOneShot directly and dispose() terminates both triage and demandWindow workers', async () => {
+  // 1. oneshot mode spawns once per call and closes stdin
+  const oneShotSpawns = [];
+  const oneShotRunner = new AgyRunner({
+    demandWindowMode: 'oneshot',
+    demandWindowModel: 'dw-oneshot-model',
+    demandWindowSchemaPath: 'C:\\schemas\\demand-window.schema.json',
+    spawnFn: (_bin, args) => {
+      const child = createMockChild();
+      let stdinClosed = false;
+      oneShotSpawns.push({ args, child, get stdinClosed() { return stdinClosed; } });
+      child.stdin.on('data', () => {});
+      child.stdin.on('end', () => {
+        stdinClosed = true;
+        child.stdout.write(
+          `${JSON.stringify({
+            event: 'result',
+            result: {
+              status: 'SUCCESS',
+              denied_actions: [],
+              structured_output: {
+                decision: 'NO_ACTIVE_DEMAND',
+                problem_summary: `oneshot-${oneShotSpawns.length}`,
+              },
+            },
+          })}\n`
+        );
+        child.emit('close', 0, null);
+      });
+      return child;
+    },
+  });
+
+  const o1 = await oneShotRunner.extractDemandWindow('oneshot 1');
+  const o2 = await oneShotRunner.extractDemandWindow('oneshot 2');
+  assert.equal(oneShotSpawns.length, 2);
+  assert.equal(oneShotSpawns[0].stdinClosed, true);
+  assert.equal(oneShotSpawns[1].stdinClosed, true);
+  assert.equal(o1.structured.problem_summary, 'oneshot-1');
+  assert.equal(o2.structured.problem_summary, 'oneshot-2');
+  assert.equal(oneShotRunner._demandWindowWorker, null);
+  oneShotRunner.dispose();
+
+  // 2. dispose() terminates both active triage and demandWindow stream workers cleanly
+  const spawnedChildren = [];
+  const dualRunner = new AgyRunner({
+    triageMode: 'stream',
+    demandWindowMode: 'stream',
+    triageSchemaPath: 'C:\\schemas\\triage.schema.json',
+    demandWindowSchemaPath: 'C:\\schemas\\demand-window.schema.json',
+    spawnFn: (_bin, args) => {
+      const child = createMockChild();
+      spawnedChildren.push({ args, child });
+      return child;
+    },
+  });
+
+  const triageP = dualRunner.triage('hanging triage');
+  const dwP = dualRunner.extractDemandWindow('hanging dw');
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(spawnedChildren.length, 2);
+  assert.ok(dualRunner._streamWorker !== null);
+  assert.ok(dualRunner._demandWindowWorker !== null);
+
+  dualRunner.dispose();
+  await assert.rejects(triageP, /closed|disposed/i);
+  await assert.rejects(dwP, /closed|disposed/i);
+  assert.equal(dualRunner._streamWorker, null);
+  assert.equal(dualRunner._demandWindowWorker, null);
+  assert.equal(spawnedChildren[0].child.killed, true);
+  assert.equal(spawnedChildren[0].child.stdin.writableEnded, true);
+  assert.equal(spawnedChildren[1].child.killed, true);
+  assert.equal(spawnedChildren[1].child.stdin.writableEnded, true);
+});
+
+test('AgyRunner preserves split multi-byte UTF-8 stdout chunks and force-kills idle workers on dispose()', async () => {
+  // 1. Multi-byte Chinese UTF-8 split right inside a 3-byte char across stdout data chunks
+  const expectedText = '母线过压保护阈值触发原因分析：请检查采样电阻';
+  const payloadStr = `${JSON.stringify({
+    event: 'result',
+    result: {
+      status: 'SUCCESS',
+      denied_actions: [],
+      structured_output: {
+        decision: 'READY_CODE_QA',
+        problem_summary: expectedText,
+      },
+    },
+  })}\n`;
+  const payloadBuf = Buffer.from(payloadStr, 'utf8');
+  const splitIdx = payloadBuf.indexOf(Buffer.from('阈', 'utf8')) + 1; // split inside 3-byte char
+
+  const idleChildren = [];
+  const utf8Runner = new AgyRunner({
+    demandWindowMode: 'stream',
+    demandWindowSchemaPath: 'C:\\schemas\\demand-window.schema.json',
+    spawnFn: () => {
+      const child = createMockChild();
+      idleChildren.push(child);
+      child.stdin.on('data', () => {
+        child.stdout.write(payloadBuf.subarray(0, splitIdx));
+        queueMicrotask(() => {
+          child.stdout.write(payloadBuf.subarray(splitIdx));
+        });
+      });
+      return child;
+    },
+  });
+
+  const utf8Res = await utf8Runner.extractDemandWindow('utf8 split test');
+  assert.equal(utf8Res.structured.problem_summary, expectedText);
+  assert.equal(utf8Res.structured.problem_summary.includes('\uFFFD'), false);
+
+  // 2. Idle stream worker (no pendingTurn) must still be killed cleanly on dispose()
+  assert.ok(utf8Runner._demandWindowWorker !== null);
+  assert.equal(utf8Runner._demandWindowWorker.pendingTurn, null);
+  assert.equal(idleChildren[0].killed, false);
+  utf8Runner.dispose();
+  assert.equal(idleChildren[0].killed, true);
+  assert.equal(idleChildren[0].stdin.writableEnded, true);
 });

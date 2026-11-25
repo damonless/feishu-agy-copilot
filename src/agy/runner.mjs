@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { resolveProjectPath } from '../types.mjs';
 import { sanitizeExternalDraft } from './prompts.mjs';
 
@@ -43,6 +44,20 @@ export const CODE_QA_CROSS_BRANCH_SETTINGS = JSON.stringify({
 
 const MAX_STDOUT_BYTES = 2 * 1024 * 1024;
 const MAX_STDERR_TAIL = 16384;
+const VALID_STREAM_MODES = new Set(['stream', 'oneshot']);
+
+function normalizeStreamMode(value, fallback = 'stream') {
+  if (typeof value !== 'string') {
+    return fallback;
+  }
+  const trimmed = value.trim();
+  return VALID_STREAM_MODES.has(trimmed) ? trimmed : fallback;
+}
+
+function normalizePositiveInt(value, fallback = 10) {
+  const num = Number(value);
+  return Number.isInteger(num) && num > 0 ? num : fallback;
+}
 
 const TRANSIENT_STARTUP_ERROR_PATTERNS = [
   /failed to start conversation:\s*backend returned an empty conversation id/i,
@@ -381,8 +396,10 @@ export class AgyRunner {
       codeQaSchemaPath = resolveProjectPath('schemas', 'code-qa.schema.json'),
       triageCwd,
       triageModel = 'gemini-4-hydrogen-low',
+      demandWindowMode = 'stream',
       demandWindowModel,
       demandWindowTimeoutMs,
+      demandWindowRecycleAfterTurns = 10,
       codeQaModel = 'gemini-4-hydrogen-medium',
       triageMode = 'stream',
       recycleAfterTurns = 10,
@@ -405,12 +422,14 @@ export class AgyRunner {
       typeof options.triageModel === 'string' && options.triageModel.trim() !== '';
     this.triageModel = explicitTriageModel ? options.triageModel.trim() : triageModel;
     this.triageTimeoutMs = triageTimeoutMs;
+    this.demandWindowMode = normalizeStreamMode(demandWindowMode, 'stream');
     this.demandWindowModel =
       demandWindowModel || (explicitTriageModel ? this.triageModel : 'gemini-4-hydrogen-medium');
     this.demandWindowTimeoutMs =
       demandWindowTimeoutMs ?? (options.triageTimeoutMs !== undefined ? this.triageTimeoutMs : 120000);
+    this.demandWindowRecycleAfterTurns = normalizePositiveInt(demandWindowRecycleAfterTurns, 10);
     this.codeQaModel = codeQaModel;
-    this.triageMode = triageMode;
+    this.triageMode = normalizeStreamMode(triageMode, 'stream');
     this.recycleAfterTurns = Math.max(1, Number(recycleAfterTurns) || 10);
     this.codeQaTimeoutMs = codeQaTimeoutMs;
     this.startupRetries = Math.max(
@@ -423,12 +442,57 @@ export class AgyRunner {
     );
     this.logger = logger;
 
-    this._streamWorker = null;
-    this._streamQueue = Promise.resolve();
+    this._triageSlot = this._createStreamSlot({
+      name: 'triage',
+      getModel: () => this.triageModel,
+      getSchemaPath: () => this.triageSchemaPath,
+      getTimeoutMs: () => this.triageTimeoutMs,
+      getRecycleAfterTurns: () => this.recycleAfterTurns,
+    });
+    this._demandWindowSlot = this._createStreamSlot({
+      name: 'demandWindow',
+      getModel: () => this.demandWindowModel,
+      getSchemaPath: () => this.demandWindowSchemaPath,
+      getTimeoutMs: () => this.demandWindowTimeoutMs,
+      getRecycleAfterTurns: () => this.demandWindowRecycleAfterTurns,
+    });
     this._activeOneShots = new Set();
     this._activeRetryTimers = new Set();
     this._activeByKey = new Map();
     this._disposed = false;
+  }
+
+  get _streamWorker() {
+    return this._triageSlot.worker;
+  }
+
+  set _streamWorker(worker) {
+    this._triageSlot.worker = worker;
+  }
+
+  get _streamQueue() {
+    return this._triageSlot.queue;
+  }
+
+  set _streamQueue(queue) {
+    this._triageSlot.queue = queue;
+  }
+
+  get _demandWindowWorker() {
+    return this._demandWindowSlot.worker;
+  }
+
+  _createStreamSlot({ name, getModel, getSchemaPath, getTimeoutMs, getRecycleAfterTurns }) {
+    return {
+      name,
+      getModel,
+      getSchemaPath,
+      getTimeoutMs,
+      getRecycleAfterTurns,
+      worker: null,
+      queue: Promise.resolve(),
+      queuedTurns: new Set(),
+    };
   }
 
   _trackActiveKey(cancelKey, entry) {
@@ -491,73 +555,84 @@ export class AgyRunner {
     return result;
   }
 
-  async triage(prompt, { cancelKey } = {}) {
+  async _runWithStreamSlotOrFallback(slot, mode, prompt, { cancelKey, oneShotOptions }) {
     if (this._disposed) {
       throw new Error('AgyRunner has been disposed');
     }
 
-    if (this.triageMode === 'stream') {
-      const task = this._streamQueue.then(async () => {
-        if (this._disposed) {
-          throw new Error('AgyRunner has been disposed');
+    if (mode === 'stream') {
+      try {
+        const res = await this._enqueueStreamSlotTurn(slot, prompt, { cancelKey });
+        return this._sanitizeFollowup(res);
+      } catch (err) {
+        if (
+          this._disposed ||
+          err instanceof DeniedActionsError ||
+          err instanceof AgyTimeoutError ||
+          err instanceof AgyCancelledError ||
+          err?.isTimeout ||
+          err?.isCancelled
+        ) {
+          throw err;
         }
-        try {
-          const res = await this._triageViaStream(prompt, cancelKey);
-          return this._sanitizeFollowup(res);
-        } catch (err) {
-          this._closeStreamWorker();
-          if (
-            this._disposed ||
-            err instanceof DeniedActionsError ||
-            err instanceof AgyTimeoutError ||
-            err instanceof AgyCancelledError ||
-            err?.isTimeout ||
-            err?.isCancelled
-          ) {
-            throw err;
-          }
-          const fallbackRes = await this.runOneShot({
-            prompt,
-            model: this.triageModel,
-            schemaPath: this.triageSchemaPath,
-            cwd: this.triageCwd,
-            timeoutMs: this.triageTimeoutMs,
-            cancelKey,
-          });
-          return this._sanitizeFollowup(fallbackRes);
-        }
-      });
-      this._streamQueue = task.catch(() => {});
-      return task;
+        const fallbackRes = await this.runOneShot({
+          prompt,
+          ...oneShotOptions,
+          cancelKey,
+        });
+        return this._sanitizeFollowup(fallbackRes);
+      }
     }
 
     const res = await this.runOneShot({
       prompt,
-      model: this.triageModel,
-      schemaPath: this.triageSchemaPath,
-      cwd: this.triageCwd,
-      timeoutMs: this.triageTimeoutMs,
+      ...oneShotOptions,
       cancelKey,
     });
     return this._sanitizeFollowup(res);
+  }
+
+  async triage(prompt, { cancelKey } = {}) {
+    return this._runWithStreamSlotOrFallback(this._triageSlot, this.triageMode, prompt, {
+      cancelKey,
+      oneShotOptions: {
+        model: this.triageModel,
+        schemaPath: this.triageSchemaPath,
+        cwd: this.triageCwd,
+        timeoutMs: this.triageTimeoutMs,
+      },
+    });
   }
 
   async extractDemandWindow(prompt, { cancelKey } = {}) {
-    const res = await this.runOneShot({
+    return this._runWithStreamSlotOrFallback(
+      this._demandWindowSlot,
+      this.demandWindowMode,
       prompt,
-      model: this.demandWindowModel,
-      schemaPath: this.demandWindowSchemaPath,
-      cwd: this.triageCwd,
-      sandbox: true,
-      timeoutMs: this.demandWindowTimeoutMs,
-      cancelKey,
-    });
-    return this._sanitizeFollowup(res);
+      {
+        cancelKey,
+        oneShotOptions: {
+          model: this.demandWindowModel,
+          schemaPath: this.demandWindowSchemaPath,
+          cwd: this.triageCwd,
+          sandbox: true,
+          timeoutMs: this.demandWindowTimeoutMs,
+        },
+      }
+    );
   }
 
   _ensureStreamWorker() {
-    if (this._streamWorker && !this._streamWorker.closed) {
-      return this._streamWorker;
+    return this._ensureStreamSlotWorker(this._triageSlot);
+  }
+
+  _closeStreamWorker(opts = {}) {
+    this._closeStreamSlot(this._triageSlot, opts);
+  }
+
+  _ensureStreamSlotWorker(slot) {
+    if (slot.worker && !slot.worker.closed) {
+      return slot.worker;
     }
 
     this._ensureDir(this.triageCwd);
@@ -568,12 +643,12 @@ export class AgyRunner {
       '--output-format',
       'stream-json',
       '--model',
-      this.triageModel,
+      slot.getModel(),
       '--mode',
       'plan',
       '--sandbox',
       '--json-schema',
-      this.triageSchemaPath,
+      slot.getSchemaPath(),
     ];
 
     const child = this.spawnFn(this.agyBin, args, {
@@ -582,6 +657,9 @@ export class AgyRunner {
       cwd: this.triageCwd,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
 
     const worker = {
       child,
@@ -648,45 +726,50 @@ export class AgyRunner {
     };
 
     child.stdout?.on('data', (chunk) => {
-      worker.stdoutBuffer += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      worker.stdoutBuffer += Buffer.isBuffer(chunk) ? stdoutDecoder.write(chunk) : String(chunk);
       flushBuffer(false);
       if (!worker.closed && Buffer.byteLength(worker.stdoutBuffer, 'utf8') > MAX_STDOUT_BYTES) {
         this._killChild(child);
         worker.closed = true;
         worker.stdoutBuffer = '';
-        if (this._streamWorker === worker) {
-          this._streamWorker = null;
+        if (slot.worker === worker) {
+          slot.worker = null;
         }
         rejectPending(new Error(`agy stream worker stdout exceeded ${MAX_STDOUT_BYTES} bytes`));
       }
     });
 
     child.stderr?.on('data', (chunk) => {
-      const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      const text = Buffer.isBuffer(chunk) ? stderrDecoder.write(chunk) : String(chunk);
       worker.stderrTail = (worker.stderrTail + text).slice(-MAX_STDERR_TAIL);
     });
 
     child.on('error', (err) => {
       worker.closed = true;
-      if (this._streamWorker === worker) {
-        this._streamWorker = null;
+      if (slot.worker === worker) {
+        slot.worker = null;
       }
       rejectPending(err);
     });
 
     child.stdin?.on?.('error', (err) => {
       worker.closed = true;
-      if (this._streamWorker === worker) {
-        this._streamWorker = null;
+      if (slot.worker === worker) {
+        slot.worker = null;
       }
       rejectPending(err);
     });
 
     child.on('close', (code, signal) => {
+      worker.stdoutBuffer += stdoutDecoder.end();
+      const stderrTailEnd = stderrDecoder.end();
+      if (stderrTailEnd) {
+        worker.stderrTail = (worker.stderrTail + stderrTailEnd).slice(-MAX_STDERR_TAIL);
+      }
       flushBuffer(true);
       worker.closed = true;
-      if (this._streamWorker === worker) {
-        this._streamWorker = null;
+      if (slot.worker === worker) {
+        slot.worker = null;
       }
       rejectPending(
         new Error(
@@ -695,16 +778,16 @@ export class AgyRunner {
       );
     });
 
-    this._streamWorker = worker;
+    slot.worker = worker;
     return worker;
   }
 
-  _closeStreamWorker({ killIfPending = false } = {}) {
-    const worker = this._streamWorker;
+  _closeStreamSlot(slot, { killIfPending = false, forceKill = false } = {}) {
+    const worker = slot?.worker;
     if (!worker) {
       return;
     }
-    this._streamWorker = null;
+    slot.worker = null;
     worker.closed = true;
     const hadPending = Boolean(worker.pendingTurn);
     if (worker.pendingTurn) {
@@ -720,13 +803,79 @@ export class AgyRunner {
     } catch {
       // Ignore close errors
     }
-    if (killIfPending && hadPending) {
+    if (forceKill || (killIfPending && hadPending)) {
       this._killChild(worker.child);
     }
   }
 
-  async _triageViaStream(prompt, cancelKey) {
-    const worker = this._ensureStreamWorker();
+  _enqueueStreamSlotTurn(slot, prompt, { cancelKey } = {}) {
+    if (this._disposed) {
+      return Promise.reject(new Error('AgyRunner has been disposed'));
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let isActive = false;
+      let untrackQueued = () => {};
+
+      const turnEntry = {
+        aborted: false,
+        abort: (err) => {
+          if (settled || isActive) {
+            return;
+          }
+          turnEntry.aborted = true;
+          settled = true;
+          slot.queuedTurns.delete(turnEntry);
+          untrackQueued();
+          reject(err || new Error('AgyRunner has been disposed'));
+        },
+      };
+
+      slot.queuedTurns.add(turnEntry);
+      untrackQueued = this._trackActiveKey(cancelKey, turnEntry);
+
+      const settleResolve = (val) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
+
+      const settleReject = (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+
+      const runTask = async () => {
+        slot.queuedTurns.delete(turnEntry);
+        untrackQueued();
+
+        if (turnEntry.aborted || settled) {
+          return;
+        }
+        if (this._disposed) {
+          settleReject(new Error('AgyRunner has been disposed'));
+          return;
+        }
+
+        isActive = true;
+        try {
+          const res = await this._runStreamSlotTurn(slot, prompt, cancelKey);
+          settleResolve(res);
+        } catch (err) {
+          this._closeStreamSlot(slot);
+          settleReject(err);
+        }
+      };
+
+      slot.queue = slot.queue.then(runTask, runTask);
+    });
+  }
+
+  async _runStreamSlotTurn(slot, prompt, cancelKey) {
+    const worker = this._ensureStreamSlotWorker(slot);
+    const timeoutMs = slot.getTimeoutMs();
 
     const result = await new Promise((resolve, reject) => {
       if (!worker.child?.stdin || worker.child.stdin.destroyed || worker.child.stdin.writableEnded) {
@@ -748,9 +897,9 @@ export class AgyRunner {
           worker.pendingTurn = null;
         }
         this._killChild(worker.child);
-        this._closeStreamWorker();
-        reject(new AgyTimeoutError(`agy stream worker timed out after ${this.triageTimeoutMs}ms`));
-      }, this.triageTimeoutMs);
+        this._closeStreamSlot(slot);
+        reject(new AgyTimeoutError(`agy stream worker timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
 
       const safeResolve = (val) => {
         if (settled) return;
@@ -774,15 +923,15 @@ export class AgyRunner {
             worker.pendingTurn = null;
           }
           this._killChild(worker.child);
-          this._closeStreamWorker();
-          safeReject(err || new AgyCancelledError(`agy triage cancelled for ${cancelKey}`));
+          this._closeStreamSlot(slot);
+          safeReject(err || new AgyCancelledError(`agy ${slot.name} cancelled for ${cancelKey}`));
         },
       });
 
       worker.pendingTurn = { resolve: safeResolve, reject: safeReject, timer };
 
       try {
-        const payload = `${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`;
+        const payload = `${JSON.stringify({ event: 'user', message: { content: String(prompt ?? '') } })}\n`;
         worker.child.stdin.write(payload, 'utf8');
       } catch (err) {
         worker.pendingTurn = null;
@@ -791,8 +940,8 @@ export class AgyRunner {
     });
 
     worker.turns += 1;
-    if (worker.turns >= this.recycleAfterTurns) {
-      this._closeStreamWorker();
+    if (worker.turns >= slot.getRecycleAfterTurns()) {
+      this._closeStreamSlot(slot);
     }
 
     return result;
@@ -1007,6 +1156,9 @@ export class AgyRunner {
         }
       };
 
+      const stdoutDecoder = new StringDecoder('utf8');
+      const stderrDecoder = new StringDecoder('utf8');
+
       const flushBuffer = (flushRemainder = false) => {
         let newlineIdx;
         while ((newlineIdx = stdoutBuffer.indexOf('\n')) !== -1) {
@@ -1024,7 +1176,7 @@ export class AgyRunner {
 
       child.stdout?.on('data', (chunk) => {
         if (settled) return;
-        const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        const text = Buffer.isBuffer(chunk) ? stdoutDecoder.write(chunk) : String(chunk);
         if (!rawStdoutTruncated) {
           if (Buffer.byteLength(rawStdout + text, 'utf8') <= MAX_STDOUT_BYTES) {
             rawStdout += text;
@@ -1042,7 +1194,7 @@ export class AgyRunner {
       });
 
       child.stderr?.on('data', (chunk) => {
-        const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        const text = Buffer.isBuffer(chunk) ? stderrDecoder.write(chunk) : String(chunk);
         stderrTail = (stderrTail + text).slice(-MAX_STDERR_TAIL);
       });
 
@@ -1056,6 +1208,21 @@ export class AgyRunner {
 
       child.on('close', (code) => {
         if (settled) return;
+        const stdoutTailEnd = stdoutDecoder.end();
+        if (stdoutTailEnd) {
+          if (!rawStdoutTruncated) {
+            if (Buffer.byteLength(rawStdout + stdoutTailEnd, 'utf8') <= MAX_STDOUT_BYTES) {
+              rawStdout += stdoutTailEnd;
+            } else {
+              rawStdoutTruncated = true;
+            }
+          }
+          stdoutBuffer += stdoutTailEnd;
+        }
+        const stderrTailEnd = stderrDecoder.end();
+        if (stderrTailEnd) {
+          stderrTail = (stderrTail + stderrTailEnd).slice(-MAX_STDERR_TAIL);
+        }
         flushBuffer(true);
         if (settled) return;
 
@@ -1133,7 +1300,13 @@ export class AgyRunner {
 
   dispose() {
     this._disposed = true;
-    this._closeStreamWorker({ killIfPending: true });
+    this._closeStreamSlot(this._triageSlot, { killIfPending: true, forceKill: true });
+    this._closeStreamSlot(this._demandWindowSlot, { killIfPending: true, forceKill: true });
+    for (const slot of [this._triageSlot, this._demandWindowSlot]) {
+      for (const entry of [...slot.queuedTurns]) {
+        entry.abort(new Error('AgyRunner has been disposed'));
+      }
+    }
     for (const entry of [...this._activeRetryTimers]) {
       entry.abort();
     }

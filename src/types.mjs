@@ -46,6 +46,7 @@ export const INTENTS = Object.freeze({
 export const CARD_ACTIONS = Object.freeze({
   PICK_LOOKUP_TARGET: 'pick_lookup_target',
   SELECT_REPO: 'select_repo',
+  SELECT_BRANCH: 'select_branch',
   APPROVE_RECOMMENDED_REPO: 'approve_recommended_repo',
   HANDOFF_DEEP_QA: 'handoff_deep_qa',
   LOAD_MORE_HISTORY: 'load_more_history',
