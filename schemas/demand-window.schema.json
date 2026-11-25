@@ -82,6 +82,13 @@
         "LOW"
       ],
       "description": "Confidence level for the demand window classification."
+    },
+    "branch_hints": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Literal branch names, customer names, firmware IDs, or model suffixes mentioned in the chat/attachments."
     }
   },
   "required": [
@@ -96,6 +103,7 @@
     "missing_info",
     "suggested_followup_reply",
     "task_draft",
-    "confidence"
+    "confidence",
+    "branch_hints"
   ]
 }

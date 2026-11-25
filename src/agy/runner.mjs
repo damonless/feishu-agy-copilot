@@ -7,8 +7,91 @@ import { sanitizeExternalDraft } from './prompts.mjs';
 
 export const DEFAULT_AGY_BIN = 'C:\\Users\\Administrator\\AppData\\Local\\agy\\bin\\agy.exe';
 
+export const CODE_QA_READONLY_SETTINGS = JSON.stringify({
+  permissions: {
+    allow: [
+      'mcp(codegraph_codegraph/codegraph_explore)',
+      'mcp(evo-kernel/evo_search)',
+      'mcp(evo-kernel/evo_inspect)',
+    ],
+    deny: [
+      'command(*)',
+      'write_file(*)',
+      'mcp(evo-kernel/evo_propose)',
+      'mcp(evo-kernel/evo_compact)',
+      'mcp(evo-kernel/evo_run)',
+      'execute_url(*)',
+      'download_url(*)',
+      'read_url(*)',
+    ],
+  },
+});
+
+export const CODE_QA_CROSS_BRANCH_SETTINGS = JSON.stringify({
+  permissions: {
+    deny: [
+      'command(*)',
+      'write_file(*)',
+      'mcp(codegraph_codegraph/*)',
+      'mcp(evo-kernel/*)',
+      'execute_url(*)',
+      'download_url(*)',
+      'read_url(*)',
+    ],
+  },
+});
+
 const MAX_STDOUT_BYTES = 2 * 1024 * 1024;
 const MAX_STDERR_TAIL = 16384;
+
+const TRANSIENT_STARTUP_ERROR_PATTERNS = [
+  /failed to start conversation:\s*backend returned an empty conversation id/i,
+  /its database was initialized by another opener/i,
+  /trajectory db schema init:\s*database is locked/i,
+];
+
+export function isTransientStartupError(err) {
+  if (
+    !err ||
+    err instanceof DeniedActionsError ||
+    err instanceof AgyTimeoutError ||
+    err instanceof AgyCancelledError ||
+    err?.isTimeout ||
+    err?.isCancelled
+  ) {
+    return false;
+  }
+  const msg = typeof err === 'string' ? err : String(err?.message ?? '');
+  if (!msg || /disposed/i.test(msg)) {
+    return false;
+  }
+  return TRANSIENT_STARTUP_ERROR_PATTERNS.some((pattern) => pattern.test(msg));
+}
+
+function normalizeAddDirs(addDir, addDirs) {
+  const rawList = [addDir, ...(Array.isArray(addDirs) ? addDirs : [])];
+  const seen = new Set();
+  const result = [];
+  const isWin = process.platform === 'win32';
+  for (const item of rawList) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    let normalized = path.normalize(trimmed);
+    const root = path.parse(normalized).root;
+    while (
+      normalized.length > root.length &&
+      (normalized.endsWith('\\') || normalized.endsWith('/'))
+    ) {
+      normalized = normalized.slice(0, -1);
+    }
+    const key = isWin ? normalized.toLowerCase() : normalized;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(normalized);
+  }
+  return result;
+}
 
 export class DeniedActionsError extends Error {
   constructor(deniedActions) {
@@ -27,6 +110,121 @@ export class AgyTimeoutError extends Error {
     this.name = 'AgyTimeoutError';
     this.isTimeout = true;
   }
+}
+
+export class AgyCancelledError extends Error {
+  constructor(message = 'agy execution cancelled') {
+    super(message);
+    this.name = 'AgyCancelledError';
+    this.isCancelled = true;
+  }
+}
+
+function firstNonEmptyString(...values) {
+  for (const val of values) {
+    if (typeof val === 'string' && val.trim() !== '') {
+      return val.trim();
+    }
+  }
+  return '';
+}
+
+function extractTargetFromArgs(args) {
+  if (!args || typeof args !== 'object') {
+    return '';
+  }
+  return firstNonEmptyString(
+    args.target,
+    args.Path,
+    args.path,
+    args.file_path,
+    args.filePath,
+    args.file,
+    args.AbsolutePath,
+    args.TargetFile,
+    args.query,
+    args.Pattern,
+    args.pattern,
+    args.SearchPath
+  );
+}
+
+function extractStreamProgress(obj) {
+  if (!obj || typeof obj !== 'object') {
+    return null;
+  }
+
+  const step = obj.step && typeof obj.step === 'object' ? obj.step : null;
+  let toolBlock = null;
+  const msgContent = obj.message?.content ?? obj.content;
+  if (Array.isArray(msgContent)) {
+    toolBlock = msgContent.find(
+      (item) =>
+        item &&
+        typeof item === 'object' &&
+        (item.type === 'tool_use' || item.type === 'tool_call')
+    );
+  }
+
+  const isProgressEvent =
+    obj.event === 'step_update' ||
+    obj.type === 'step_update' ||
+    obj.event === 'tool_use' ||
+    obj.type === 'tool_use' ||
+    obj.event === 'tool_call' ||
+    obj.type === 'tool_call' ||
+    Boolean(step) ||
+    Boolean(toolBlock);
+
+  if (!isProgressEvent) {
+    return null;
+  }
+
+  const toolName = firstNonEmptyString(
+    obj.toolName,
+    obj.tool_name,
+    obj.tool,
+    obj.name,
+    step?.toolName,
+    step?.tool_name,
+    step?.tool,
+    step?.name,
+    toolBlock?.name,
+    toolBlock?.tool_name,
+    toolBlock?.tool
+  );
+
+  const args =
+    step?.input ||
+    step?.arguments ||
+    step?.args ||
+    obj.input ||
+    obj.arguments ||
+    obj.args ||
+    toolBlock?.input ||
+    toolBlock?.arguments ||
+    toolBlock?.args;
+
+  const target = firstNonEmptyString(
+    obj.target,
+    step?.target,
+    step?.path,
+    step?.file,
+    extractTargetFromArgs(args)
+  );
+
+  const stage = firstNonEmptyString(
+    obj.stage,
+    step?.stage,
+    obj.status,
+    step?.status,
+    step?.type,
+    obj.event,
+    obj.type,
+    toolName ? 'tool_call' : 'step_update'
+  );
+
+  return { stage, toolName, target };
 }
 
 export function killProcessTree(
@@ -93,16 +291,49 @@ function tryParseJsonString(raw) {
   }
 }
 
-export function parseResultEnvelope(envelope) {
+function isCommandDenialItem(item) {
+  if (typeof item === 'string') {
+    return /^(bash|runcommand|shell|terminal)$/i.test(item.trim());
+  }
+  if (item && typeof item === 'object' && !Array.isArray(item)) {
+    if (item.action === 'command') {
+      return true;
+    }
+    return /^(bash|runcommand|shell|terminal)$/i.test(
+      String(item.display_name || item.name || '').trim()
+    );
+  }
+  return false;
+}
+
+export function isOnlyCommandDenials(deniedActions) {
+  return (
+    Array.isArray(deniedActions) &&
+    deniedActions.length > 0 &&
+    deniedActions.every(isCommandDenialItem)
+  );
+}
+
+export function parseResultEnvelope(envelope, { allowRecoverableCommandDenial = false } = {}) {
   if (!envelope || typeof envelope !== 'object') {
     throw new Error('Invalid agy result envelope: expected non-null object');
   }
 
-  if (Array.isArray(envelope.denied_actions) && envelope.denied_actions.length > 0) {
+  const hasDeniedActions =
+    Array.isArray(envelope.denied_actions) && envelope.denied_actions.length > 0;
+  const recoverableCommandDenial =
+    hasDeniedActions &&
+    allowRecoverableCommandDenial &&
+    isOnlyCommandDenials(envelope.denied_actions);
+
+  if (hasDeniedActions && !recoverableCommandDenial) {
     throw new DeniedActionsError(envelope.denied_actions);
   }
 
   if (envelope.status !== 'SUCCESS') {
+    if (recoverableCommandDenial) {
+      throw new DeniedActionsError(envelope.denied_actions);
+    }
     const detail = envelope.error || envelope.message || envelope.response || '';
     throw new Error(
       `agy execution failed with status "${String(envelope.status)}"${detail ? `: ${String(detail).slice(0, 300)}` : ''}`
@@ -125,6 +356,9 @@ export function parseResultEnvelope(envelope) {
   }
 
   if (!structured || !isNonEmptyObject(structured)) {
+    if (recoverableCommandDenial) {
+      throw new DeniedActionsError(envelope.denied_actions);
+    }
     throw new Error('agy result envelope contained empty structured_output and unparseable/empty response');
   }
 
@@ -133,24 +367,32 @@ export function parseResultEnvelope(envelope) {
     structured,
     usage: envelope.usage ?? null,
     durationSeconds: envelope.duration_seconds ?? envelope.durationSeconds ?? null,
+    ...(recoverableCommandDenial ? { deniedActions: envelope.denied_actions } : {}),
   };
 }
 
 export class AgyRunner {
-  constructor({
-    agyBin,
-    spawnFn = spawn,
-    triageSchemaPath = resolveProjectPath('schemas', 'triage.schema.json'),
-    demandWindowSchemaPath = resolveProjectPath('schemas', 'demand-window.schema.json'),
-    codeQaSchemaPath = resolveProjectPath('schemas', 'code-qa.schema.json'),
-    triageCwd,
-    triageModel = 'gemini-3.8-flash-low',
-    codeQaModel = 'claude-sonnet-5-5-medium',
-    triageMode = 'stream',
-    recycleAfterTurns = 10,
-    triageTimeoutMs = 90000,
-    codeQaTimeoutMs = 180000,
-  } = {}) {
+  constructor(options = {}) {
+    const {
+      agyBin,
+      spawnFn = spawn,
+      triageSchemaPath = resolveProjectPath('schemas', 'triage.schema.json'),
+      demandWindowSchemaPath = resolveProjectPath('schemas', 'demand-window.schema.json'),
+      codeQaSchemaPath = resolveProjectPath('schemas', 'code-qa.schema.json'),
+      triageCwd,
+      triageModel = 'gemini-4-hydrogen-low',
+      demandWindowModel,
+      demandWindowTimeoutMs,
+      codeQaModel = 'gemini-4-hydrogen-medium',
+      triageMode = 'stream',
+      recycleAfterTurns = 10,
+      triageTimeoutMs = 90000,
+      codeQaTimeoutMs = 240000,
+      startupRetries = 2,
+      startupRetryDelayMs = 800,
+      logger = null,
+    } = options;
+
     this.agyBin = agyBin || process.env.AGY_BIN || DEFAULT_AGY_BIN;
     this.spawnFn = spawnFn;
     this.triageSchemaPath = triageSchemaPath;
@@ -158,17 +400,72 @@ export class AgyRunner {
       demandWindowSchemaPath || resolveProjectPath('schemas', 'demand-window.schema.json');
     this.codeQaSchemaPath = codeQaSchemaPath;
     this.triageCwd = triageCwd || path.join(os.tmpdir(), 'feishu-agy-triage-empty');
-    this.triageModel = triageModel;
+
+    const explicitTriageModel =
+      typeof options.triageModel === 'string' && options.triageModel.trim() !== '';
+    this.triageModel = explicitTriageModel ? options.triageModel.trim() : triageModel;
+    this.triageTimeoutMs = triageTimeoutMs;
+    this.demandWindowModel =
+      demandWindowModel || (explicitTriageModel ? this.triageModel : 'gemini-4-hydrogen-medium');
+    this.demandWindowTimeoutMs =
+      demandWindowTimeoutMs ?? (options.triageTimeoutMs !== undefined ? this.triageTimeoutMs : 120000);
     this.codeQaModel = codeQaModel;
     this.triageMode = triageMode;
     this.recycleAfterTurns = Math.max(1, Number(recycleAfterTurns) || 10);
-    this.triageTimeoutMs = triageTimeoutMs;
     this.codeQaTimeoutMs = codeQaTimeoutMs;
+    this.startupRetries = Math.max(
+      0,
+      Number.isFinite(Number(startupRetries)) ? Number(startupRetries) : 2
+    );
+    this.startupRetryDelayMs = Math.max(
+      0,
+      Number.isFinite(Number(startupRetryDelayMs)) ? Number(startupRetryDelayMs) : 800
+    );
+    this.logger = logger;
 
     this._streamWorker = null;
     this._streamQueue = Promise.resolve();
     this._activeOneShots = new Set();
+    this._activeRetryTimers = new Set();
+    this._activeByKey = new Map();
     this._disposed = false;
+  }
+
+  _trackActiveKey(cancelKey, entry) {
+    const key = typeof cancelKey === 'string' ? cancelKey.trim() : String(cancelKey ?? '').trim();
+    if (!key) {
+      return () => {};
+    }
+    let set = this._activeByKey.get(key);
+    if (!set) {
+      set = new Set();
+      this._activeByKey.set(key, set);
+    }
+    set.add(entry);
+    return () => {
+      const current = this._activeByKey.get(key);
+      if (!current) return;
+      current.delete(entry);
+      if (current.size === 0) {
+        this._activeByKey.delete(key);
+      }
+    };
+  }
+
+  cancelByKey(cancelKey) {
+    const key = typeof cancelKey === 'string' ? cancelKey.trim() : String(cancelKey ?? '').trim();
+    if (!key) {
+      return false;
+    }
+    const set = this._activeByKey.get(key);
+    if (!set || set.size === 0) {
+      return false;
+    }
+    const cancelErr = new AgyCancelledError(`agy execution cancelled for key: ${key}`);
+    for (const entry of [...set]) {
+      entry.abort(cancelErr);
+    }
+    return true;
   }
 
   _ensureDir(dirPath) {
@@ -194,7 +491,7 @@ export class AgyRunner {
     return result;
   }
 
-  async triage(prompt) {
+  async triage(prompt, { cancelKey } = {}) {
     if (this._disposed) {
       throw new Error('AgyRunner has been disposed');
     }
@@ -205,7 +502,7 @@ export class AgyRunner {
           throw new Error('AgyRunner has been disposed');
         }
         try {
-          const res = await this._triageViaStream(prompt);
+          const res = await this._triageViaStream(prompt, cancelKey);
           return this._sanitizeFollowup(res);
         } catch (err) {
           this._closeStreamWorker();
@@ -213,7 +510,9 @@ export class AgyRunner {
             this._disposed ||
             err instanceof DeniedActionsError ||
             err instanceof AgyTimeoutError ||
-            err?.isTimeout
+            err instanceof AgyCancelledError ||
+            err?.isTimeout ||
+            err?.isCancelled
           ) {
             throw err;
           }
@@ -223,6 +522,7 @@ export class AgyRunner {
             schemaPath: this.triageSchemaPath,
             cwd: this.triageCwd,
             timeoutMs: this.triageTimeoutMs,
+            cancelKey,
           });
           return this._sanitizeFollowup(fallbackRes);
         }
@@ -237,17 +537,20 @@ export class AgyRunner {
       schemaPath: this.triageSchemaPath,
       cwd: this.triageCwd,
       timeoutMs: this.triageTimeoutMs,
+      cancelKey,
     });
     return this._sanitizeFollowup(res);
   }
 
-  async extractDemandWindow(prompt) {
+  async extractDemandWindow(prompt, { cancelKey } = {}) {
     const res = await this.runOneShot({
       prompt,
-      model: this.triageModel,
+      model: this.demandWindowModel,
       schemaPath: this.demandWindowSchemaPath,
       cwd: this.triageCwd,
-      timeoutMs: this.triageTimeoutMs,
+      sandbox: true,
+      timeoutMs: this.demandWindowTimeoutMs,
+      cancelKey,
     });
     return this._sanitizeFollowup(res);
   }
@@ -422,7 +725,7 @@ export class AgyRunner {
     }
   }
 
-  async _triageViaStream(prompt) {
+  async _triageViaStream(prompt, cancelKey) {
     const worker = this._ensureStreamWorker();
 
     const result = await new Promise((resolve, reject) => {
@@ -431,7 +734,16 @@ export class AgyRunner {
         return;
       }
 
+      let settled = false;
+      let untrack = () => {};
+      const cleanup = () => {
+        untrack();
+      };
+
       const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         if (worker.pendingTurn) {
           worker.pendingTurn = null;
         }
@@ -440,15 +752,41 @@ export class AgyRunner {
         reject(new AgyTimeoutError(`agy stream worker timed out after ${this.triageTimeoutMs}ms`));
       }, this.triageTimeoutMs);
 
-      worker.pendingTurn = { resolve, reject, timer };
+      const safeResolve = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanup();
+        resolve(val);
+      };
+      const safeReject = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanup();
+        reject(err);
+      };
+
+      untrack = this._trackActiveKey(cancelKey, {
+        abort: (err) => {
+          if (settled) return;
+          if (worker.pendingTurn) {
+            worker.pendingTurn = null;
+          }
+          this._killChild(worker.child);
+          this._closeStreamWorker();
+          safeReject(err || new AgyCancelledError(`agy triage cancelled for ${cancelKey}`));
+        },
+      });
+
+      worker.pendingTurn = { resolve: safeResolve, reject: safeReject, timer };
 
       try {
         const payload = `${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`;
         worker.child.stdin.write(payload, 'utf8');
       } catch (err) {
-        clearTimeout(timer);
         worker.pendingTurn = null;
-        reject(err);
+        safeReject(err);
       }
     });
 
@@ -460,18 +798,102 @@ export class AgyRunner {
     return result;
   }
 
-  async runOneShot({ prompt, model, schemaPath, addDir, conversationId, cwd, timeoutMs } = {}) {
+  _waitRetryDelay(delayMs, cancelKey) {
+    if (this._disposed) {
+      return Promise.reject(new Error('AgyRunner has been disposed'));
+    }
+    const waitMs = Math.max(0, Number(delayMs) || 0);
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      let untrack = () => {};
+      const entry = {
+        abort: (err) => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          this._activeRetryTimers.delete(entry);
+          untrack();
+          reject(err || new Error('AgyRunner has been disposed'));
+        },
+      };
+      this._activeRetryTimers.add(entry);
+      untrack = this._trackActiveKey(cancelKey, entry);
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this._activeRetryTimers.delete(entry);
+        untrack();
+        if (this._disposed) {
+          reject(new Error('AgyRunner has been disposed'));
+          return;
+        }
+        resolve();
+      }, waitMs);
+    });
+  }
+
+  async runOneShot(options = {}) {
     if (this._disposed) {
       throw new Error('AgyRunner has been disposed');
     }
 
-    if (cwd) {
+    const maxAttempts = 1 + Math.max(0, Number(this.startupRetries) || 0);
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (this._disposed) {
+        throw new Error('AgyRunner has been disposed');
+      }
+      try {
+        return await this._runOneShotAttempt(options);
+      } catch (err) {
+        const canRetry =
+          attempt + 1 < maxAttempts && !this._disposed && isTransientStartupError(err);
+        if (!canRetry) {
+          throw err;
+        }
+        const delayMs = this.startupRetryDelayMs * (attempt + 1);
+        this.logger?.warn?.(
+          `[AgyRunner] Transient startup error (attempt ${attempt + 1}/${maxAttempts}), retrying in ${delayMs}ms: ${err?.message || err}`
+        );
+        await this._waitRetryDelay(delayMs, options.cancelKey);
+        if (this._disposed) {
+          throw new Error('AgyRunner has been disposed');
+        }
+      }
+    }
+  }
+
+  async _runOneShotAttempt({
+    prompt,
+    model,
+    schemaPath,
+    addDir,
+    addDirs = [],
+    conversationId,
+    cwd,
+    ensureCwd = true,
+    sandbox = true,
+    settingsJson = '',
+    timeoutMs,
+    allowRecoverableCommandDenial = false,
+    cancelKey,
+    onProgress,
+  } = {}) {
+    if (this._disposed) {
+      throw new Error('AgyRunner has been disposed');
+    }
+
+    if (cwd && ensureCwd !== false) {
       this._ensureDir(cwd);
     }
 
     const effectiveModel = model || this.triageModel;
     const effectiveSchema = schemaPath || this.triageSchemaPath;
     const effectiveTimeout = timeoutMs ?? this.codeQaTimeoutMs;
+    const uniqueAddDirs = normalizeAddDirs(addDir, addDirs);
+    const addDirArgs = uniqueAddDirs.flatMap((dir) => ['--add-dir', dir]);
+    const useSandbox = sandbox !== false;
+    const hasSettingsJson = typeof settingsJson === 'string' && settingsJson.trim() !== '';
 
     const args = [
       '--input-format',
@@ -482,8 +904,9 @@ export class AgyRunner {
       effectiveModel,
       '--mode',
       'plan',
-      '--sandbox',
-      ...(addDir ? ['--add-dir', addDir] : []),
+      ...(useSandbox ? ['--sandbox'] : []),
+      ...(hasSettingsJson ? ['--settings', settingsJson] : []),
+      ...addDirArgs,
       ...(conversationId ? ['--conversation', conversationId] : []),
       '--json-schema',
       effectiveSchema,
@@ -503,11 +926,15 @@ export class AgyRunner {
       let stderrTail = '';
       let settled = false;
       let timer = null;
+      const startedAt = Date.now();
+      let stepCount = 0;
+      let untrack = () => {};
 
       const finishErr = (err) => {
         if (settled) return;
         settled = true;
         this._activeOneShots.delete(entry);
+        untrack();
         if (timer) clearTimeout(timer);
         reject(err);
       };
@@ -516,18 +943,20 @@ export class AgyRunner {
         if (settled) return;
         settled = true;
         this._activeOneShots.delete(entry);
+        untrack();
         if (timer) clearTimeout(timer);
         resolve(val);
       };
 
       const entry = {
         child,
-        abort: () => {
+        abort: (err) => {
           this._killChild(child);
-          finishErr(new Error('AgyRunner has been disposed'));
+          finishErr(err || new Error('AgyRunner has been disposed'));
         },
       };
       this._activeOneShots.add(entry);
+      untrack = this._trackActiveKey(cancelKey, entry);
 
       timer = setTimeout(() => {
         this._killChild(child);
@@ -551,14 +980,30 @@ export class AgyRunner {
         }
         if (obj.event === 'result') {
           try {
-            const parsed = parseResultEnvelope(obj.result);
+            const parsed = parseResultEnvelope(obj.result, { allowRecoverableCommandDenial });
             finishOk(parsed);
           } catch (err) {
             finishErr(err);
           }
-        } else if (obj.event === 'error') {
+          return;
+        }
+        if (obj.event === 'error') {
           const msg = obj.message || obj.error || JSON.stringify(obj);
           finishErr(new Error(`agy one-shot error event: ${msg}`));
+          return;
+        }
+        const progressInfo = extractStreamProgress(obj);
+        if (progressInfo) {
+          stepCount += 1;
+          try {
+            onProgress?.({
+              ...progressInfo,
+              stepCount,
+              elapsedMs: Date.now() - startedAt,
+            });
+          } catch {
+            // Ignore progress callback failures
+          }
         }
       };
 
@@ -630,7 +1075,7 @@ export class AgyRunner {
         try {
           const obj = JSON.parse(trimmed);
           const envelope = obj && typeof obj === 'object' && obj.event === 'result' ? obj.result : obj;
-          const parsed = parseResultEnvelope(envelope);
+          const parsed = parseResultEnvelope(envelope, { allowRecoverableCommandDenial });
           finishOk(parsed);
         } catch (err) {
           finishErr(err);
@@ -649,14 +1094,32 @@ export class AgyRunner {
     });
   }
 
-  async analyzeCode({ repoPath, prompt, conversationId, model, timeoutMs } = {}) {
+  async analyzeCode({
+    repoPath,
+    extraAddDirs = [],
+    prompt,
+    conversationId,
+    model,
+    timeoutMs,
+    sameBranchMcp = false,
+    cancelKey,
+    onProgress,
+  } = {}) {
     const result = await this.runOneShot({
       prompt,
       model: model || this.codeQaModel,
       schemaPath: this.codeQaSchemaPath,
       addDir: repoPath,
+      addDirs: extraAddDirs,
+      cwd: repoPath || undefined,
+      ensureCwd: false,
+      sandbox: true,
+      settingsJson: sameBranchMcp ? CODE_QA_READONLY_SETTINGS : CODE_QA_CROSS_BRANCH_SETTINGS,
       conversationId,
       timeoutMs: timeoutMs ?? this.codeQaTimeoutMs,
+      allowRecoverableCommandDenial: true,
+      cancelKey,
+      onProgress,
     });
 
     if (result?.structured) {
@@ -671,6 +1134,9 @@ export class AgyRunner {
   dispose() {
     this._disposed = true;
     this._closeStreamWorker({ killIfPending: true });
+    for (const entry of [...this._activeRetryTimers]) {
+      entry.abort();
+    }
     for (const entry of [...this._activeOneShots]) {
       entry.abort();
     }

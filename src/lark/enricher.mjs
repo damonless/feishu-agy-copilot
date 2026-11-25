@@ -90,6 +90,132 @@ export function getCreateTimeMs(msg) {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+export function getMessagePosition(msg) {
+  if (!msg || typeof msg !== 'object') return null;
+  for (const raw of [msg.message_position, msg.position]) {
+    if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0) {
+      return raw;
+    }
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (/^\d+$/.test(trimmed)) {
+        const num = Number(trimmed);
+        if (Number.isSafeInteger(num) && num >= 0) return num;
+      }
+    }
+  }
+  const link = typeof msg.message_app_link === 'string' ? msg.message_app_link : '';
+  if (link) {
+    const match = link.match(/[?&]position=(\d+)/);
+    if (match) {
+      const num = Number(match[1]);
+      if (Number.isSafeInteger(num) && num >= 0) return num;
+    }
+  }
+  return null;
+}
+
+export function sortMessagesChronologically(
+  messages,
+  { sourceOrder = 'asc', indexOrderMap = null } = {}
+) {
+  const list = Array.isArray(messages) ? messages.filter(Boolean) : [];
+  if (list.length === 0) return [];
+
+  const entries = list.map((msg, idx) => ({ msg, idx }));
+
+  let effectiveSourceOrder;
+  if (sourceOrder === 'desc' || sourceOrder === 'asc') {
+    effectiveSourceOrder = sourceOrder;
+  } else {
+    let firstTs = 0;
+    let lastTs = 0;
+    for (const entry of entries) {
+      const ts = getCreateTimeMs(entry.msg);
+      if (ts > 0) {
+        if (firstTs === 0) firstTs = ts;
+        lastTs = ts;
+      }
+    }
+    effectiveSourceOrder = firstTs > 0 && lastTs > 0 && firstTs > lastTs ? 'desc' : 'asc';
+  }
+
+  const hasIndexMap = indexOrderMap instanceof Map;
+  const distinctNonEmptyChats = new Set();
+  for (const entry of entries) {
+    const cid = String(entry.msg?.chat_id || '').trim();
+    if (cid) distinctNonEmptyChats.add(cid);
+  }
+  const singleChatScope = distinctNonEmptyChats.size <= 1;
+
+  const compareWithinChat = (A, B) => {
+    const idA = getMsgId(A.msg);
+    const idB = getMsgId(B.msg);
+    if (hasIndexMap && idA && idB && indexOrderMap.has(idA) && indexOrderMap.has(idB)) {
+      const idxDiff = indexOrderMap.get(idB) - indexOrderMap.get(idA);
+      if (idxDiff !== 0) return idxDiff;
+      return 0;
+    }
+    const posA = getMessagePosition(A.msg);
+    const posB = getMessagePosition(B.msg);
+    if (posA !== null && posB !== null && posA !== posB) {
+      return posA - posB;
+    }
+    return 0;
+  };
+
+  entries.sort((A, B) => {
+    const tA = getCreateTimeMs(A.msg);
+    const tB = getCreateTimeMs(B.msg);
+
+    if (singleChatScope) {
+      const withinChatCmp = compareWithinChat(A, B);
+      if (withinChatCmp !== 0) return withinChatCmp;
+      if (tA !== tB) return tA - tB;
+    } else {
+      if (tA !== tB) return tA - tB;
+      const chatA = String(A.msg?.chat_id || '').trim();
+      const chatB = String(B.msg?.chat_id || '').trim();
+      const chatCmp = chatA.localeCompare(chatB);
+      if (chatCmp !== 0) return chatCmp;
+      if (chatA && chatB && chatA === chatB) {
+        const withinChatCmp = compareWithinChat(A, B);
+        if (withinChatCmp !== 0) return withinChatCmp;
+      }
+    }
+
+    return effectiveSourceOrder === 'desc' ? B.idx - A.idx : A.idx - B.idx;
+  });
+
+  return entries.map((entry) => entry.msg);
+}
+
+export function mergeEnrichedMessage(m, enriched) {
+  if (!enriched) return m;
+  const merged = { ...m, ...enriched };
+  if (isNumericMsTimestamp(m.create_time) && isMinutePrecisionMsg(enriched)) {
+    merged.create_time = m.create_time;
+  }
+  for (const key of ['message_position', 'position']) {
+    if (
+      (merged[key] === undefined || merged[key] === null || merged[key] === '') &&
+      m[key] !== undefined &&
+      m[key] !== null &&
+      m[key] !== ''
+    ) {
+      merged[key] = m[key];
+    }
+  }
+  if (
+    (!merged.message_app_link || !String(merged.message_app_link).trim()) &&
+    typeof m.message_app_link === 'string' &&
+    m.message_app_link.trim()
+  ) {
+    merged.message_app_link = m.message_app_link;
+  }
+  return merged;
+}
+
 function unwrapMgetMessages(res) {
   const payload = res?.data?.data ?? res?.data ?? {};
   return Array.isArray(payload.messages) ? payload.messages : [];
@@ -366,6 +492,7 @@ export async function enrichIncomingBatch({
   const maxBatchTime = batchTimes.length > 0 ? Math.max(...batchTimes) : 0;
 
   const backfilledMessages = [];
+  const chatDescIndexMap = new Map();
   const isGroup = inputMessages.some((m) => m.chat_type === 'group') || chatType === 'group';
   if (isGroup && chatId && originalSenderOpenId && larkCli?.listChatMessages) {
     try {
@@ -379,6 +506,9 @@ export async function enrichIncomingBatch({
         let maxAnchorIdx = -1;
         for (let i = 0; i < chatMessages.length; i += 1) {
           const id = getMsgId(chatMessages[i]);
+          if (id && !chatDescIndexMap.has(id)) {
+            chatDescIndexMap.set(id, i);
+          }
           if (id && batchIds.has(id)) {
             if (minAnchorIdx === -1) minAnchorIdx = i;
             maxAnchorIdx = i;
@@ -424,8 +554,9 @@ export async function enrichIncomingBatch({
           }
         }
 
-        const selectedBackfill = [...precedingCandidates, ...trailingCandidates].sort(
-          (a, b) => getCreateTimeMs(a) - getCreateTimeMs(b)
+        const selectedBackfill = sortMessagesChronologically(
+          [...precedingCandidates, ...trailingCandidates],
+          { sourceOrder: 'desc', indexOrderMap: chatDescIndexMap }
         );
 
         const backfillMediaIds = [];
@@ -464,7 +595,7 @@ export async function enrichIncomingBatch({
 
   // Merge original + backfilled messages in chronological order (deduped by message_id)
   const seenCombinedIds = new Set();
-  const combinedRaw = [...inputMessages, ...backfilledMessages]
+  const mergedCombined = [...inputMessages, ...backfilledMessages]
     .filter((m) => {
       const id = getMsgId(m);
       if (!id) return true;
@@ -472,17 +603,11 @@ export async function enrichIncomingBatch({
       seenCombinedIds.add(id);
       return true;
     })
-    .map((m) => {
-      const id = getMsgId(m);
-      const enriched = enrichedById.get(id);
-      if (!enriched) return m;
-      const merged = { ...m, ...enriched };
-      if (isNumericMsTimestamp(m.create_time) && isMinutePrecisionMsg(enriched)) {
-        merged.create_time = m.create_time;
-      }
-      return merged;
-    })
-    .sort((a, b) => getCreateTimeMs(a) - getCreateTimeMs(b));
+    .map((m) => mergeEnrichedMessage(m, enrichedById.get(getMsgId(m))));
+  const combinedRaw = sortMessagesChronologically(mergedCombined, {
+    sourceOrder: 'asc',
+    indexOrderMap: chatDescIndexMap,
+  });
 
   const textParts = [];
   for (const m of combinedRaw) {

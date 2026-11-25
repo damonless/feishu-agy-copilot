@@ -8,6 +8,7 @@ const MAX_CARD_SCHEMA_BYTES = 30720;
 const ACTION_PICK_LOOKUP_TARGET = CARD_ACTIONS.PICK_LOOKUP_TARGET || 'pick_lookup_target';
 const ACTION_APPROVE_RECOMMENDED_REPO =
   CARD_ACTIONS.APPROVE_RECOMMENDED_REPO || 'approve_recommended_repo';
+const ACTION_HANDOFF_DEEP_QA = CARD_ACTIONS.HANDOFF_DEEP_QA || 'handoff_deep_qa';
 const ACTION_LOAD_MORE_HISTORY = CARD_ACTIONS.LOAD_MORE_HISTORY || 'load_more_history';
 const ACTION_CONVERT_TO_TASK = CARD_ACTIONS.CONVERT_TO_TASK || 'convert_to_task';
 const ACTION_CONVERT_TO_CODE_QA = CARD_ACTIONS.CONVERT_TO_CODE_QA || 'convert_to_code_qa';
@@ -124,16 +125,36 @@ function buildMultilineInputWithOverflow({
   return { aboveElements, inputElement, isOverflow };
 }
 
-export function buildProgressCard({ title, stageText, caseId } = {}) {
+export function buildProgressCard({
+  title,
+  stageText,
+  caseId,
+  sourceLabel = '',
+  showCancelButton = true,
+} = {}) {
+  const cleanSource = typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
+  const bodyText = stageText || '正在处理中，请稍候...';
   const elements = [
     {
       tag: 'markdown',
-      content: stageText || '正在处理中，请稍候...',
+      content: cleanSource ? `**来源**：${cleanSource}\n${bodyText}` : bodyText,
     },
   ];
+  if (caseId && showCancelButton) {
+    const footerRow = buttonRow([
+      callbackButton({
+        text: '忽略 / 取消',
+        type: 'danger',
+        value: { action: CARD_ACTIONS.IGNORE, caseId },
+      }),
+    ]);
+    if (footerRow) elements.push(footerRow);
+  }
+  const subtitle =
+    [cleanSource, caseId ? `Case: ${caseId}` : ''].filter(Boolean).join(' · ') || undefined;
   return baseCard({
     title: title || '正在处理',
-    subtitle: caseId ? `Case: ${caseId}` : undefined,
+    subtitle,
     template: 'blue',
     tagText: '处理中',
     elements,
@@ -195,45 +216,64 @@ export function buildTargetPickerCard({ caseId, query, candidates = [] } = {}) {
 
 export function buildDemandApprovalCard({
   caseId,
-  targetLabel,
-  targetKind,
-  timeRangeLabel,
+  targetLabel = '',
+  targetKind = '',
+  timeRangeLabel = '',
   messageCount,
-  problemSummary,
-  demandSummary,
+  problemSummary = '',
+  demandSummary = '',
+  sourceLabel = '',
   attachmentsSummary = '',
   warnings = [],
   recommendedRepo = null,
+  selectedRepo = undefined,
   alternativeRepos = [],
   recommendationReason = '',
   allRepos = [],
+  branchOptions = [],
+  selectedBranchRef = '',
+  branchNotice = '',
+  branchInputDefault = '',
   sourceAppLink = '',
-  canLoadMore = true,
+  canLoadMore = false,
 } = {}) {
-  const kindLabel =
-    targetKind === 'group' ? '（群聊）' : targetKind === 'p2p' ? '（私聊）' : '';
-  const metaParts = [
-    `**会话对象**：${targetLabel || '未知'}${kindLabel}`,
-    `**截取消息**：${messageCount ?? 0} 条`,
-  ];
-  if (timeRangeLabel) {
-    metaParts.push(`**时间范围**：${timeRangeLabel}`);
-  }
+  const activeRepo = selectedRepo !== undefined ? selectedRepo : recommendedRepo;
+  const cleanSource =
+    typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
 
-  const elements = [
-    {
+  const elements = [];
+
+  if (targetLabel) {
+    const kindLabel =
+      targetKind === 'group' ? '（群聊）' : targetKind === 'p2p' ? '（私聊）' : '';
+    const metaParts = [
+      `**会话对象**：${targetLabel}${kindLabel}`,
+      `**截取消息**：${messageCount ?? 0} 条`,
+    ];
+    if (timeRangeLabel) {
+      metaParts.push(`**时间范围**：${timeRangeLabel}`);
+    }
+    elements.push({
       tag: 'markdown',
       content: metaParts.join('\n'),
-    },
-    {
+    });
+  } else if (cleanSource) {
+    elements.push({
+      tag: 'markdown',
+      content: `**来源**：${cleanSource}`,
+    });
+  }
+
+  if (problemSummary || !demandSummary) {
+    elements.push({
       tag: 'markdown',
       content: `**问题背景**\n${problemSummary || '暂未提取'}`,
-    },
-    {
-      tag: 'markdown',
-      content: `**核心诉求**\n${demandSummary || '暂未提取'}`,
-    },
-  ];
+    });
+  }
+  elements.push({
+    tag: 'markdown',
+    content: `**核心诉求**\n${demandSummary || '暂未提取'}`,
+  });
 
   if (attachmentsSummary) {
     elements.push({
@@ -250,55 +290,155 @@ export function buildDemandApprovalCard({
   }
 
   if (recommendedRepo) {
-    const repoLabel = recommendedRepo.label || recommendedRepo.id;
+    const recLabel = recommendedRepo.label || recommendedRepo.id;
     const altText =
       Array.isArray(alternativeRepos) && alternativeRepos.length > 0
-        ? `\n备选仓库：${alternativeRepos.map((r) => `\`${r.label || r.id}\``).join('、')}`
+        ? `\n备选平台：${alternativeRepos.map((r) => `\`${r.label || r.id}\``).join('、')}`
         : '';
     const reasonText = recommendationReason ? `\n> ${recommendationReason}` : '';
+    const selectedText =
+      activeRepo && activeRepo.id !== recommendedRepo.id
+        ? `\n**当前选中平台**：\`${activeRepo.label || activeRepo.id}\``
+        : '';
     elements.push({
       tag: 'markdown',
-      content: `**推荐代码仓库**：\`${repoLabel}\`${reasonText}${altText}`,
+      content: `**推荐目标平台**：\`${recLabel}\`${reasonText}${altText}${selectedText}`,
     });
-  } else if (Array.isArray(allRepos) && allRepos.length > 0) {
+  } else if (activeRepo) {
     elements.push({
       tag: 'markdown',
-      content: '**推荐代码仓库**：暂未自动匹配到唯一推荐，请点击下方「切换仓库」手动选择。',
+      content: `**当前选中平台**：\`${activeRepo.label || activeRepo.id}\``,
+    });
+  } else {
+    elements.push({
+      tag: 'markdown',
+      content: '**目标平台**：暂未自动匹配到唯一推荐，请先在下方点击选择目标平台。',
     });
   }
 
   elements.push({ tag: 'hr' });
 
-  if (recommendedRepo) {
-    const repoLabel = recommendedRepo.label || recommendedRepo.id;
+  const platformList =
+    Array.isArray(allRepos) && allRepos.length > 0
+      ? allRepos
+      : activeRepo
+        ? [activeRepo]
+        : [];
+  if (platformList.length > 0) {
+    const platformButtons = platformList.map((r) =>
+      callbackButton({
+        text: `${r.label || r.id}${recommendedRepo?.id === r.id ? ' [推荐]' : ''}`,
+        type: activeRepo?.id === r.id ? 'primary_filled' : 'default',
+        value: { action: CARD_ACTIONS.SELECT_REPO, caseId, repoId: r.id },
+      })
+    );
+    const platformRow = buttonRow(platformButtons);
+    if (platformRow) elements.push(platformRow);
+  }
+
+  if (branchNotice) {
+    elements.push({
+      tag: 'markdown',
+      content: String(branchNotice),
+    });
+  }
+
+  if (activeRepo) {
+    const activeLabel = activeRepo.label || activeRepo.id;
+    const formElements = [];
+
+    if (Array.isArray(branchOptions) && branchOptions.length > 0) {
+      const opts = [];
+      const seenValues = new Set();
+      for (const o of branchOptions) {
+        if (opts.length >= 20) break;
+        const val = String(o?.value ?? '').trim();
+        if (!val || seenValues.has(val)) continue;
+        seenValues.add(val);
+        const label = String(o?.text || o?.label || val).slice(0, 64);
+        opts.push({
+          text: { tag: 'plain_text', content: label },
+          value: val,
+        });
+      }
+
+      if (opts.length > 0) {
+        const selectEl = {
+          tag: 'select_static',
+          name: 'branch_select',
+          required: false,
+          width: 'fill',
+          placeholder: { tag: 'plain_text', content: '选择工作区/常用分支（其他分支请在下方输入搜索）' },
+          options: opts,
+        };
+        if (
+          typeof selectedBranchRef === 'string' &&
+          selectedBranchRef.length > 0 &&
+          seenValues.has(selectedBranchRef)
+        ) {
+          selectEl.initial_option = selectedBranchRef;
+        }
+        formElements.push(selectEl);
+      }
+    }
+
+    formElements.push(
+      {
+        tag: 'input',
+        name: 'branch_input',
+        required: false,
+        input_type: 'text',
+        width: 'fill',
+        max_length: 200,
+        label: { tag: 'plain_text', content: '搜索或指定其他分支（可选，优先于下拉）' },
+        placeholder: {
+          tag: 'plain_text',
+          content: '输入分支名或关键词，如 Dev_zy、天科纳能、V156（留空用上方下拉）',
+        },
+        default_value: String(branchInputDefault || '').slice(0, 200),
+      },
+      {
+        tag: 'input',
+        name: 'extra_guidance',
+        required: false,
+        input_type: 'multiline_text',
+        rows: 2,
+        width: 'fill',
+        max_length: INPUT_MAX_LENGTH,
+        label: { tag: 'plain_text', content: '补充分析提示（可选）' },
+        placeholder: {
+          tag: 'plain_text',
+          content: '可补充排查重点、机型差异或忽略项（留空直接开始分析）',
+        },
+        default_value: '',
+      },
+      {
+        tag: 'button',
+        name: ACTION_APPROVE_RECOMMENDED_REPO,
+        text: { tag: 'plain_text', content: `⚡ 快速查代码（~1-3分钟）：${activeLabel}` },
+        type: 'primary_filled',
+        width: 'fill',
+        form_action_type: 'submit',
+      },
+      {
+        tag: 'button',
+        name: ACTION_HANDOFF_DEEP_QA,
+        text: { tag: 'plain_text', content: '🚀 转交 Antigravity 深度排查' },
+        type: 'default',
+        width: 'fill',
+        form_action_type: 'submit',
+      }
+    );
+
     elements.push({
       tag: 'form',
       name: 'form_demand_approval',
-      elements: [
-        {
-          tag: 'input',
-          name: 'extra_guidance',
-          required: false,
-          input_type: 'multiline_text',
-          rows: 3,
-          width: 'fill',
-          max_length: INPUT_MAX_LENGTH,
-          label: { tag: 'plain_text', content: '补充分析提示（可选）' },
-          placeholder: {
-            tag: 'plain_text',
-            content: '可补充排查重点、机型差异或忽略项（留空直接开始分析）',
-          },
-          default_value: '',
-        },
-        {
-          tag: 'button',
-          name: ACTION_APPROVE_RECOMMENDED_REPO,
-          text: { tag: 'plain_text', content: `确认分析：${repoLabel}` },
-          type: 'primary_filled',
-          width: 'fill',
-          form_action_type: 'submit',
-        },
-      ],
+      elements: formElements,
+    });
+  } else {
+    elements.push({
+      tag: 'markdown',
+      content: '请先点击上方目标平台按钮，再选择或输入目标分支。',
     });
   }
 
@@ -312,13 +452,6 @@ export function buildDemandApprovalCard({
       })
     );
   }
-  actionButtons.push(
-    callbackButton({
-      text: '切换仓库',
-      type: recommendedRepo ? 'default' : 'primary_filled',
-      value: { action: CARD_ACTIONS.SWITCH_REPO, caseId },
-    })
-  );
   actionButtons.push(
     callbackButton({
       text: '转为飞书任务',
@@ -340,9 +473,12 @@ export function buildDemandApprovalCard({
   const row = buttonRow(actionButtons);
   if (row) elements.push(row);
 
+  const subtitle =
+    [cleanSource, caseId ? `Case: ${caseId}` : ''].filter(Boolean).join(' · ') || undefined;
+
   return baseCard({
-    title: '聊天诉求已提取 · 请确认仓库',
-    subtitle: caseId ? `Case: ${caseId}` : undefined,
+    title: targetLabel ? '聊天诉求已提取 · 请确认平台与分支' : '请确认目标平台与分支',
+    subtitle,
     template: 'blue',
     tagText: '待确认',
     elements,
@@ -454,14 +590,23 @@ export function buildRepoPickerCard({
   repos = [],
   recommendedRepoId = '',
   sourceAppLink,
+  sourceLabel = '',
 } = {}) {
-  const elements = [
+  const cleanSource = typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
+  const elements = [];
+  if (cleanSource) {
+    elements.push({
+      tag: 'markdown',
+      content: `**来源**：${cleanSource}`,
+    });
+  }
+  elements.push(
     {
       tag: 'markdown',
       content: `**问题摘要**\n${summary || '请选择要分析的代码仓库'}`,
     },
-    { tag: 'hr' },
-  ];
+    { tag: 'hr' }
+  );
 
   const repoList = Array.isArray(repos) ? repos : [];
   const hasRecommended = Boolean(
@@ -509,9 +654,11 @@ export function buildRepoPickerCard({
   const footerRow = buttonRow(footerButtons);
   if (footerRow) elements.push(footerRow);
 
+  const subtitle =
+    [cleanSource, caseId ? `Case: ${caseId}` : ''].filter(Boolean).join(' · ') || undefined;
   return baseCard({
     title: '请选择目标代码仓库',
-    subtitle: caseId ? `Case: ${caseId}` : undefined,
+    subtitle,
     template: 'blue',
     tagText: '选仓库',
     elements,
@@ -521,6 +668,8 @@ export function buildRepoPickerCard({
 export function buildReplyReviewCard({
   caseId,
   repoLabel,
+  branchLabel = '',
+  commitSha = '',
   internalAnalysis,
   evidenceFiles = [],
   externalReplyDraft = '',
@@ -530,9 +679,11 @@ export function buildReplyReviewCard({
   needsMoreInfo = false,
   followupQuestions = [],
 } = {}) {
-  const headerMeta = confidence
-    ? `**目标仓库**：\`${repoLabel || '未知仓库'}\`  |  **置信度**：\`${confidence}\``
-    : `**目标仓库**：\`${repoLabel || '未知仓库'}\``;
+  const headerMeta = branchLabel
+    ? `**目标平台**：\`${repoLabel || '未知平台'}\`  |  **分支快照**：\`${branchLabel}${commitSha ? ` @ ${String(commitSha).slice(0, 7)}` : ''}\`${confidence ? `  |  **置信度**：\`${confidence}\`` : ''}`
+    : confidence
+      ? `**目标仓库**：\`${repoLabel || '未知仓库'}\`  |  **置信度**：\`${confidence}\``
+      : `**目标仓库**：\`${repoLabel || '未知仓库'}\``;
 
   const elements = [
     {
@@ -618,7 +769,7 @@ export function buildReplyReviewCard({
       value: { action: CARD_ACTIONS.REANALYZE, caseId },
     }),
     callbackButton({
-      text: '切换仓库',
+      text: '切换平台/分支',
       type: 'default',
       value: { action: CARD_ACTIONS.SWITCH_REPO, caseId },
     }),
@@ -740,8 +891,25 @@ export function buildTaskPreviewCard({ caseId, taskDraft = {}, sourceAppLink } =
   });
 }
 
-export function buildCompletedCard({ title, detailMarkdown, copyableText, sourceAppLink } = {}) {
+export function buildCompletedCard({
+  title,
+  subtitle,
+  detailMarkdown,
+  copyableText,
+  sourceAppLink,
+  sourceLabel = '',
+  tagText = '已完成',
+  template = 'green',
+} = {}) {
+  const cleanSource = typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
   const elements = [];
+  const detailStr = detailMarkdown ? String(detailMarkdown) : '';
+  if (cleanSource && !detailStr.trimStart().startsWith('**来源**：')) {
+    elements.push({
+      tag: 'markdown',
+      content: `**来源**：${cleanSource}`,
+    });
+  }
   if (detailMarkdown) {
     elements.push({
       tag: 'markdown',
@@ -767,19 +935,32 @@ export function buildCompletedCard({ title, detailMarkdown, copyableText, source
 
   return baseCard({
     title: title || '处理完成',
-    template: 'green',
-    tagText: '已完成',
+    subtitle,
+    template,
+    tagText,
     elements,
   });
 }
 
-export function buildErrorCard({ caseId, title, errorMessage, sourceAppLink } = {}) {
-  const elements = [
-    {
+export function buildErrorCard({
+  caseId,
+  title,
+  errorMessage,
+  sourceAppLink,
+  sourceLabel = '',
+} = {}) {
+  const cleanSource = typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
+  const elements = [];
+  if (cleanSource) {
+    elements.push({
       tag: 'markdown',
-      content: `**错误信息**\n${errorMessage || '处理过程中发生未知错误'}`,
-    },
-  ];
+      content: `**来源**：${cleanSource}`,
+    });
+  }
+  elements.push({
+    tag: 'markdown',
+    content: `**错误信息**\n${errorMessage || '处理过程中发生未知错误'}`,
+  });
 
   const actionButtons = [];
   if (caseId) {
@@ -806,9 +987,11 @@ export function buildErrorCard({ caseId, title, errorMessage, sourceAppLink } = 
   const row = buttonRow(actionButtons);
   if (row) elements.push(row);
 
+  const subtitle =
+    [cleanSource, caseId ? `Case: ${caseId}` : ''].filter(Boolean).join(' · ') || undefined;
   return baseCard({
     title: title || '处理失败',
-    subtitle: caseId ? `Case: ${caseId}` : undefined,
+    subtitle,
     template: 'red',
     tagText: '异常',
     elements,
@@ -902,6 +1085,32 @@ export function validateCard2Schema(card) {
       formComponentNames.add(node.name);
       if (node.tag === 'button') {
         if (node.form_action_type !== 'submit' && node.form_action_type !== 'reset') {
+          return false;
+        }
+      }
+    }
+
+    if (node.tag === 'select_static') {
+      const optionValues = new Set();
+      if (node.options !== undefined) {
+        if (!Array.isArray(node.options)) return false;
+        for (const opt of node.options) {
+          if (
+            !opt ||
+            typeof opt !== 'object' ||
+            typeof opt?.text?.content !== 'string' ||
+            opt.text.content.length === 0 ||
+            typeof opt.value !== 'string' ||
+            opt.value.length === 0
+          ) {
+            return false;
+          }
+          if (optionValues.has(opt.value)) return false;
+          optionValues.add(opt.value);
+        }
+      }
+      if (typeof node.initial_option === 'string' && node.initial_option !== '') {
+        if (!Array.isArray(node.options) || !optionValues.has(node.initial_option)) {
           return false;
         }
       }

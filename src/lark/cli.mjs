@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { FeishuFastPatcher } from './fast-patch.mjs';
 
 export const DEFAULT_LARK_CLI_EXE =
   'C:\\Users\\Administrator\\AppData\\Local\\NodeJS\\node-v22.23.3-win-x64\\node_modules\\@larksuite\\cli\\bin\\lark-cli.exe';
@@ -120,10 +121,38 @@ function extractError(data, stderr, exitCode, timedOut) {
 }
 
 export class LarkCli {
-  constructor({ binPath, spawnFn, cwd } = {}) {
+  constructor({
+    binPath,
+    spawnFn,
+    cwd,
+    appId = '',
+    appSecret = '',
+    fastPatcher = null,
+    logger = null,
+  } = {}) {
     this.binPath = resolveLarkCliBin(binPath);
     this.spawnFn = spawnFn || spawn;
     this.cwd = cwd || process.cwd();
+    this.logger = logger;
+    this.fastPatcher = null;
+    this.configureFastPatch({ appId, appSecret, fastPatcher });
+  }
+
+  configureFastPatch({ appId = '', appSecret = '', fastPatcher = null } = {}) {
+    if (fastPatcher) {
+      this.fastPatcher = fastPatcher;
+      return this.fastPatcher;
+    }
+    if (appId && appSecret) {
+      this.fastPatcher = new FeishuFastPatcher({
+        appId,
+        appSecret,
+        logger: this.logger,
+      });
+      return this.fastPatcher;
+    }
+    this.fastPatcher = null;
+    return null;
   }
 
   exec(args, { stdin, timeoutMs = 30000, cwd } = {}) {
@@ -309,7 +338,23 @@ export class LarkCli {
     return this.exec(args, { stdin });
   }
 
-  patchInteractiveCard({ messageId, card }) {
+  async patchInteractiveCard({ messageId, card }) {
+    if (this.fastPatcher?.isEnabled?.()) {
+      try {
+        const fastRes = await this.fastPatcher.patchInteractiveCard({ messageId, card });
+        if (fastRes?.ok) {
+          return fastRes;
+        }
+        this.logger?.warn?.(
+          `[LarkCli] fast_http patchCard failed, falling back to lark-cli: ${fastRes?.error?.message || 'unknown error'}`
+        );
+      } catch (err) {
+        this.logger?.warn?.(
+          `[LarkCli] fast_http patchCard error, falling back to lark-cli: ${err?.message || 'unknown error'}`
+        );
+      }
+    }
+
     const args = [
       'im',
       'messages',

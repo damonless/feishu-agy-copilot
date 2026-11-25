@@ -41,6 +41,19 @@ describe('config', () => {
     assert.ok(exampleCfg.appId.length > 0);
     assert.ok(Array.isArray(exampleCfg.repos) && exampleCfg.repos.length > 0);
 
+    assert.equal(exampleCfg.triage.model, 'gemini-4-hydrogen-low');
+    assert.equal(exampleCfg.demandWindow.model, 'gemini-4-hydrogen-medium');
+    assert.equal(exampleCfg.demandWindow.timeoutMs, 120000);
+    assert.equal(exampleCfg.codeQa.model, 'gemini-4-hydrogen-medium');
+    assert.equal(exampleCfg.codeQa.timeoutMs, 240000);
+    assert.equal(exampleCfg.appSecret, '');
+    assert.deepEqual(exampleCfg.ideHandoff, {
+      conversationServiceUrl: '',
+      csrfToken: '',
+      handoffDir: '',
+    });
+    assert.equal(exampleCfg.repos[0].projectSubdir, '.');
+
     const dir = makeTempDir();
     const cfgPath = path.join(dir, 'repos.json');
     fs.writeFileSync(
@@ -60,11 +73,14 @@ describe('config', () => {
     assert.equal(cfg.debounce.textMs, 1234);
     assert.equal(cfg.debounce.mediaMs, 15000);
     assert.equal(cfg.debounce.maxWaitMs, 45000);
-    assert.equal(cfg.triage.model, 'gemini-3.8-flash-low');
-    assert.equal(cfg.codeQa.timeoutMs, 180000);
+    assert.equal(cfg.triage.model, 'gemini-4-hydrogen-low');
+    assert.equal(cfg.demandWindow.model, 'gemini-4-hydrogen-medium');
+    assert.equal(cfg.demandWindow.timeoutMs, 120000);
+    assert.equal(cfg.codeQa.model, 'gemini-4-hydrogen-medium');
+    assert.equal(cfg.codeQa.timeoutMs, 240000);
     assert.equal(cfg.flagPoller.enabled, true);
     assert.equal(cfg.authCheckIntervalMs, 21600000);
-    assert.deepEqual(cfg.repos, [{ id: 'r1', label: 'r1', path: '/tmp/r1', hint: '' }]);
+    assert.deepEqual(cfg.repos, [{ id: 'r1', label: 'r1', path: '/tmp/r1', hint: '', projectSubdir: '' }]);
   });
 
   it('validates ownerOpenId and appId and supports reloadRepos', () => {
@@ -117,6 +133,8 @@ describe('config', () => {
         appId: 'cli_1',
         debounce: { textMs: null, mediaMs: -5, maxWaitMs: 'bad' },
         triage: { mode: '', timeoutMs: 0, recycleAfterTurns: -1 },
+        demandWindow: { model: '   ', timeoutMs: -10 },
+        codeQa: { model: '', timeoutMs: 0 },
         flagPoller: { enabled: 'yes', intervalMs: null },
       }),
       'utf8',
@@ -126,8 +144,13 @@ describe('config', () => {
     assert.equal(cfg.debounce.mediaMs, 15000);
     assert.equal(cfg.debounce.maxWaitMs, 45000);
     assert.equal(cfg.triage.mode, 'stream');
+    assert.equal(cfg.triage.model, 'gemini-4-hydrogen-low');
     assert.equal(cfg.triage.timeoutMs, 90000);
     assert.equal(cfg.triage.recycleAfterTurns, 10);
+    assert.equal(cfg.demandWindow.model, 'gemini-4-hydrogen-medium');
+    assert.equal(cfg.demandWindow.timeoutMs, 120000);
+    assert.equal(cfg.codeQa.model, 'gemini-4-hydrogen-medium');
+    assert.equal(cfg.codeQa.timeoutMs, 240000);
     assert.equal(cfg.flagPoller.enabled, true);
     assert.equal(cfg.flagPoller.intervalMs, 60000);
     assert.equal(cfg.flagPoller.flagDebounceMs, 4000);
@@ -225,6 +248,95 @@ describe('config', () => {
     );
     assert.equal(loadConfig(cfgPath).triage.mode, 'stream');
   });
+
+  it('supports custom demandWindow config override and rejects invalid values', () => {
+    const dir = makeTempDir();
+    const cfgPath = path.join(dir, 'repos.json');
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ownerOpenId: 'ou_1',
+        appId: 'cli_1',
+        demandWindow: { model: '  custom-dw-model  ', timeoutMs: 45000 },
+      }),
+      'utf8',
+    );
+    const customCfg = loadConfig(cfgPath);
+    assert.equal(customCfg.demandWindow.model, 'custom-dw-model');
+    assert.equal(customCfg.demandWindow.timeoutMs, 45000);
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ownerOpenId: 'ou_1',
+        appId: 'cli_1',
+        demandWindow: { model: null, timeoutMs: 'fast' },
+      }),
+      'utf8',
+    );
+    const fallbackCfg = loadConfig(cfgPath);
+    assert.equal(fallbackCfg.demandWindow.model, 'gemini-4-hydrogen-medium');
+    assert.equal(fallbackCfg.demandWindow.timeoutMs, 120000);
+  });
+
+  it('parses appSecret (env override), ideHandoff, and validates repo projectSubdir', () => {
+    const dir = makeTempDir();
+    const cfgPath = path.join(dir, 'repos.json');
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ownerOpenId: 'ou_1',
+        appId: 'cli_1',
+        appSecret: '  cfg_secret_value  ',
+        ideHandoff: {
+          conversationServiceUrl: ' http://127.0.0.1:42000 ',
+          csrfToken: ' tok_123 ',
+          handoffDir: ' C:\\handoff ',
+        },
+        repos: [
+          { id: 'r1', path: 'D:\\Code\\r1', projectSubdir: '  INV3K_5K_VMH  ' },
+          { id: 'r2', path: 'D:\\Code\\r2', projectSubdir: '.' },
+        ],
+      }),
+      'utf8',
+    );
+
+    const prevSecret = process.env.FEISHU_APP_SECRET;
+    try {
+      delete process.env.FEISHU_APP_SECRET;
+      const cfg1 = loadConfig(cfgPath);
+      assert.equal(cfg1.appSecret, 'cfg_secret_value');
+      assert.deepEqual(cfg1.ideHandoff, {
+        conversationServiceUrl: 'http://127.0.0.1:42000',
+        csrfToken: 'tok_123',
+        handoffDir: 'C:\\handoff',
+      });
+      assert.equal(cfg1.repos[0].projectSubdir, 'INV3K_5K_VMH');
+      assert.equal(cfg1.repos[1].projectSubdir, '.');
+
+      process.env.FEISHU_APP_SECRET = '  env_secret_override  ';
+      const cfg2 = loadConfig(cfgPath);
+      assert.equal(cfg2.appSecret, 'env_secret_override');
+    } finally {
+      if (prevSecret === undefined) delete process.env.FEISHU_APP_SECRET;
+      else process.env.FEISHU_APP_SECRET = prevSecret;
+    }
+
+    for (const badSubdir of ['/etc/passwd', 'C:\\abs', 'C:drive-rel', '../escape', 'a/../b', 'bad\nline', 123]) {
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          ownerOpenId: 'ou_1',
+          appId: 'cli_1',
+          repos: [{ id: 'bad', path: 'D:\\Code\\r1', projectSubdir: badSubdir }],
+        }),
+        'utf8',
+      );
+      assert.throws(() => loadConfig(cfgPath), /projectSubdir/);
+    }
+  });
 });
 
 describe('schemas and types contracts', () => {
@@ -242,7 +354,20 @@ describe('schemas and types contracts', () => {
     ]);
     assert.deepEqual(dwSchema.properties.confidence.enum, ['HIGH', 'MID', 'LOW']);
     assert.deepEqual(dwSchema.properties.task_draft.required, ['summary', 'description', 'due_iso']);
-    assert.equal(dwSchema.required.length, 12);
+    assert.equal(dwSchema.properties.branch_hints.type, 'array');
+    assert.ok(dwSchema.required.includes('branch_hints'));
+    assert.equal(dwSchema.required.length, 13);
+
+    const triageSchema = JSON.parse(
+      fs.readFileSync(resolveProjectPath('schemas', 'triage.schema.json'), 'utf8'),
+    );
+    assert.equal(triageSchema.type, 'object');
+    assert.equal(triageSchema.properties.recommended_repo_ids.type, 'array');
+    assert.equal(triageSchema.properties.recommendation_reason.type, 'string');
+    assert.equal(triageSchema.properties.branch_hints.type, 'array');
+    for (const field of ['recommended_repo_ids', 'recommendation_reason', 'branch_hints']) {
+      assert.ok(triageSchema.required.includes(field));
+    }
 
     const qaSchema = JSON.parse(
       fs.readFileSync(resolveProjectPath('schemas', 'code-qa.schema.json'), 'utf8'),

@@ -13,11 +13,14 @@ import {
   DEFAULT_LARK_CLI_EXE,
   resolveLarkCliBin,
 } from '../src/lark/cli.mjs';
+import { FeishuFastPatcher } from '../src/lark/fast-patch.mjs';
 import { LarkEventBus, parseNdjsonLine } from '../src/lark/event-bus.mjs';
 import {
   extractFeishuDocUrls,
   buildSourceAppLink,
   enrichIncomingBatch,
+  getMessagePosition,
+  sortMessagesChronologically,
 } from '../src/lark/enricher.mjs';
 import { FlagPoller } from '../src/lark/flag-poller.mjs';
 import {
@@ -1617,4 +1620,870 @@ test('FlagPoller.stop() clears timer and awaits in-flight tick() (bounded by tim
   const t0 = Date.now();
   await hangingPoller.stop({ timeoutMs: 30 });
   assert.ok(Date.now() - t0 < 1000, 'stop() must bound wait by timeout');
+});
+
+test('Cards render sourceLabel provenance and custom NO_ACTIVE_DEMAND tag/template while passing validateCard2Schema', () => {
+  const progressCard = buildProgressCard({
+    title: '正在处理新消息',
+    stageText: '⏳ 正在拉取消息上下文...',
+    caseId: 'case_src_1',
+    sourceLabel: '群聊 @Joey：张三',
+  });
+  assert.equal(validateCard2Schema(progressCard), true);
+  assert.equal(progressCard.header.subtitle.content, '群聊 @Joey：张三 · Case: case_src_1');
+  assert.ok(progressCard.body.elements[0].content.startsWith('**来源**：群聊 @Joey：张三'));
+
+  const repoPickerCard = buildRepoPickerCard({
+    caseId: 'case_src_2',
+    summary: 'MPPT 追踪异常',
+    repos: [{ id: 'repo-a', label: '6-10k-ups-hv-single' }],
+    sourceLabel: '收藏 Flag：李四（2026-11-24 10:30）',
+  });
+  assert.equal(validateCard2Schema(repoPickerCard), true);
+  assert.equal(
+    repoPickerCard.header.subtitle.content,
+    '收藏 Flag：李四（2026-11-24 10:30） · Case: case_src_2'
+  );
+  assert.equal(repoPickerCard.body.elements[0].content, '**来源**：收藏 Flag：李四（2026-11-24 10:30）');
+  assert.ok(repoPickerCard.body.elements[1].content.startsWith('**问题摘要**'));
+
+  const errorCard = buildErrorCard({
+    caseId: 'case_src_3',
+    title: '分析失败',
+    errorMessage: 'agy 超时',
+    sourceLabel: '私聊合并转发',
+  });
+  assert.equal(validateCard2Schema(errorCard), true);
+  assert.equal(errorCard.header.subtitle.content, '私聊合并转发 · Case: case_src_3');
+  assert.equal(errorCard.body.elements[0].content, '**来源**：私聊合并转发');
+  assert.ok(errorCard.body.elements[1].content.startsWith('**错误信息**'));
+
+  const noDemandCard = buildCompletedCard({
+    title: '未发现待处理的有效需求',
+    subtitle: 'Case: case_src_4',
+    detailMarkdown: '近期聊天仅日常寒暄。',
+    sourceLabel: '查找：张峰（2026-11-24 10:49 ~ 10:51）',
+    tagText: '无需处理',
+    template: 'wathet',
+  });
+  assert.equal(validateCard2Schema(noDemandCard), true);
+  assert.equal(noDemandCard.header.template, 'wathet');
+  assert.equal(noDemandCard.header.subtitle.content, 'Case: case_src_4');
+  assert.equal(noDemandCard.header.text_tag_list[0].text.content, '无需处理');
+  assert.equal(noDemandCard.header.text_tag_list[0].color, 'wathet');
+  assert.equal(
+    noDemandCard.body.elements[0].content,
+    '**来源**：查找：张峰（2026-11-24 10:49 ~ 10:51）'
+  );
+  assert.equal(noDemandCard.body.elements[1].content, '近期聊天仅日常寒暄。');
+
+  // Does not duplicate **来源**： if detailMarkdown already starts with it
+  const dedupCompleted = buildCompletedCard({
+    title: '已完成',
+    detailMarkdown: '**来源**：私聊转发\n已处理完成',
+    sourceLabel: '私聊转发',
+  });
+  assert.equal(validateCard2Schema(dedupCompleted), true);
+  assert.equal(dedupCompleted.body.elements.length, 1);
+
+  // Whitespace sourceLabel is ignored cleanly and sourceLabel without caseId avoids dangling separator
+  const wsProgress = buildProgressCard({
+    title: '处理中',
+    stageText: '步骤 1',
+    caseId: 'case_ws',
+    sourceLabel: '   ',
+  });
+  assert.equal(validateCard2Schema(wsProgress), true);
+  assert.equal(wsProgress.header.subtitle.content, 'Case: case_ws');
+  assert.equal(wsProgress.body.elements[0].content, '步骤 1');
+
+  const noCaseRepo = buildRepoPickerCard({
+    summary: '无 caseId 选仓库',
+    repos: [{ id: 'r1', label: 'repo-1' }],
+    sourceLabel: '私聊转发',
+  });
+  assert.equal(validateCard2Schema(noCaseRepo), true);
+  assert.equal(noCaseRepo.header.subtitle.content, '私聊转发');
+
+  const noCaseErr = buildErrorCard({
+    title: '异常',
+    errorMessage: '网络超时',
+    sourceLabel: '   ',
+  });
+  assert.equal(validateCard2Schema(noCaseErr), true);
+  assert.equal(noCaseErr.header.subtitle, undefined);
+  assert.equal(noCaseErr.body.elements.length, 1);
+
+  const sourceOnlyCompleted = buildCompletedCard({
+    title: '完成',
+    sourceLabel: '私聊转发',
+  });
+  assert.equal(validateCard2Schema(sourceOnlyCompleted), true);
+  assert.equal(sourceOnlyCompleted.body.elements.length, 1);
+  assert.equal(sourceOnlyCompleted.body.elements[0].content, '**来源**：私聊转发');
+});
+
+test('validateCard2Schema validates select_static option uniqueness and initial_option matching', () => {
+  const validSelectCard = {
+    schema: '2.0',
+    body: {
+      elements: [
+        {
+          tag: 'form',
+          name: 'f_select_ok',
+          elements: [
+            {
+              tag: 'select_static',
+              name: 'branch_select',
+              initial_option: 'refs/remotes/origin/main',
+              options: [
+                { text: { tag: 'plain_text', content: 'origin/main' }, value: 'refs/remotes/origin/main' },
+                { text: { tag: 'plain_text', content: 'origin/Dev_zy' }, value: 'refs/remotes/origin/Dev_zy' },
+              ],
+            },
+            {
+              tag: 'button',
+              name: 'submit_ok',
+              form_action_type: 'submit',
+            },
+          ],
+        },
+      ],
+    },
+  };
+  assert.equal(validateCard2Schema(validSelectCard), true);
+
+  // Duplicate option values must fail
+  assert.equal(
+    validateCard2Schema({
+      schema: '2.0',
+      body: {
+        elements: [
+          {
+            tag: 'form',
+            name: 'f_select_dup',
+            elements: [
+              {
+                tag: 'select_static',
+                name: 'branch_select',
+                options: [
+                  { text: { tag: 'plain_text', content: 'A' }, value: 'dup_val' },
+                  { text: { tag: 'plain_text', content: 'B' }, value: 'dup_val' },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    }),
+    false
+  );
+
+  // initial_option not present in options must fail
+  assert.equal(
+    validateCard2Schema({
+      schema: '2.0',
+      body: {
+        elements: [
+          {
+            tag: 'form',
+            name: 'f_select_bad_init',
+            elements: [
+              {
+                tag: 'select_static',
+                name: 'branch_select',
+                initial_option: 'refs/remotes/origin/missing',
+                options: [
+                  { text: { tag: 'plain_text', content: 'origin/main' }, value: 'refs/remotes/origin/main' },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    }),
+    false
+  );
+
+  // Empty option text or empty value must fail
+  assert.equal(
+    validateCard2Schema({
+      schema: '2.0',
+      body: {
+        elements: [
+          {
+            tag: 'form',
+            name: 'f_select_empty_opt',
+            elements: [
+              {
+                tag: 'select_static',
+                name: 'branch_select',
+                options: [{ text: { tag: 'plain_text', content: '' }, value: 'v1' }],
+              },
+            ],
+          },
+        ],
+      },
+    }),
+    false
+  );
+});
+
+test('buildDemandApprovalCard supports unified platform switcher, branch select/input, branchNotice, and Triage sourceLabel mode', () => {
+  const repos = [
+    { id: 'p1', label: 'Platform 1' },
+    { id: 'p2', label: 'Platform 2' },
+    { id: 'p3', label: 'Platform 3' },
+    { id: 'p4', label: 'Platform 4' },
+    { id: 'p5', label: 'Platform 5' },
+  ];
+
+  // 1. Preselected branch + 5 platforms + selectedRepo overriding recommendedRepo + branchNotice
+  const preselected = buildDemandApprovalCard({
+    caseId: 'case_u1',
+    targetLabel: '张工',
+    targetKind: 'p2p',
+    messageCount: 4,
+    problemSummary: 'E08 过压',
+    demandSummary: '核查阈值',
+    recommendedRepo: repos[0],
+    selectedRepo: repos[1],
+    recommendationReason: '初步匹配 Platform 1',
+    allRepos: repos,
+    branchOptions: [
+      { text: 'origin/Dev_zy (2026-11-24)', value: 'refs/remotes/origin/Dev_zy' },
+      { text: 'origin/main (2026-11-20)', value: 'refs/remotes/origin/main' },
+    ],
+    selectedBranchRef: 'refs/remotes/origin/Dev_zy',
+    branchNotice: '⚠️ 未找到分支 `Dev_missing`，请重新选择。',
+    canLoadMore: true,
+  });
+  assert.equal(validateCard2Schema(preselected), true);
+  assert.equal(preselected.header.title.content, '聊天诉求已提取 · 请确认平台与分支');
+
+  const preJson = JSON.stringify(preselected);
+  assert.ok(preJson.includes('Platform 1 [推荐]'));
+  assert.ok(preJson.includes('当前选中平台'));
+  assert.ok(preJson.includes('Platform 2'));
+
+  const platformRow = preselected.body.elements.find(
+    (el) =>
+      el.tag === 'column_set' &&
+      el.columns.some((c) => c.elements[0]?.behaviors?.[0]?.value?.action === CARD_ACTIONS.SELECT_REPO)
+  );
+  assert.equal(platformRow.columns.length, 5);
+  assert.equal(platformRow.columns[0].elements[0].type, 'default');
+  assert.equal(platformRow.columns[1].elements[0].type, 'primary_filled');
+
+  const noticeIdx = preselected.body.elements.findIndex(
+    (el) => el.tag === 'markdown' && el.content.includes('Dev_missing')
+  );
+  const formIdx = preselected.body.elements.findIndex((el) => el.tag === 'form');
+  assert.ok(noticeIdx > 0 && formIdx > noticeIdx);
+
+  const form = preselected.body.elements[formIdx];
+  const selectEl = form.elements.find((el) => el.tag === 'select_static');
+  assert.ok(selectEl);
+  assert.equal(selectEl.name, 'branch_select');
+  assert.equal(selectEl.initial_option, 'refs/remotes/origin/Dev_zy');
+  assert.equal(
+    selectEl.placeholder.content,
+    '选择工作区/常用分支（其他分支请在下方输入搜索）'
+  );
+  const branchInput = form.elements.find((el) => el.name === 'branch_input');
+  assert.ok(branchInput);
+  assert.equal(branchInput.input_type, 'text');
+  assert.equal(branchInput.max_length, 200);
+  assert.equal(branchInput.label.content, '搜索或指定其他分支（可选，优先于下拉）');
+  assert.equal(
+    branchInput.placeholder.content,
+    '输入分支名或关键词，如 Dev_zy、天科纳能、V156（留空用上方下拉）'
+  );
+  const submitButtons = form.elements.filter((el) => el.tag === 'button' && el.form_action_type === 'submit');
+  assert.equal(submitButtons.length, 2);
+  assert.equal(submitButtons[0].name, CARD_ACTIONS.APPROVE_RECOMMENDED_REPO);
+  assert.equal(submitButtons[0].text.content, '⚡ 快速查代码（~1-3分钟）：Platform 2');
+  assert.equal(submitButtons[0].behaviors, undefined);
+  assert.equal(submitButtons[1].name, CARD_ACTIONS.HANDOFF_DEEP_QA);
+  assert.equal(submitButtons[1].text.content, '🚀 转交 Antigravity 深度排查');
+  assert.equal(submitButtons[1].behaviors, undefined);
+
+  // Footer should not have standalone SWITCH_REPO button
+  assert.equal(preJson.includes(`"action":"${CARD_ACTIONS.SWITCH_REPO}"`), false);
+
+  // 2. Unselected branch + deduplicated & capped (>20) branchOptions + branchInputDefault
+  const manyBranches = Array.from({ length: 25 }, (_, i) => ({
+    label: `origin/br_${i}`,
+    value: i === 2 ? 'refs/remotes/origin/br_0' : `refs/remotes/origin/br_${i}`,
+  }));
+  const unselected = buildDemandApprovalCard({
+    caseId: 'case_u2',
+    sourceLabel: '群聊 @Joey：李四',
+    demandSummary: '排查天科纳能分支 MPPT 波动',
+    recommendedRepo: repos[0],
+    allRepos: repos,
+    branchOptions: manyBranches,
+    selectedBranchRef: 'refs/remotes/origin/not_in_top_20',
+    branchInputDefault: '天科纳能',
+  });
+  assert.equal(validateCard2Schema(unselected), true);
+  assert.equal(unselected.header.title.content, '请确认目标平台与分支');
+  assert.equal(unselected.header.subtitle.content, '群聊 @Joey：李四 · Case: case_u2');
+  assert.ok(
+    unselected.body.elements.some((el) => el.tag === 'markdown' && el.content === '**来源**：群聊 @Joey：李四')
+  );
+  // problemSummary === '' && demandSummary non-empty -> omits empty 问题背景 block
+  assert.equal(
+    unselected.body.elements.some((el) => el.tag === 'markdown' && el.content.includes('**问题背景**')),
+    false
+  );
+  const unselForm = unselected.body.elements.find((el) => el.tag === 'form');
+  const unselSelect = unselForm.elements.find((el) => el.tag === 'select_static');
+  assert.equal(unselSelect.options.length, 20);
+  assert.equal(unselSelect.initial_option, undefined);
+  const unselInput = unselForm.elements.find((el) => el.name === 'branch_input');
+  assert.equal(unselInput.default_value, '天科纳能');
+
+  // 3. No selected platform -> no form, prompt shown
+  const noPlatform = buildDemandApprovalCard({
+    caseId: 'case_u3',
+    sourceLabel: '私聊转发',
+    demandSummary: '需人工选平台',
+    allRepos: repos,
+  });
+  assert.equal(validateCard2Schema(noPlatform), true);
+  assert.equal(
+    noPlatform.body.elements.some((el) => el.tag === 'form'),
+    false
+  );
+  assert.ok(JSON.stringify(noPlatform).includes('请先点击上方目标平台按钮'));
+});
+
+test('buildReplyReviewCard displays branchLabel and commitSha and renames switch button', () => {
+  const card = buildReplyReviewCard({
+    caseId: 'case_rr_branch',
+    repoLabel: '6-10k-ups-hv-single',
+    branchLabel: 'origin/Dev_zy',
+    commitSha: '1234567890abcdef',
+    confidence: 'HIGH',
+    internalAnalysis: '在 `src/ovp.c:88` 触发保护。',
+    externalReplyDraft: '经核查，该分支过压阈值为 600V。',
+  });
+
+  assert.equal(validateCard2Schema(card), true);
+  assert.equal(
+    card.body.elements[0].content,
+    '**目标平台**：`6-10k-ups-hv-single`  |  **分支快照**：`origin/Dev_zy @ 1234567`  |  **置信度**：`HIGH`'
+  );
+  const json = JSON.stringify(card);
+  assert.ok(json.includes('切换平台/分支'));
+  assert.ok(json.includes(`"action":"${CARD_ACTIONS.SWITCH_REPO}"`));
+});
+
+test('getMessagePosition and sortMessagesChronologically handle positions, indexOrderMap, auto order, and ties', () => {
+  assert.equal(getMessagePosition({ message_position: 1106 }), 1106);
+  assert.equal(getMessagePosition({ position: '0' }), 0);
+  assert.equal(
+    getMessagePosition({
+      message_app_link: 'https://applink.feishu.cn/client/message/open?messageId=om_1&position=42',
+    }),
+    42
+  );
+  assert.equal(getMessagePosition({ message_position: -1, position: 'abc' }), null);
+  assert.equal(getMessagePosition(null), null);
+
+  // Cross-chat messages with positions should NOT compare positions across different chat_ids
+  const crossChat = [
+    { message_id: 'b', chat_id: 'oc_2', message_position: 1, create_time: '2026-11-24 16:16' },
+    { message_id: 'a', chat_id: 'oc_1', message_position: 99, create_time: '2026-11-24 16:15' },
+  ];
+  assert.deepEqual(
+    sortMessagesChronologically(crossChat).map((m) => m.message_id),
+    ['a', 'b']
+  );
+
+  // Same-chat positions break same-minute ties even without indexOrderMap
+  const original = [
+    { message_id: 'm3', chat_id: 'oc_1', create_time: '2026-11-24 16:15', message_position: 3 },
+    null,
+    { message_id: 'm1', chat_id: 'oc_1', create_time: '2026-11-24 16:15', message_position: 1 },
+    { message_id: 'm2', chat_id: 'oc_1', create_time: '2026-11-24 16:15', message_position: 2 },
+  ];
+  const sorted = sortMessagesChronologically(original, { sourceOrder: 'auto' });
+  assert.deepEqual(
+    sorted.map((m) => m.message_id),
+    ['m1', 'm2', 'm3']
+  );
+  // Pure & non-mutating
+  assert.equal(original.length, 4);
+  assert.equal(original[0].message_id, 'm3');
+
+  // Auto detects descending multi-minute list and flips same-minute ties via desc
+  const autoDesc = [
+    { message_id: 'late', create_time: '2026-11-24 16:20' },
+    { message_id: 'same_b', create_time: '2026-11-24 16:15' },
+    { message_id: 'same_a', create_time: '2026-11-24 16:15' },
+    { message_id: 'early', create_time: '2026-11-24 16:10' },
+  ];
+  assert.deepEqual(
+    sortMessagesChronologically(autoDesc, { sourceOrder: 'auto' }).map((m) => m.message_id),
+    ['early', 'same_a', 'same_b', 'late']
+  );
+
+  // indexOrderMap takes precedence over timestamps
+  const indexOrderMap = new Map([
+    ['newest', 0],
+    ['middle', 1],
+    ['oldest', 2],
+  ]);
+  assert.deepEqual(
+    sortMessagesChronologically(
+      [
+        { message_id: 'middle', create_time: '2026-11-24 16:15' },
+        { message_id: 'newest', create_time: '2026-11-24 16:15' },
+        { message_id: 'oldest', create_time: '2026-11-24 16:15' },
+      ],
+      { indexOrderMap }
+    ).map((m) => m.message_id),
+    ['oldest', 'middle', 'newest']
+  );
+});
+
+test('enrichIncomingBatch sorts mixed ms-precision anchor + same-minute --order desc backfill strictly chronologically', async () => {
+  const uatQueue = createPassthroughUatQueue();
+  // Anchor arrives from event-bus at 2026-11-24 16:15:30 local/UTC ms
+  const anchorMs = Date.parse('2026-11-24T16:15:30');
+  const mockLarkCli = {
+    async mgetMessages({ messageIds }) {
+      // Simulate mgetMessages returning minute-precision timestamp without message_position
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          data: {
+            messages: messageIds.map((id) => ({
+              message_id: id,
+              msg_type: 'image',
+              create_time: '2026-11-24 16:15',
+              content: id === 'om_prec_img' ? '[前置图片]' : '[后置图片]',
+            })),
+          },
+        },
+      };
+    },
+    async listChatMessages() {
+      // Case A: listChatMessages returns minute-precision without message_position, --order desc
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          data: {
+            messages: [
+              {
+                message_id: 'om_trail_text',
+                create_time: '2026-11-24 16:15',
+                sender: { id: 'ou_col' },
+                msg_type: 'text',
+                content: '软启时间是多少来着',
+              },
+              {
+                message_id: 'om_anchor',
+                create_time: '2026-11-24 16:15',
+                sender: { id: 'ou_col' },
+                msg_type: 'text',
+                content: '@Joey 帮忙看下',
+              },
+              {
+                message_id: 'om_prec_img',
+                create_time: '2026-11-24 16:15',
+                sender: { id: 'ou_col' },
+                msg_type: 'image',
+                content: '',
+              },
+              {
+                message_id: 'om_prec_old',
+                create_time: '2026-11-24 16:15',
+                sender: { id: 'ou_other' },
+                msg_type: 'text',
+                content: '没事 不用了',
+              },
+            ],
+          },
+        },
+      };
+    },
+  };
+
+  const resWithoutPos = await enrichIncomingBatch({
+    batch: [
+      {
+        message_id: 'om_anchor',
+        chat_id: 'oc_grp_same_min',
+        chat_type: 'group',
+        sender_id: 'ou_col',
+        message_type: 'text',
+        create_time: String(anchorMs),
+        content: '@Joey 帮忙看下',
+      },
+    ],
+    larkCli: mockLarkCli,
+    uatQueue,
+  });
+
+  assert.deepEqual(
+    resWithoutPos.rawMessages.map((m) => m.message_id),
+    ['om_prec_old', 'om_prec_img', 'om_anchor', 'om_trail_text']
+  );
+
+  // Case B: with message_position preserved across mgetMessages
+  const mockLarkCliWithPos = {
+    ...mockLarkCli,
+    async listChatMessages() {
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          data: {
+            messages: [
+              {
+                message_id: 'om_trail_text',
+                chat_id: 'oc_grp_same_min',
+                create_time: '2026-11-24 16:15',
+                message_position: 1106,
+                sender: { id: 'ou_col' },
+                msg_type: 'text',
+                content: '软启时间是多少来着',
+              },
+              {
+                message_id: 'om_anchor',
+                chat_id: 'oc_grp_same_min',
+                create_time: '2026-11-24 16:15',
+                message_position: 1105,
+                sender: { id: 'ou_col' },
+                msg_type: 'text',
+                content: '@Joey 帮忙看下',
+              },
+              {
+                message_id: 'om_prec_img',
+                chat_id: 'oc_grp_same_min',
+                create_time: '2026-11-24 16:15',
+                message_position: 1104,
+                sender: { id: 'ou_col' },
+                msg_type: 'image',
+                content: '',
+              },
+            ],
+          },
+        },
+      };
+    },
+  };
+
+  const resWithPos = await enrichIncomingBatch({
+    batch: [
+      {
+        message_id: 'om_anchor',
+        chat_id: 'oc_grp_same_min',
+        chat_type: 'group',
+        sender_id: 'ou_col',
+        message_type: 'text',
+        create_time: String(anchorMs),
+        message_position: 1105,
+        content: '@Joey 帮忙看下',
+      },
+    ],
+    larkCli: mockLarkCliWithPos,
+    uatQueue,
+  });
+
+  assert.deepEqual(
+    resWithPos.rawMessages.map((m) => m.message_id),
+    ['om_prec_img', 'om_anchor', 'om_trail_text']
+  );
+  assert.equal(resWithPos.rawMessages[0].message_position, 1104);
+});
+
+test('sortMessagesChronologically enforces strict weak ordering across mixed chat_ids and empty chat_id', () => {
+  // 1. Same timestamp across two distinct chat_ids + empty chat_id, all with message_position
+  const sameTimeMixedChats = [
+    { message_id: 'oc2_p2', chat_id: 'oc_2', create_time: '2026-11-24 16:15', message_position: 2 },
+    { message_id: 'empty_p99', chat_id: '', create_time: '2026-11-24 16:15', message_position: 99 },
+    { message_id: 'oc1_p10', chat_id: 'oc_1', create_time: '2026-11-24 16:15', message_position: 10 },
+    { message_id: 'oc1_p5', chat_id: 'oc_1', create_time: '2026-11-24 16:15', message_position: 5 },
+    { message_id: 'oc2_p1', chat_id: 'oc_2', create_time: '2026-11-24 16:15', message_position: 1 },
+  ];
+
+  // Deterministic & permutation-invariant across all rotated/reversed/shuffled permutations
+  const sameTimeExpected = ['empty_p99', 'oc1_p5', 'oc1_p10', 'oc2_p1', 'oc2_p2'];
+  for (let shift = 0; shift < sameTimeMixedChats.length; shift += 1) {
+    const rotated = [
+      ...sameTimeMixedChats.slice(shift),
+      ...sameTimeMixedChats.slice(0, shift),
+    ];
+    assert.deepEqual(
+      sortMessagesChronologically(rotated).map((m) => m.message_id),
+      sameTimeExpected
+    );
+    assert.deepEqual(
+      sortMessagesChronologically([...rotated].reverse()).map((m) => m.message_id),
+      sameTimeExpected
+    );
+  }
+
+  // 2. Mixed timestamps + two distinct chat_ids + empty chat_id + message_position
+  const mixedTimeAndChats = [
+    { message_id: 't16_oc2_p1', chat_id: 'oc_2', create_time: '2026-11-24 16:16', message_position: 1 },
+    { message_id: 't15_oc1_p20', chat_id: 'oc_1', create_time: '2026-11-24 16:15', message_position: 20 },
+    { message_id: 't15_empty_p1', chat_id: '', create_time: '2026-11-24 16:15', message_position: 1 },
+    { message_id: 't15_oc1_p10', chat_id: 'oc_1', create_time: '2026-11-24 16:15', message_position: 10 },
+    { message_id: 't14_oc2_p500', chat_id: 'oc_2', create_time: '2026-11-24 16:14', message_position: 500 },
+  ];
+
+  const mixedExpected = ['t14_oc2_p500', 't15_empty_p1', 't15_oc1_p10', 't15_oc1_p20', 't16_oc2_p1'];
+  for (let shift = 0; shift < mixedTimeAndChats.length; shift += 1) {
+    const rotated = [
+      ...mixedTimeAndChats.slice(shift),
+      ...mixedTimeAndChats.slice(0, shift),
+    ];
+    assert.deepEqual(
+      sortMessagesChronologically(rotated, { sourceOrder: 'asc' }).map((m) => m.message_id),
+      mixedExpected
+    );
+    assert.deepEqual(
+      sortMessagesChronologically([...rotated].reverse(), { sourceOrder: 'desc' }).map((m) => m.message_id),
+      mixedExpected
+    );
+    assert.deepEqual(
+      sortMessagesChronologically(rotated, { sourceOrder: 'auto' }).map((m) => m.message_id),
+      mixedExpected
+    );
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8. FeishuFastPatcher, LarkCli fastPatch fallback, and Dual-Track / Cancel Cards
+// ---------------------------------------------------------------------------
+
+test('FeishuFastPatcher caches token, deduplicates concurrent refresh, retries once on 401/expired code, and never leaks secrets', async () => {
+  const unconfigured = new FeishuFastPatcher({ appId: 'cli_only' });
+  assert.equal(unconfigured.isEnabled(), false);
+  const unconfRes = await unconfigured.patchInteractiveCard({ messageId: 'om_1', card: {} });
+  assert.equal(unconfRes.ok, false);
+  assert.equal(unconfRes.error.type, 'not_configured');
+
+  const secret = 'sec_super_secret_987654';
+  let tokenCalls = 0;
+  let patchCalls = 0;
+  const seenRequests = [];
+
+  const patcher = new FeishuFastPatcher({
+    appId: 'cli_app_1',
+    appSecret: secret,
+    baseUrl: 'https://open.feishu.cn/',
+    fetchFn: async (url, init) => {
+      seenRequests.push({ url, init });
+      if (url.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
+        tokenCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              code: 0,
+              tenant_access_token: `t-tok-${tokenCalls}`,
+              expire: 7200,
+            };
+          },
+        };
+      }
+      patchCalls += 1;
+      // First patch rejects with expired token code 99991663 -> should trigger single forceRefresh retry
+      if (patchCalls === 1) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { code: 99991663, msg: 'token expired' };
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { code: 0, msg: 'success', data: { message_id: 'om_a/b' } };
+        },
+      };
+    },
+  });
+
+  assert.equal(patcher.isEnabled(), true);
+
+  // Concurrent getTenantAccessToken shares single HTTP request
+  const [t1, t2, t3] = await Promise.all([
+    patcher.getTenantAccessToken(),
+    patcher.getTenantAccessToken(),
+    patcher.getTenantAccessToken(),
+  ]);
+  assert.equal(t1, 't-tok-1');
+  assert.equal(t2, 't-tok-1');
+  assert.equal(t3, 't-tok-1');
+  assert.equal(tokenCalls, 1);
+
+  // Cached token reused when not near expiry
+  assert.equal(await patcher.getTenantAccessToken(), 't-tok-1');
+  assert.equal(tokenCalls, 1);
+
+  // Near-expiry (< 300s left) triggers refresh
+  patcher._expiresAtMs = Date.now() + 250_000;
+  assert.equal(await patcher.getTenantAccessToken(), 't-tok-2');
+  assert.equal(tokenCalls, 2);
+
+  // patchInteractiveCard retries once on 99991663 and encodes messageId
+  const card = { schema: '2.0', body: { elements: [] } };
+  const patchRes = await patcher.patchInteractiveCard({ messageId: 'om_a/b', card });
+  assert.equal(patchRes.ok, true);
+  assert.equal(patchRes.transport, 'fast_http');
+  assert.equal(patchRes.exitCode, 0);
+  assert.equal(tokenCalls, 3);
+  assert.equal(patchCalls, 2);
+  const lastReq = seenRequests[seenRequests.length - 1];
+  assert.equal(lastReq.url, 'https://open.feishu.cn/open-apis/im/v1/messages/om_a%2Fb');
+  assert.equal(lastReq.init.method, 'PATCH');
+  assert.equal(lastReq.init.headers.Authorization, 'Bearer t-tok-3');
+  assert.equal(lastReq.init.body, JSON.stringify({ content: JSON.stringify(card) }));
+
+  // Verify 401 also retries at most ONCE and error never leaks secret or token
+  let auth401PatchCount = 0;
+  const failingPatcher = new FeishuFastPatcher({
+    appId: 'cli_app_2',
+    appSecret: secret,
+    fetchFn: async (url) => {
+      if (url.includes('tenant_access_token')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { code: 0, tenant_access_token: 't-secret-token-xyz', expire: 7200 };
+          },
+        };
+      }
+      auth401PatchCount += 1;
+      return {
+        ok: false,
+        status: 401,
+        async json() {
+          return {
+            code: 99991661,
+            msg: `bad auth ${secret} with t-secret-token-xyz`,
+          };
+        },
+      };
+    },
+  });
+  const failRes = await failingPatcher.patchInteractiveCard({ messageId: 'om_fail', card });
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.status, 401);
+  assert.equal(failRes.transport, 'fast_http');
+  assert.equal(auth401PatchCount, 2);
+  assert.equal(failRes.error.message.includes(secret), false);
+  assert.equal(failRes.error.message.includes('t-secret-token-xyz'), false);
+  assert.ok(failRes.error.message.includes('[REDACTED]'));
+});
+
+test('LarkCli.patchInteractiveCard uses fastPatcher first and falls back cleanly to lark-cli on failure', async () => {
+  const secret = 'sec_cli_secret_123';
+  const spawnedCalls = [];
+  const warns = [];
+
+  const spawnFn = (bin, args) => {
+    const child = createFakeChild();
+    const rec = { bin, args, stdinData: '' };
+    spawnedCalls.push(rec);
+    child.stdin.on('data', (c) => {
+      rec.stdinData += c.toString('utf8');
+    });
+    queueMicrotask(() => {
+      child.stdout.write(JSON.stringify({ ok: true, fallback: true }));
+      child.emit('close', 0, null);
+    });
+    return child;
+  };
+
+  let fastShouldSucceed = true;
+  const mockFastPatcher = {
+    isEnabled: () => true,
+    async patchInteractiveCard() {
+      if (fastShouldSucceed) {
+        return { ok: true, status: 200, exitCode: 0, data: { code: 0 }, transport: 'fast_http' };
+      }
+      return {
+        ok: false,
+        status: 500,
+        exitCode: 1,
+        data: null,
+        error: { type: 'http_error', message: 'upstream 500' },
+        transport: 'fast_http',
+      };
+    },
+  };
+
+  const cli = new LarkCli({
+    binPath: 'lark-cli.exe',
+    spawnFn,
+    appId: 'cli_id',
+    appSecret: secret,
+    fastPatcher: mockFastPatcher,
+    logger: { warn: (msg) => warns.push(msg) },
+  });
+
+  const card = { schema: '2.0', body: { elements: [] } };
+  const okFast = await cli.patchInteractiveCard({ messageId: 'om_fast', card });
+  assert.equal(okFast.ok, true);
+  assert.equal(okFast.transport, 'fast_http');
+  assert.equal(spawnedCalls.length, 0);
+
+  fastShouldSucceed = false;
+  const fallbackRes = await cli.patchInteractiveCard({ messageId: 'om_fb', card });
+  assert.equal(fallbackRes.ok, true);
+  assert.equal(fallbackRes.data.fallback, true);
+  assert.equal(spawnedCalls.length, 1);
+  assert.equal(warns.length, 1);
+  assert.equal(warns[0].includes(secret), false);
+  assert.ok(warns[0].includes('upstream 500'));
+});
+
+test('buildProgressCard renders cancel button by default and respects showCancelButton=false; buildDemandApprovalCard renders dual-track buttons', () => {
+  const progressWithCancel = buildProgressCard({
+    title: '分析中',
+    stageText: '正在读取源码',
+    caseId: 'case_prog_1',
+  });
+  assert.equal(validateCard2Schema(progressWithCancel), true);
+  assert.ok(JSON.stringify(progressWithCancel).includes(`"action":"${CARD_ACTIONS.IGNORE}"`));
+  assert.ok(JSON.stringify(progressWithCancel).includes('忽略 / 取消'));
+
+  const progressNoCancel = buildProgressCard({
+    title: '分析中',
+    stageText: '正在读取源码',
+    caseId: 'case_prog_2',
+    showCancelButton: false,
+  });
+  assert.equal(validateCard2Schema(progressNoCancel), true);
+  assert.equal(JSON.stringify(progressNoCancel).includes('忽略 / 取消'), false);
+
+  const demandCard = buildDemandApprovalCard({
+    caseId: 'case_dual',
+    recommendedRepo: { id: 'r1', label: '6-10k-ups' },
+    allRepos: [{ id: 'r1', label: '6-10k-ups' }],
+  });
+  assert.equal(validateCard2Schema(demandCard), true);
+  const form = demandCard.body.elements.find((el) => el.tag === 'form');
+  const submitBtns = form.elements.filter((el) => el.tag === 'button');
+  assert.equal(submitBtns.length, 2);
+  assert.equal(submitBtns[0].name, CARD_ACTIONS.APPROVE_RECOMMENDED_REPO);
+  assert.equal(submitBtns[0].text.content, '⚡ 快速查代码（~1-3分钟）：6-10k-ups');
+  assert.equal(submitBtns[1].name, CARD_ACTIONS.HANDOFF_DEEP_QA);
+  assert.equal(submitBtns[1].text.content, '🚀 转交 Antigravity 深度排查');
 });

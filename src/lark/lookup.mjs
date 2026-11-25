@@ -7,9 +7,12 @@ import {
   extractFeishuDocUrls,
   extractFeishuSheetOrBaseUrls,
   getCreateTimeMs,
+  getMessagePosition,
   getMsgId,
   getMsgType,
   getSenderId,
+  mergeEnrichedMessage,
+  sortMessagesChronologically,
 } from './enricher.mjs';
 
 const MEDIA_MESSAGE_TYPES = new Set([
@@ -247,9 +250,9 @@ function formatMessageTimestamp(msg) {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
-export function formatTimelineForPrompt(messages, ownerOpenId) {
+export function formatTimelineForPrompt(messages, ownerOpenId, { sourceOrder = 'desc' } = {}) {
   const list = Array.isArray(messages) ? messages.filter(Boolean) : [];
-  const sortedMessages = [...list].sort((a, b) => getCreateTimeMs(a) - getCreateTimeMs(b));
+  const sortedMessages = sortMessagesChronologically(list, { sourceOrder });
 
   const lines = [];
   for (const msg of sortedMessages) {
@@ -279,11 +282,16 @@ export function formatTimelineForPrompt(messages, ownerOpenId) {
   };
 }
 
-export function selectWindowMessages(timelineMessages, startMessageId, endMessageId) {
+export function selectWindowMessages(
+  timelineMessages,
+  startMessageId,
+  endMessageId,
+  { sourceOrder = 'auto' } = {}
+) {
   const list = Array.isArray(timelineMessages) ? timelineMessages.filter(Boolean) : [];
   if (list.length === 0) return [];
 
-  const sorted = [...list].sort((a, b) => getCreateTimeMs(a) - getCreateTimeMs(b));
+  const sorted = sortMessagesChronologically(list, { sourceOrder });
   const startIdx = startMessageId
     ? sorted.findIndex((m) => getMsgId(m) === startMessageId)
     : -1;
@@ -389,22 +397,8 @@ export async function materializeSelectedWindow({
     }
   }
 
-  const mergedMessages = msgs
-    .map((m) => {
-      const id = getMsgId(m);
-      const enriched = enrichedById.get(id);
-      if (!enriched) return m;
-      const merged = { ...m, ...enriched };
-      if (
-        (typeof m.create_time === 'number' || /^\d{10,}$/.test(String(m.create_time ?? ''))) &&
-        typeof enriched.create_time === 'string' &&
-        /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}$/.test(enriched.create_time.trim())
-      ) {
-        merged.create_time = m.create_time;
-      }
-      return merged;
-    })
-    .sort((a, b) => getCreateTimeMs(a) - getCreateTimeMs(b));
+  const merged = msgs.map((m) => mergeEnrichedMessage(m, enrichedById.get(getMsgId(m))));
+  const mergedMessages = sortMessagesChronologically(merged, { sourceOrder: 'auto' });
 
   const combinedText = mergedMessages
     .map((m) => {

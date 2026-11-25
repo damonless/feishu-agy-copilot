@@ -237,7 +237,12 @@ async function main() {
   try {
     const db = new CopilotDb();
     const uatQueue = new SingleFlightQueue();
-    const larkCli = new LarkCli({ binPath: config.larkCliBin });
+    const larkCli = new LarkCli({
+      binPath: config.larkCliBin,
+      appId: config.appId,
+      appSecret: config.appSecret,
+      logger: console,
+    });
     const eventBus = new LarkEventBus({ larkCli });
     const flagPoller = config.flagPoller?.enabled
       ? new FlagPoller({
@@ -254,8 +259,11 @@ async function main() {
       triageModel: config.triage.model,
       triageTimeoutMs: config.triage.timeoutMs,
       recycleAfterTurns: config.triage.recycleAfterTurns,
+      demandWindowModel: config.demandWindow.model,
+      demandWindowTimeoutMs: config.demandWindow.timeoutMs,
       codeQaModel: config.codeQa.model,
       codeQaTimeoutMs: config.codeQa.timeoutMs,
+      logger: console,
     });
 
     orchestrator = new CopilotOrchestrator({

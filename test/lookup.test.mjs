@@ -360,3 +360,147 @@ test('materializeSelectedWindow downloads media for selected window as user, chu
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('GATE-4 Case 3b382f51 regression: --order desc same-minute timeline preserves position order through format, select, and materialize', async () => {
+  // Exact reverse-order page as returned by listChatMessages --order desc
+  const descMessages = [
+    {
+      message_id: 'om_1106',
+      chat_id: 'oc_3b38',
+      create_time: '2026-11-24 16:15',
+      message_position: 1106,
+      sender: { id: 'ou_col', name: '张三' },
+      msg_type: 'text',
+      content: '软启时间是多少来着',
+      message_app_link: 'https://applink.feishu.cn/client/message/open?messageId=om_1106&position=1106',
+    },
+    {
+      message_id: 'om_1105',
+      chat_id: 'oc_3b38',
+      create_time: '2026-11-24 16:15',
+      message_position: 1105,
+      sender: { id: 'ou_col', name: '张三' },
+      msg_type: 'image',
+      content: '',
+      message_app_link: 'https://applink.feishu.cn/client/message/open?messageId=om_1105&position=1105',
+    },
+    {
+      message_id: 'om_1104',
+      chat_id: 'oc_3b38',
+      create_time: '2026-11-24 16:15',
+      message_position: 1104,
+      sender: { id: 'ou_col', name: '张三' },
+      msg_type: 'text',
+      content: '没事 不用了',
+      message_app_link: 'https://applink.feishu.cn/client/message/open?messageId=om_1104&position=1104',
+    },
+    {
+      message_id: 'om_1103',
+      chat_id: 'oc_3b38',
+      create_time: '2026-11-24 16:05',
+      message_position: 1103,
+      sender: { id: 'ou_owner', name: 'Joey' },
+      msg_type: 'text',
+      content: '我开完会看看',
+    },
+    {
+      message_id: 'om_1099',
+      chat_id: 'oc_3b38',
+      create_time: '2026-11-24 16:00',
+      message_position: 1099,
+      sender: { id: 'ou_col', name: '张三' },
+      msg_type: 'text',
+      content: '告警61',
+    },
+  ];
+
+  const formatted = formatTimelineForPrompt(descMessages, 'ou_owner', { sourceOrder: 'desc' });
+  assert.deepEqual(
+    formatted.sortedMessages.map((m) => m.message_id),
+    ['om_1099', 'om_1103', 'om_1104', 'om_1105', 'om_1106']
+  );
+  const lines = formatted.timelineText.split('\n');
+  assert.ok(lines[lines.length - 1].includes('软启时间是多少来着'));
+
+  const selected = selectWindowMessages(descMessages, 'om_1104', 'om_1106', { sourceOrder: 'desc' });
+  assert.deepEqual(
+    selected.map((m) => m.message_id),
+    ['om_1104', 'om_1105', 'om_1106']
+  );
+
+  // mgetMessages returns minute-precision create_time WITHOUT message_position or message_app_link
+  const mockCli = {
+    async mgetMessages({ messageIds }) {
+      assert.deepEqual(messageIds, ['om_1105']);
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          data: {
+            messages: [
+              {
+                message_id: 'om_1105',
+                msg_type: 'image',
+                create_time: '2026-11-24 16:15',
+                content: '',
+              },
+            ],
+          },
+        },
+      };
+    },
+  };
+
+  const materialized = await materializeSelectedWindow({
+    selectedMessages: selected,
+    target: { kind: 'p2p', chatId: 'oc_3b38', userId: 'ou_col', label: '张三' },
+    larkCli: mockCli,
+    uatQueue: createPassthroughUatQueue(),
+  });
+
+  assert.deepEqual(
+    materialized.rawMessages.map((m) => m.message_id),
+    ['om_1104', 'om_1105', 'om_1106']
+  );
+  assert.equal(materialized.rawMessages[1].message_position, 1105);
+  assert.equal(
+    materialized.sourceAppLink,
+    'https://applink.feishu.cn/client/message/open?messageId=om_1106&position=1106'
+  );
+  assert.equal(
+    materialized.combinedText,
+    '没事 不用了\n\n[image]\n\n软启时间是多少来着'
+  );
+});
+
+test('formatTimelineForPrompt and selectWindowMessages reverse same-minute --order desc without message_position and preserve ascending input', () => {
+  const sameMinuteDesc = [
+    { message_id: 'om_3', create_time: '2026-11-24 16:15', sender: { id: 'ou_col' }, content: '第三条' },
+    { message_id: 'om_2', create_time: '2026-11-24 16:15', sender: { id: 'ou_col' }, content: '第二条' },
+    { message_id: 'om_1', create_time: '2026-11-24 16:15', sender: { id: 'ou_col' }, content: '第一条' },
+  ];
+
+  const formatted = formatTimelineForPrompt(sameMinuteDesc, 'ou_owner');
+  assert.deepEqual(
+    formatted.sortedMessages.map((m) => m.message_id),
+    ['om_1', 'om_2', 'om_3']
+  );
+
+  const selectedFromDesc = selectWindowMessages(sameMinuteDesc, 'om_1', 'om_3', { sourceOrder: 'desc' });
+  assert.deepEqual(
+    selectedFromDesc.map((m) => m.message_id),
+    ['om_1', 'om_2', 'om_3']
+  );
+
+  // Ascending input without message_position preserves original ascending order
+  const sameMinuteAsc = [
+    { message_id: 'om_1', create_time: '2026-11-24 16:15', content: '第一条' },
+    { message_id: 'om_2', create_time: '2026-11-24 16:15', content: '第二条' },
+    { message_id: 'om_3', create_time: '2026-11-24 16:15', content: '第三条' },
+  ];
+  const selectedFromAsc = selectWindowMessages(sameMinuteAsc, 'om_1', 'om_3');
+  assert.deepEqual(
+    selectedFromAsc.map((m) => m.message_id),
+    ['om_1', 'om_2', 'om_3']
+  );
+});

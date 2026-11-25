@@ -48,6 +48,24 @@
     "confidence": {
       "type": "string",
       "enum": ["HIGH", "MID", "LOW"]
+    },
+    "recommended_repo_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Ordered list of recommended repository IDs matching the configured platforms."
+    },
+    "recommendation_reason": {
+      "type": "string",
+      "description": "Short justification for the recommended repositories."
+    },
+    "branch_hints": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Literal branch names, customer names, firmware IDs, or model suffixes mentioned in the chat/attachments."
     }
   },
   "required": [
@@ -56,6 +74,9 @@
     "missing_info",
     "suggested_followup_reply",
     "task_draft",
-    "confidence"
+    "confidence",
+    "recommended_repo_ids",
+    "recommendation_reason",
+    "branch_hints"
   ]
 }

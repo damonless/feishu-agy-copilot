@@ -1,10 +1,12 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { loadConfig } from '../src/config.mjs';
 import { resolveProjectPath } from '../src/types.mjs';
 import { LarkCli } from '../src/lark/cli.mjs';
 import { extractAttachmentPreview } from '../src/lark/attachments.mjs';
 import { DEFAULT_AGY_BIN } from '../src/agy/runner.mjs';
+import { resolveRepoProjectSubdir } from '../src/agy/ide-handoff.mjs';
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -133,7 +135,11 @@ async function main() {
     configError = err;
   }
 
-  const larkCli = new LarkCli({ binPath: loadedConfig?.larkCliBin });
+  const larkCli = new LarkCli({
+    binPath: loadedConfig?.larkCliBin,
+    appId: loadedConfig?.appId,
+    appSecret: loadedConfig?.appSecret,
+  });
 
   // 1. Verify every repo.path in config/repos.json exists on disk
   if (loadedConfig) {
@@ -194,6 +200,46 @@ async function main() {
       ? agyRes.stdout.trim().split(/\r?\n/)[0]
       : agyRes.stderr.trim() || `exit ${agyRes.exitCode}`,
   });
+
+  // 3b. Run git --version and verify each configured repo is a valid Git repository
+  const gitRes = await runCommand('git', ['--version']);
+  results.push({
+    name: 'git --version',
+    ok: gitRes.ok && Boolean(gitRes.stdout.trim()),
+    detail: gitRes.ok
+      ? gitRes.stdout.trim().split(/\r?\n/)[0]
+      : gitRes.stderr.trim() || `exit ${gitRes.exitCode}`,
+  });
+
+  if (loadedConfig && loadedConfig.repos.length > 0) {
+    const invalidRepos = [];
+    for (const repo of loadedConfig.repos) {
+      if (!fs.existsSync(repo.path) || !fs.statSync(repo.path).isDirectory()) {
+        invalidRepos.push(`${repo.id} (missing dir)`);
+        continue;
+      }
+      const wtRes = await runCommand('git', ['-C', repo.path, 'rev-parse', '--is-inside-work-tree']);
+      if (!wtRes.ok || wtRes.stdout.trim() !== 'true') {
+        invalidRepos.push(
+          `${repo.id} (${wtRes.stderr.trim() || wtRes.stdout.trim() || `exit ${wtRes.exitCode}`})`
+        );
+      }
+    }
+    results.push({
+      name: 'git repo work-tree check',
+      ok: invalidRepos.length === 0,
+      detail:
+        invalidRepos.length === 0
+          ? `${loadedConfig.repos.length} git repo(s) verified`
+          : `Invalid git repo(s): ${invalidRepos.join(', ')}`,
+    });
+  } else {
+    results.push({
+      name: 'git repo work-tree check',
+      ok: false,
+      detail: configError?.message || 'config/repos.json not loaded or empty repos',
+    });
+  }
 
   // 4. Run lark-cli authStatus()
   let authRes = await larkCli.authStatus();
@@ -319,6 +365,64 @@ async function main() {
             ]
               .filter(Boolean)
               .join('; '),
+    });
+  }
+
+  // 8. Verify 3-tier model config
+  if (!loadedConfig) {
+    results.push({
+      name: '3-tier model config',
+      ok: false,
+      detail: configError?.message || 'config/repos.json not loaded',
+    });
+  } else {
+    const tiers = [
+      ['triage', loadedConfig.triage?.model],
+      ['demandWindow', loadedConfig.demandWindow?.model],
+      ['codeQa', loadedConfig.codeQa?.model],
+    ];
+    const missingTiers = tiers
+      .filter(([, m]) => typeof m !== 'string' || m.trim().length === 0)
+      .map(([k]) => k);
+    results.push({
+      name: '3-tier model config',
+      ok: missingTiers.length === 0,
+      detail:
+        missingTiers.length === 0
+          ? tiers.map(([k, m]) => `${k}=${m}`).join(', ')
+          : `Missing model(s): ${missingTiers.join(', ')}`,
+    });
+  }
+
+  // 9. Verify projectSubdir resolves to an existing directory on disk & fastPatch config status
+  if (!loadedConfig) {
+    results.push({
+      name: 'projectSubdir & fastPatch config',
+      ok: false,
+      detail: configError?.message || 'config/repos.json not loaded',
+    });
+  } else {
+    const badSubdirs = [];
+    for (const repo of loadedConfig.repos) {
+      if (!fs.existsSync(repo.path) || !fs.statSync(repo.path).isDirectory()) {
+        badSubdirs.push(`${repo.id} (missing repo path)`);
+        continue;
+      }
+      const subdir = resolveRepoProjectSubdir(repo.path, repo.projectSubdir);
+      const projectPath =
+        subdir === '.' ? path.resolve(repo.path) : path.resolve(repo.path, subdir);
+      if (!fs.existsSync(projectPath) || !fs.statSync(projectPath).isDirectory()) {
+        badSubdirs.push(`${repo.id} (missing subdir: ${subdir})`);
+      }
+    }
+    const fastPatchConfigured = Boolean(larkCli.fastPatcher?.isEnabled?.());
+    const subdirsOk = loadedConfig.repos.length > 0 && badSubdirs.length === 0;
+    results.push({
+      name: 'projectSubdir & fastPatch config',
+      ok: subdirsOk,
+      detail: subdirsOk
+        ? `${loadedConfig.repos.length} projectSubdir(s) verified on disk, fastPatch.configured=${fastPatchConfigured}`
+        : `Invalid projectSubdir(s): ${badSubdirs.join(', ')}; fastPatch.configured=${fastPatchConfigured}`,
     });
   }
 

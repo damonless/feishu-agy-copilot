@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   CASE_STATES,
   CARD_ACTIONS,
@@ -28,7 +30,6 @@ import {
   buildDemandApprovalCard,
   buildErrorCard,
   buildProgressCard,
-  buildRepoPickerCard,
   buildReplyReviewCard,
   buildTargetPickerCard,
   buildTaskPreviewCard,
@@ -39,6 +40,17 @@ import {
   buildDemandWindowPrompt,
   buildTriagePrompt,
 } from '../agy/prompts.mjs';
+import {
+  buildDeepHandoffPrompt,
+  executeDeepHandoff,
+  resolveRepoProjectSubdir,
+} from '../agy/ide-handoff.mjs';
+import {
+  createGitBranchManager,
+  formatBranchOptionLabel,
+  getHeadCommitSha,
+} from '../git/branches.mjs';
+import { buildRepoReadOnlyIndex } from '../git/repo-index.mjs';
 import { writeClipboardWindows } from '../actions/clipboard.mjs';
 import { createFeishuTask } from '../actions/task-writer.mjs';
 
@@ -89,6 +101,79 @@ function getSenderType(msg) {
   return msg?.sender_type || msg?.sender?.sender_type || 'user';
 }
 
+function isPlainTextOrPostWithoutMedia(msg, rawText) {
+  const msgType = getMsgType(msg);
+  if (msgType === 'text') return true;
+  if (msgType === 'post') {
+    const hasResources = Array.isArray(msg?.resources) && msg.resources.length > 0;
+    const hasMediaTag = /\[(image|file|video|audio|media)\]/i.test(String(rawText || ''));
+    return !hasResources && !hasMediaTag;
+  }
+  return false;
+}
+
+function formatCaseSourceLabel(caseData, ownerOpenId = '') {
+  const payload = caseData?.payload || {};
+  const trigger = payload.trigger || '';
+
+  if (trigger === 'lookup') {
+    const targetLabel =
+      payload.lookupTarget?.label || payload.lookupQuery?.targetQuery || '未知对象';
+    const timeRange = payload.demand?.time_range_label || payload.timeRangeLabel || '';
+    return timeRange ? `查找：${targetLabel}（${timeRange}）` : `查找：${targetLabel}`;
+  }
+
+  const first = payload.messages?.[0] || {};
+  const firstId = getMsgId(first);
+  const hydratedFirst =
+    (firstId &&
+      Array.isArray(payload.enriched?.rawMessages) &&
+      payload.enriched.rawMessages.find((m) => getMsgId(m) === firstId)) ||
+    {};
+
+  if (trigger === 'flag') {
+    const sender =
+      first.sender?.name ||
+      first.sender_name ||
+      hydratedFirst.sender?.name ||
+      hydratedFirst.sender_name ||
+      getSenderId(first) ||
+      getSenderId(hydratedFirst) ||
+      '未知同事';
+    const rawCandidate =
+      typeof first.create_time === 'string' && first.create_time.trim()
+        ? first.create_time.trim()
+        : typeof hydratedFirst.create_time === 'string'
+          ? hydratedFirst.create_time.trim()
+          : '';
+    const ts = rawCandidate && !/^\d{10,}$/.test(rawCandidate) ? rawCandidate : '';
+    return ts ? `收藏 Flag：${sender}（${ts}）` : `收藏 Flag：${sender}`;
+  }
+
+  const chatType = first.chat_type || hydratedFirst.chat_type || '';
+  const isGroup =
+    chatType === 'group' ||
+    (!chatType &&
+      Boolean(caseData?.source_chat_id) &&
+      Boolean(caseData?.source_sender_open_id) &&
+      Boolean(ownerOpenId) &&
+      caseData.source_sender_open_id !== ownerOpenId);
+
+  if (isGroup) {
+    const sender =
+      first.sender?.name ||
+      first.sender_name ||
+      hydratedFirst.sender?.name ||
+      hydratedFirst.sender_name ||
+      getSenderId(first) ||
+      getSenderId(hydratedFirst) ||
+      '';
+    return sender ? `群聊 @Joey：${sender}` : '群聊 @Joey';
+  }
+
+  return getMsgType(first) === 'merge_forward' ? '私聊合并转发' : '私聊转发';
+}
+
 function extractSentMessageId(res) {
   const candidate =
     res?.data?.data?.message_id ??
@@ -120,16 +205,46 @@ function hasNestedTaskError(errVal) {
 
 function formatAttachmentsSummary(enriched = {}) {
   const parts = [];
+  let hiddenImageCount = 0;
   for (const att of enriched.attachmentPreviews || []) {
-    const label = att?.name || att?.key || att?.type || '附件';
+    const rawName = String(att?.name || att?.key || '').trim();
     const preview = String(att?.previewText || att?.preview || att?.summary || '').trim();
+    const isImage =
+      att?.type === 'image' ||
+      att?.status === 'image' ||
+      /^img_v\d+_/i.test(rawName);
+    if (isImage) {
+      if (preview) {
+        parts.push(`- **图片附件**：${preview.slice(0, 120)}`);
+      } else {
+        hiddenImageCount += 1;
+      }
+      continue;
+    }
+    const label = att?.name || att?.key || att?.type || '附件';
     parts.push(preview ? `- **${label}**：${preview.slice(0, 120)}` : `- **${label}**`);
+  }
+  if (hiddenImageCount > 0) {
+    parts.unshift(`- **图片附件**：共 ${hiddenImageCount} 张（代码分析时将一并读取）`);
   }
   for (const doc of enriched.docExcerpts || []) {
     const label = doc?.title || doc?.url || '飞书文档';
     parts.push(`- **文档**：${label}`);
   }
   return parts.join('\n');
+}
+
+function formatBranchDisplay(branch) {
+  if (!branch) return '';
+  if (branch.hasDivergedPeer) {
+    return branch.source === 'origin'
+      ? `origin/${branch.shortName} [@${branch.shortSha}]`
+      : `${branch.shortName} [本地@${branch.shortSha}]`;
+  }
+  if (branch.source === 'origin') {
+    return `origin/${branch.shortName}`;
+  }
+  return branch.shortName || branch.refShort || branch.ref || '';
 }
 
 function buildInfoCard({ title, subtitle, template = 'blue', tagText, markdown, elements = [] }) {
@@ -184,6 +299,7 @@ export class CopilotOrchestrator {
     eventBus,
     flagPoller = null,
     agyRunner,
+    gitManager = createGitBranchManager(),
     debouncer,
     writeClipboard = writeClipboardWindows,
     createTask = createFeishuTask,
@@ -211,6 +327,7 @@ export class CopilotOrchestrator {
     this.eventBus = eventBus || null;
     this.flagPoller = flagPoller || null;
     this.agyRunner = agyRunner;
+    this.gitManager = gitManager || createGitBranchManager();
     this.writeClipboard = writeClipboard;
     this.createTask = createTask;
     this.resourceDir = resourceDir;
@@ -221,7 +338,9 @@ export class CopilotOrchestrator {
     this._authTimer = null;
     this._lastAuthAlertAt = 0;
     this._handledFlagMsgIds = new Set();
-    this._activeCaseActions = new Set();
+    this._activeCaseActions = new Map();
+    this._pendingSelectRepo = new Map();
+    this._cardPatchQueues = new Map();
     this._inFlightTasks = new Set();
 
     this.debouncer =
@@ -331,6 +450,7 @@ export class CopilotOrchestrator {
               title: '服务重启中断',
               errorMessage: '处理过程中服务发生重启或中断，请点击「重试分析」继续。',
               sourceAppLink: updated.source_app_link || '',
+              sourceLabel: formatCaseSourceLabel(updated, this.config.ownerOpenId),
             })
           ).catch((err) => {
             this.logger.warn?.(
@@ -353,10 +473,20 @@ export class CopilotOrchestrator {
       this.logger.warn?.('[Orchestrator] Startup recovery check failed:', err?.message || err);
     }
 
+    Promise.resolve(
+      this.gitManager?.cleanupOrphanWorktrees?.(this.config.repos || [], { logger: this.logger })
+    ).catch((err) => {
+      this.logger.warn?.('[Orchestrator] cleanupOrphanWorktrees error:', err?.message || err);
+    });
+
     this._bindListeners();
 
     this.eventBus?.start?.();
     this.flagPoller?.start?.();
+
+    if (this.larkCli?.fastPatcher?.isEnabled?.()) {
+      void this.larkCli.fastPatcher.getTenantAccessToken().catch(() => {});
+    }
 
     const intervalMs = this.config.authCheckIntervalMs ?? 21600000;
     if (intervalMs > 0) {
@@ -379,6 +509,7 @@ export class CopilotOrchestrator {
     }
 
     this._unbindListeners();
+    this._pendingSelectRepo.clear();
 
     for (const deb of [this.debouncer, this._flagDebouncer]) {
       if (!deb) continue;
@@ -411,6 +542,20 @@ export class CopilotOrchestrator {
 
     await this.eventBus?.stop?.();
     this.agyRunner?.dispose?.();
+
+    if (this._inFlightTasks.size > 0) {
+      let postDisposeTimer = null;
+      const postDisposeTimeout = new Promise((resolve) => {
+        postDisposeTimer = setTimeout(resolve, 2500);
+        if (typeof postDisposeTimer.unref === 'function') {
+          postDisposeTimer.unref();
+        }
+      });
+      await Promise.race([Promise.allSettled([...this._inFlightTasks]), postDisposeTimeout]);
+      if (postDisposeTimer) clearTimeout(postDisposeTimer);
+    }
+
+    this._cardPatchQueues.clear();
     this.db?.close?.();
   }
 
@@ -448,28 +593,51 @@ export class CopilotOrchestrator {
     };
   }
 
-  async _sendOrPatchCaseCard(caseData, card) {
-    const safeCard = ensureCardWithinSizeLimit(card);
-    const cardMsgId = caseData?.inbox_card_msg_id;
-    if (cardMsgId) {
-      const patchRes = await this.larkCli.patchInteractiveCard({
-        messageId: cardMsgId,
-        card: safeCard,
-      });
-      if (patchRes?.ok) {
-        return cardMsgId;
+  _enqueueCaseCardPatch(caseId, taskFn) {
+    if (!caseId) {
+      return taskFn();
+    }
+    const prev = this._cardPatchQueues.get(caseId) || Promise.resolve();
+    const next = prev.catch(() => {}).then(taskFn);
+    const tail = next.finally(() => {
+      if (this._cardPatchQueues.get(caseId) === tail) {
+        this._cardPatchQueues.delete(caseId);
       }
-      this.logger.warn?.(
-        `[Orchestrator] patchInteractiveCard failed for ${cardMsgId}, falling back to send:`,
-        patchRes?.error?.message || patchRes?.stderr || 'unknown error'
-      );
-    }
+    });
+    this._cardPatchQueues.set(caseId, tail);
+    return next;
+  }
 
-    const sent = await this._sendCardToOwner(safeCard);
-    if (sent.messageId && caseData?.case_id) {
-      this.db.updateCase(caseData.case_id, { inbox_card_msg_id: sent.messageId });
-    }
-    return sent.messageId;
+  async _sendOrPatchCaseCard(caseData, card, { allowTerminal = false } = {}) {
+    const caseId = caseData?.case_id;
+    return this._enqueueCaseCardPatch(caseId, async () => {
+      const latest = caseId ? this.db.getCase(caseId) : null;
+      if (!allowTerminal && latest?.state === CASE_STATES.IGNORED) {
+        return latest.inbox_card_msg_id || null;
+      }
+
+      const safeCard = ensureCardWithinSizeLimit(card);
+      const cardMsgId = latest?.inbox_card_msg_id || caseData?.inbox_card_msg_id;
+      if (cardMsgId) {
+        const patchRes = await this.larkCli.patchInteractiveCard({
+          messageId: cardMsgId,
+          card: safeCard,
+        });
+        if (patchRes?.ok) {
+          return cardMsgId;
+        }
+        this.logger.warn?.(
+          `[Orchestrator] patchInteractiveCard failed for ${cardMsgId}, falling back to send:`,
+          patchRes?.error?.message || patchRes?.stderr || 'unknown error'
+        );
+      }
+
+      const sent = await this._sendCardToOwner(safeCard);
+      if (sent.messageId && caseId) {
+        this.db.updateCase(caseId, { inbox_card_msg_id: sent.messageId });
+      }
+      return sent.messageId;
+    });
   }
 
   async _sendPlainTextToOwner(text, idempotencyKey) {
@@ -557,7 +725,7 @@ export class CopilotOrchestrator {
     // 3. Handle DM Slash Commands immediately without debouncing or agy
     if (
       chatType === 'p2p' &&
-      msgType === 'text' &&
+      isPlainTextOrPostWithoutMedia(msg, rawText) &&
       /^\/(status|repos|auth|help)(?:\s|$)/i.test(rawText)
     ) {
       const cmd = rawText.split(/\s+/)[0].toLowerCase();
@@ -568,7 +736,7 @@ export class CopilotOrchestrator {
     // 4. DM Lookup Trigger (colleague / group short-text search)
     if (
       chatType === 'p2p' &&
-      msgType === 'text' &&
+      isPlainTextOrPostWithoutMedia(msg, rawText) &&
       typeof this.larkCli?.searchUsers === 'function'
     ) {
       const parsed = parseLookupQuery(rawText);
@@ -743,6 +911,7 @@ export class CopilotOrchestrator {
         title: '正在查找会话对象',
         stageText: `⏳ 正在搜索「${parsed?.targetQuery || ''}」的近期会话...`,
         caseId,
+        sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
       });
       const cardMsgId = await this._sendOrPatchCaseCard(caseData, progressCard);
       if (cardMsgId && cardMsgId !== caseData.inbox_card_msg_id) {
@@ -751,8 +920,11 @@ export class CopilotOrchestrator {
 
       return await this._resolveAndRunLookup(caseData, parsed);
     } catch (err) {
-      this.logger.error?.(`[Orchestrator] Lookup case ${caseId} failed:`, err?.message || err);
       const latest = this.db.getCase(caseId) || caseData;
+      if (err?.isCancelled || latest.state === CASE_STATES.IGNORED) {
+        return latest;
+      }
+      this.logger.error?.(`[Orchestrator] Lookup case ${caseId} failed:`, err?.message || err);
       this.db.updateCase(caseId, { state: CASE_STATES.ERROR });
       this.db.appendAudit(caseId, 'lookup_error', err?.message || String(err));
       await this._sendOrPatchCaseCard(
@@ -762,6 +934,7 @@ export class CopilotOrchestrator {
           title: '查找会话处理失败',
           errorMessage: err?.message || String(err),
           sourceAppLink: latest.source_app_link || '',
+          sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
         })
       );
       return this.db.getCase(caseId);
@@ -787,6 +960,7 @@ export class CopilotOrchestrator {
           caseId,
           title: '查找会话对象失败',
           errorMessage: errMsg,
+          sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
         })
       );
       return this.db.getCase(caseId);
@@ -800,7 +974,9 @@ export class CopilotOrchestrator {
         buildCompletedCard({
           title: '未找到匹配的会话对象',
           detailMarkdown: `未能找到与「${parsed?.targetQuery || ''}」匹配的同事或群聊，请确认姓名或群名称后重试。`,
-        })
+          sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
+        }),
+        { allowTerminal: true }
       );
       return this.db.getCase(caseId);
     }
@@ -817,7 +993,9 @@ export class CopilotOrchestrator {
         buildCompletedCard({
           title: '暂无私聊会话记录',
           detailMarkdown: `已匹配到同事 **${label}**，但当前没有历史私聊会话，无法拉取聊天记录（如需查群请使用 \`群:${parsed?.targetQuery || ''}\`）。`,
-        })
+          sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
+        }),
+        { allowTerminal: true }
       );
       return this.db.getCase(caseId);
     }
@@ -959,7 +1137,9 @@ export class CopilotOrchestrator {
             chatType: target?.kind === 'p2p' ? 'p2p' : 'group',
             senderOpenId: target?.userId,
           }),
-        })
+          sourceLabel: formatCaseSourceLabel(updated, this.config.ownerOpenId),
+        }),
+        { allowTerminal: true }
       );
       return this.db.getCase(caseId);
     }
@@ -976,7 +1156,9 @@ export class CopilotOrchestrator {
           : Math.min(allTimeline.length, targetMaxMessages);
       activeSlice = allTimeline.slice(0, sliceCount);
 
-      const formatted = formatTimelineForPrompt(activeSlice, this.config.ownerOpenId);
+      const formatted = formatTimelineForPrompt(activeSlice, this.config.ownerOpenId, {
+        sourceOrder: 'desc',
+      });
       timeRangeLabel = formatted.timeRangeLabel;
 
       const rawFocus = String(payload.lookupQuery?.focusHint || '').trim();
@@ -994,7 +1176,10 @@ export class CopilotOrchestrator {
         focusHint: demandFocusHint,
       });
 
-      const demandRes = await this.agyRunner.extractDemandWindow(prompt);
+      const demandRes = await this.agyRunner.extractDemandWindow(prompt, { cancelKey: caseId });
+      if (this.db.getCase(caseId)?.state === CASE_STATES.IGNORED) {
+        return this.db.getCase(caseId);
+      }
       demand = demandRes?.structured ?? demandRes;
       if (!demand || !demand.decision) {
         throw new Error('agy extractDemandWindow returned invalid structured output without decision');
@@ -1015,12 +1200,14 @@ export class CopilotOrchestrator {
         chatType: target?.kind === 'p2p' ? 'p2p' : 'group',
         senderOpenId: target?.userId,
       });
+      const effectiveTimeRange = demand.time_range_label || timeRangeLabel || '';
       const updated = this.db.updateCase(caseId, {
         state: CASE_STATES.IGNORED,
         source_app_link: sourceAppLink,
         payload: {
           ...payload,
           demand,
+          timeRangeLabel: effectiveTimeRange,
           lookupTarget: target,
           lookupTimeline: allTimeline,
           lookupPageToken: pageToken,
@@ -1039,7 +1226,11 @@ export class CopilotOrchestrator {
             demand.demand_summary ||
             '近期聊天记录中未发现待处理的有效问题或需求。',
           sourceAppLink,
-        })
+          sourceLabel: formatCaseSourceLabel(updated, this.config.ownerOpenId),
+          tagText: '无需处理',
+          template: 'wathet',
+        }),
+        { allowTerminal: true }
       );
       return this.db.getCase(caseId);
     }
@@ -1047,7 +1238,8 @@ export class CopilotOrchestrator {
     const selectedMessages = selectWindowMessages(
       activeSlice,
       demand.start_message_id,
-      demand.end_message_id
+      demand.end_message_id,
+      { sourceOrder: 'desc' }
     );
     const enriched = await materializeSelectedWindow({
       selectedMessages,
@@ -1057,13 +1249,16 @@ export class CopilotOrchestrator {
       resourceDir: this.resourceDir,
       maxAttachmentBytes,
     });
+    if (this.db.getCase(caseId)?.state === CASE_STATES.IGNORED) {
+      return this.db.getCase(caseId);
+    }
 
-    const attachmentsSummary = formatAttachmentsSummary(enriched);
     const recIds = Array.isArray(demand.recommended_repo_ids) ? demand.recommended_repo_ids : [];
     const repoById = new Map(repos.map((r) => [r.id, r]));
     const recRepos = recIds.map((id) => repoById.get(id)).filter(Boolean);
     const recommendedRepo = recRepos[0] || null;
     const alternativeRepos = recRepos.slice(1);
+    const branchHints = Array.isArray(demand.branch_hints) ? demand.branch_hints : [];
     const sourceAppLink = enriched.sourceAppLink || caseData.source_app_link || '';
     const effectiveTimeRange = demand.time_range_label || timeRangeLabel || '';
     const canLoadMore = hasMore && !reachedLookbackCap;
@@ -1085,6 +1280,7 @@ export class CopilotOrchestrator {
         ...payload,
         enriched,
         demand,
+        timeRangeLabel: effectiveTimeRange,
         lookupTarget: target,
         lookupTimeline: allTimeline,
         lookupPageToken: pageToken,
@@ -1092,6 +1288,11 @@ export class CopilotOrchestrator {
         lookupFetchedPages: fetchedPages,
         extraMessagesCount,
         recommendedRepoId: recommendedRepo?.id || '',
+        selectedRepoId: recommendedRepo?.id || '',
+        alternativeRepoIds: alternativeRepos.map((r) => r.id),
+        recommendationReason: demand.recommendation_reason || '',
+        branchHints,
+        lookupCanLoadMore: canLoadMore,
       },
     });
     this.db.appendAudit(caseId, 'demand_window_extracted', {
@@ -1130,27 +1331,143 @@ export class CopilotOrchestrator {
 
     // READY_CODE_QA or NEED_MORE_HISTORY cap fallback -> PENDING_APPROVAL
     caseData = this.db.updateCase(caseId, { state: CASE_STATES.PENDING_APPROVAL });
+    return await this._renderPlatformBranchApprovalCard(caseData, {
+      selectedRepoId: recommendedRepo?.id || '',
+    });
+  }
+
+  async _renderPlatformBranchApprovalCard(
+    caseData,
+    {
+      selectedRepoId,
+      branchNotice = '',
+      customBranchOptions = null,
+      branchInputDefault = '',
+      autoSelectOverride = undefined,
+    } = {}
+  ) {
+    const repos = this._reloadReposSafe();
+    const payload = caseData.payload || {};
+    const enriched = payload.enriched || {};
+    const demand = payload.demand || {};
+    const triage = caseData.triage || {};
+    const repoById = new Map(repos.map((r) => [r.id, r]));
+
+    const recommendedRepoId = payload.recommendedRepoId || '';
+    const recommendedRepo = repoById.get(recommendedRepoId) || null;
+    const altIds = Array.isArray(payload.alternativeRepoIds)
+      ? payload.alternativeRepoIds
+      : Array.isArray(demand.recommended_repo_ids)
+        ? demand.recommended_repo_ids.slice(1)
+        : Array.isArray(triage.recommended_repo_ids)
+          ? triage.recommended_repo_ids.slice(1)
+          : [];
+    const alternativeRepos = altIds
+      .map((id) => repoById.get(id))
+      .filter((r) => r && r.id !== recommendedRepoId);
+
+    const effectiveSelectedId =
+      selectedRepoId !== undefined
+        ? selectedRepoId
+        : payload.selectedRepoId !== undefined
+          ? payload.selectedRepoId
+          : recommendedRepoId;
+    const selectedRepo = effectiveSelectedId ? repoById.get(effectiveSelectedId) || null : null;
+
+    const branchHints = Array.isArray(payload.branchHints) ? payload.branchHints : [];
+    const contextText = enriched.combinedText || '';
+    let branchOptions = [];
+    let selectedBranchRef = '';
+    let effectiveNotice = branchNotice || '';
+
+    if (selectedRepo) {
+      try {
+        const branches = await this.gitManager.listRepoBranches(selectedRepo.path);
+        const checkedOutCount = Array.isArray(branches)
+          ? branches.filter((b) => b.isCheckedOut).length
+          : 0;
+        const defaultLimit = Math.min(20, Math.max(6, checkedOutCount + 3));
+        const ranked = this.gitManager.rankBranchCandidates(branches, {
+          branchHints,
+          contextText,
+          limit: defaultLimit,
+        });
+        branchOptions = Array.isArray(customBranchOptions) ? customBranchOptions : ranked.options;
+        selectedBranchRef =
+          autoSelectOverride !== undefined
+            ? autoSelectOverride
+            : Array.isArray(customBranchOptions)
+              ? ''
+              : ranked.autoSelectedRef;
+      } catch (err) {
+        const warnMsg = `⚠️ 读取平台 ${selectedRepo.label || selectedRepo.id} 分支失败：${
+          err?.message || err
+        }（可在下方切换其他平台或手动重试）`;
+        effectiveNotice = effectiveNotice ? `${effectiveNotice}\n${warnMsg}` : warnMsg;
+      }
+    }
+
+    if (this.db.getCase(caseData.case_id)?.state === CASE_STATES.IGNORED) {
+      return this.db.getCase(caseData.case_id);
+    }
+
+    caseData = this.db.updateCase(caseData.case_id, {
+      payload: {
+        ...payload,
+        selectedRepoId: selectedRepo?.id || '',
+        selectedBranchRef,
+      },
+    });
+
+    const isLookup = payload.trigger === 'lookup';
+    const targetLabel = isLookup ? payload.lookupTarget?.label || payload.lookupTarget?.chatId || '' : '';
+    const targetKind = isLookup ? payload.lookupTarget?.kind || 'p2p' : '';
+    const problemSummary =
+      demand.problem_summary || triage.summary || enriched.combinedText?.slice(0, 300) || '';
+    const demandSummary = demand.demand_summary || triage.summary || '';
+    const recommendationReason =
+      demand.recommendation_reason || triage.recommendation_reason || payload.recommendationReason || '';
+    const attachmentsSummary = formatAttachmentsSummary(enriched);
+    const sourceAppLink = caseData.source_app_link || enriched.sourceAppLink || '';
+    const canLoadMore = isLookup && Boolean(payload.lookupCanLoadMore) && Boolean(payload.lookupTarget);
+
     await this._sendOrPatchCaseCard(
       caseData,
       buildDemandApprovalCard({
-        caseId,
-        targetLabel: target?.label || target?.chatId || '',
-        targetKind: target?.kind || 'p2p',
-        timeRangeLabel: effectiveTimeRange,
-        messageCount: selectedMessages.length,
-        problemSummary: demand.problem_summary || '',
-        demandSummary: demand.demand_summary || '',
+        caseId: caseData.case_id,
+        targetLabel,
+        targetKind,
+        timeRangeLabel: payload.timeRangeLabel || demand.time_range_label || '',
+        messageCount: Array.isArray(enriched.rawMessages)
+          ? enriched.rawMessages.length
+          : (payload.messages?.length ?? 0),
+        problemSummary,
+        demandSummary,
+        sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
         attachmentsSummary,
         warnings: enriched.warnings || [],
         recommendedRepo,
+        selectedRepo,
         alternativeRepos,
-        recommendationReason: demand.recommendation_reason || '',
+        recommendationReason,
         allRepos: repos,
+        branchOptions,
+        selectedBranchRef,
+        branchNotice: effectiveNotice,
+        branchInputDefault,
         sourceAppLink,
         canLoadMore,
       })
     );
-    return this.db.getCase(caseId);
+
+    if (typeof this.gitManager?.prewarmRepoBranches === 'function') {
+      const otherRepos = repos.filter((r) => r.id !== selectedRepo?.id);
+      if (otherRepos.length > 0) {
+        void Promise.resolve(this.gitManager.prewarmRepoBranches(otherRepos)).catch(() => {});
+      }
+    }
+
+    return this.db.getCase(caseData.case_id);
   }
 
   _isFlagMarkedUnprocessed(messageId) {
@@ -1293,6 +1610,7 @@ export class CopilotOrchestrator {
         title: '正在处理新消息',
         stageText: '⏳ 正在拉取消息上下文、附件与关联飞书文档...',
         caseId,
+        sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
       });
 
       const cardMsgId = await this._sendOrPatchCaseCard(caseData, progressCard);
@@ -1307,6 +1625,10 @@ export class CopilotOrchestrator {
         resourceDir: this.resourceDir,
         maxAttachmentBytes: this.config.lookup?.maxAttachmentBytes ?? 15728640,
       });
+
+      if (this.db.getCase(caseId)?.state === CASE_STATES.IGNORED) {
+        return this.db.getCase(caseId);
+      }
 
       if (Array.isArray(enriched?.backfilledMessageIds)) {
         for (const bfId of enriched.backfilledMessageIds) {
@@ -1327,8 +1649,11 @@ export class CopilotOrchestrator {
 
       return await this._triageAndRoute(caseData);
     } catch (err) {
-      this.logger.error?.(`[Orchestrator] Case ${caseId} flush failed:`, err?.message || err);
       const latest = this.db.getCase(caseId) || caseData;
+      if (err?.isCancelled || latest.state === CASE_STATES.IGNORED) {
+        return latest;
+      }
+      this.logger.error?.(`[Orchestrator] Case ${caseId} flush failed:`, err?.message || err);
       this.db.updateCase(caseId, { state: CASE_STATES.ERROR });
       this.db.appendAudit(caseId, 'error', err?.message || String(err));
       await this._sendOrPatchCaseCard(
@@ -1338,6 +1663,7 @@ export class CopilotOrchestrator {
           title: '消息处理失败',
           errorMessage: err?.message || String(err),
           sourceAppLink: latest.source_app_link || '',
+          sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
         })
       );
       return this.db.getCase(caseId);
@@ -1350,17 +1676,25 @@ export class CopilotOrchestrator {
     const enriched = payload.enriched || {};
     const sourceAppLink = caseData.source_app_link || enriched.sourceAppLink || '';
 
+    if (this.db.getCase(caseId)?.state === CASE_STATES.IGNORED) {
+      return this.db.getCase(caseId);
+    }
     caseData = this.db.updateCase(caseId, { state: CASE_STATES.TRIAGING });
+    const repos = this._reloadReposSafe();
 
     const triagePrompt = buildTriagePrompt({
       combinedText: enriched.combinedText || '',
       attachments: enriched.attachments || [],
       attachmentPreviews: enriched.attachmentPreviews || [],
       docExcerpts: enriched.docExcerpts || [],
+      repos,
       ownerNotes: payload.ownerNotes || '',
     });
 
-    const triageResult = await this.agyRunner.triage(triagePrompt);
+    const triageResult = await this.agyRunner.triage(triagePrompt, { cancelKey: caseId });
+    if (this.db.getCase(caseId)?.state === CASE_STATES.IGNORED) {
+      return this.db.getCase(caseId);
+    }
     const triage = triageResult?.structured ?? triageResult;
     if (!triage || !triage.intent) {
       throw new Error('agy triage returned invalid structured output without intent');
@@ -1394,7 +1728,9 @@ export class CopilotOrchestrator {
             title: '已自动忽略',
             detailMarkdown: triage.summary || '识别为闲聊或简单确认消息，无需处理。',
             sourceAppLink,
-          })
+            sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
+          }),
+          { allowTerminal: true }
         );
         break;
       }
@@ -1428,18 +1764,27 @@ export class CopilotOrchestrator {
       }
 
       case INTENTS.READY_CODE_QA: {
-        const repos = this._reloadReposSafe();
-        caseData = this.db.updateCase(caseId, { state: CASE_STATES.PENDING_REPO_SELECT });
-        await this._sendOrPatchCaseCard(
-          caseData,
-          buildRepoPickerCard({
-            caseId,
-            summary: triage.summary,
-            repos,
-            recommendedRepoId: payload.recommendedRepoId || '',
-            sourceAppLink,
-          })
-        );
+        const repoById = new Map(repos.map((r) => [r.id, r]));
+        const recIds = Array.isArray(triage.recommended_repo_ids)
+          ? triage.recommended_repo_ids.filter((id) => repoById.has(id))
+          : [];
+        const recommendedRepoId = recIds[0] || payload.recommendedRepoId || '';
+        const branchHints = Array.isArray(triage.branch_hints) ? triage.branch_hints : [];
+
+        caseData = this.db.updateCase(caseId, {
+          state: CASE_STATES.PENDING_APPROVAL,
+          payload: {
+            ...payload,
+            recommendedRepoId,
+            selectedRepoId: recommendedRepoId,
+            alternativeRepoIds: recIds.slice(1),
+            recommendationReason: triage.recommendation_reason || '',
+            branchHints,
+          },
+        });
+        await this._renderPlatformBranchApprovalCard(caseData, {
+          selectedRepoId: recommendedRepoId,
+        });
         break;
       }
 
@@ -1474,7 +1819,128 @@ export class CopilotOrchestrator {
     return null;
   }
 
-  async _analyzeCaseRepo(caseData, targetRepoId, nextOwnerNotes, allowedFromStates) {
+  async _resolveApprovalRepoAndBranch(caseData, { actionValue = {}, formValues = {} } = {}) {
+    const caseId = caseData.case_id;
+    const payload = caseData.payload || {};
+    const branchSelect = String(formValues.branch_select ?? '').trim();
+    const branchInput = String(formValues.branch_input ?? '').trim();
+    const guidance = String(formValues.extra_guidance ?? '').trim();
+    const nextNotes = [payload.ownerNotes, guidance].filter(Boolean).join('\n');
+
+    let workingCase = caseData;
+    if (guidance || workingCase.state !== CASE_STATES.PENDING_APPROVAL) {
+      workingCase = this.db.updateCase(caseId, {
+        state: CASE_STATES.PENDING_APPROVAL,
+        payload: {
+          ...payload,
+          ...(guidance ? { ownerNotes: nextNotes } : {}),
+        },
+      });
+    }
+
+    const targetRepoId =
+      payload.selectedRepoId ||
+      payload.recommendedRepoId ||
+      actionValue.repoId ||
+      caseData.repo_id ||
+      '';
+    const repos = this._reloadReposSafe();
+    const repo = repos.find((r) => r.id === targetRepoId);
+
+    if (!repo) {
+      await this._renderPlatformBranchApprovalCard(workingCase, {
+        selectedRepoId: '',
+        branchNotice: '⚠️ 请先点击上方目标平台后再开始分析。',
+      });
+      return { ok: false, workingCase };
+    }
+
+    let branches = await this.gitManager.listRepoBranches(repo.path);
+    let targetBranch = null;
+
+    if (branchInput) {
+      let resolved = this.gitManager.resolveManualBranchInput(branches, branchInput);
+      if (resolved.status === 'not_found') {
+        branches = await this.gitManager.listRepoBranches(repo.path, { bypassCache: true });
+        resolved = this.gitManager.resolveManualBranchInput(branches, branchInput);
+      }
+      if (resolved.status === 'exact' || resolved.status === 'unique') {
+        targetBranch = resolved.branch;
+      } else if (resolved.status === 'ambiguous') {
+        const customOptions = resolved.matches.map((b) => ({
+          value: b.ref,
+          text: formatBranchOptionLabel(b, { matchedHint: true }),
+          branch: b,
+        }));
+        await this._renderPlatformBranchApprovalCard(workingCase, {
+          selectedRepoId: repo.id,
+          customBranchOptions: customOptions,
+          autoSelectOverride: '',
+          branchInputDefault: '',
+          branchNotice: `⚠️ 关键词 \`${branchInput}\` 命中 ${resolved.totalMatches} 个分支，请从下方缩小后的下拉列表中选择（或继续输入更精确的分支名）。`,
+        });
+        return { ok: false, workingCase };
+      } else {
+        const branchNotice =
+          resolved.status === 'invalid'
+            ? `⚠️ 分支输入格式不合法（${resolved.reason}），请重新输入。`
+            : `⚠️ 本地及缓存的 \`origin/*\` 中未找到与 \`${branchInput}\` 匹配的分支（未执行网络 fetch），请核对名称或从下拉列表选择。`;
+        await this._renderPlatformBranchApprovalCard(workingCase, {
+          selectedRepoId: repo.id,
+          autoSelectOverride: '',
+          branchInputDefault: branchInput,
+          branchNotice,
+        });
+        return { ok: false, workingCase };
+      }
+    } else if (branchSelect) {
+      const findBranchBySelect = (list) =>
+        list.find(
+          (b) =>
+            b.ref === branchSelect ||
+            b.refShort === branchSelect ||
+            b.shortName === branchSelect
+        );
+      let matched = findBranchBySelect(branches);
+      if (!matched) {
+        branches = await this.gitManager.listRepoBranches(repo.path, { bypassCache: true });
+        matched = findBranchBySelect(branches);
+      }
+      if (!matched) {
+        await this._renderPlatformBranchApprovalCard(workingCase, {
+          selectedRepoId: repo.id,
+          autoSelectOverride: '',
+          branchNotice: '⚠️ 所选分支已不在当前仓库中，请重新选择。',
+        });
+        return { ok: false, workingCase };
+      }
+      targetBranch = matched;
+    } else {
+      await this._renderPlatformBranchApprovalCard(workingCase, {
+        selectedRepoId: repo.id,
+        autoSelectOverride: '',
+        branchNotice: '⚠️ 请先从下拉框选择目标分支，或在输入框填写分支名/关键词后再开始分析。',
+      });
+      return { ok: false, workingCase };
+    }
+
+    return {
+      ok: true,
+      workingCase,
+      repo,
+      targetBranch,
+      nextNotes,
+      guidance,
+    };
+  }
+
+  async _analyzeCaseRepo(
+    caseData,
+    targetRepoId,
+    nextOwnerNotes,
+    allowedFromStates,
+    { branch = null } = {}
+  ) {
     const caseId = caseData.case_id;
     const payload = caseData.payload || {};
     const enriched = payload.enriched || {};
@@ -1494,6 +1960,7 @@ export class CopilotOrchestrator {
           title: '未找到目标仓库',
           errorMessage: `仓库 \`${targetRepoId || ''}\` 未在 config/repos.json 中找到。`,
           sourceAppLink,
+          sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
         })
       );
       return this.db.getCase(caseId);
@@ -1501,16 +1968,52 @@ export class CopilotOrchestrator {
 
     const effectiveNotes =
       nextOwnerNotes !== undefined ? nextOwnerNotes : payload.ownerNotes || '';
+
+    if (!branch?.ref) {
+      const { ok, caseData: pending } = this.db.transitionCase(caseId, allowedFromStates, {
+        state: CASE_STATES.PENDING_APPROVAL,
+        repo_id: repo.id,
+        payload: {
+          ...payload,
+          selectedRepoId: repo.id,
+          ...(nextOwnerNotes !== undefined ? { ownerNotes: effectiveNotes } : {}),
+        },
+      });
+      if (!ok) {
+        this.logger.info?.(
+          `[Orchestrator] Ignored missing-branch transition for case ${caseId} from state ${caseData.state}`
+        );
+        return this.db.getCase(caseId);
+      }
+      return await this._renderPlatformBranchApprovalCard(pending, {
+        selectedRepoId: repo.id,
+        branchNotice: '⚠️ 尚未指定目标分支，请先选择或输入分支。',
+      });
+    }
+
+    const branchDisplay = formatBranchDisplay(branch);
+    const selectedBranchSnapshot = {
+      ref: branch.ref,
+      shortName: branch.shortName || '',
+      refShort: branch.refShort || '',
+      shortSha: branch.shortSha || '',
+      fullSha: branch.fullSha || '',
+      source: branch.source || '',
+      hasDivergedPeer: Boolean(branch.hasDivergedPeer),
+      displayName: branchDisplay,
+    };
+
     const transitionPatch = {
       state: CASE_STATES.ANALYZING_CODE,
       repo_id: repo.id,
-    };
-    if (nextOwnerNotes !== undefined) {
-      transitionPatch.payload = {
+      payload: {
         ...payload,
-        ownerNotes: effectiveNotes,
-      };
-    }
+        selectedRepoId: repo.id,
+        selectedBranchRef: branch.ref,
+        selectedBranch: selectedBranchSnapshot,
+        ...(nextOwnerNotes !== undefined ? { ownerNotes: effectiveNotes } : {}),
+      },
+    };
 
     const { ok, caseData: current } = this.db.transitionCase(
       caseId,
@@ -1524,13 +2027,54 @@ export class CopilotOrchestrator {
       return this.db.getCase(caseId);
     }
 
+    let headSha = '';
+    try {
+      const headRes =
+        typeof this.gitManager?.getHeadCommitSha === 'function'
+          ? await this.gitManager.getHeadCommitSha(repo.path)
+          : repo.path && fs.existsSync(repo.path)
+            ? await getHeadCommitSha(repo.path)
+            : { ok: false, commitSha: '' };
+      if (headRes?.ok && /^[0-9a-f]{40}$/i.test(String(headRes.commitSha || '').trim())) {
+        headSha = String(headRes.commitSha).trim().toLowerCase();
+      }
+    } catch {
+      headSha = '';
+    }
+
+    const branchFullSha =
+      typeof branch.fullSha === 'string' && /^[0-9a-f]{40}$/i.test(branch.fullSha.trim())
+        ? branch.fullSha.trim().toLowerCase()
+        : '';
+    const branchShortSha =
+      typeof branch.shortSha === 'string' && /^[0-9a-f]{4,}$/i.test(branch.shortSha.trim())
+        ? branch.shortSha.trim().toLowerCase()
+        : '';
+    let sameBranch = false;
+    if (headSha) {
+      if (branchFullSha) {
+        sameBranch = headSha === branchFullSha;
+      } else if (branchShortSha) {
+        sameBranch = headSha.startsWith(branchShortSha);
+      }
+    }
+
+    if (this.db.getCase(caseId)?.state === CASE_STATES.IGNORED) {
+      return this.db.getCase(caseId);
+    }
+
     const repoLabel = repo.label || repo.id;
+    const initialStageText = sameBranch
+      ? `⏳ 正在当前工作区（${branchDisplay}）启用 CodeGraph/Evo 只读分析 ${repoLabel}...`
+      : `⏳ 正在创建分支快照并只读分析 ${repoLabel}（${branchDisplay}）...`;
+
     await this._sendOrPatchCaseCard(
       current,
       buildProgressCard({
         title: '正在分析代码',
-        stageText: `⏳ 正在只读分析仓库 ${repoLabel}...`,
+        stageText: initialStageText,
         caseId,
+        sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
       })
     );
 
@@ -1542,52 +2086,219 @@ export class CopilotOrchestrator {
         ? ''
         : rawFocusHint;
 
-    const prompt = buildCodeQaPrompt({
-      combinedText: enriched.combinedText || '',
-      attachments: enriched.attachments || [],
-      attachmentPreviews: enriched.attachmentPreviews || [],
-      docExcerpts: enriched.docExcerpts || [],
-      repo,
-      ownerNotes: effectiveNotes,
-      focusHint: safeFocusHint,
-    });
+    const attachmentsList = Array.isArray(enriched.attachments) ? enriched.attachments : [];
+    const hasLocalAttachments =
+      Boolean(this.resourceDir) &&
+      attachmentsList.some((a) => {
+        const p = typeof a === 'string' ? a : a?.local_path || a?.localPath || a?.path || '';
+        return typeof p === 'string' && p.trim() !== '';
+      });
+    const extraAddDirs = hasLocalAttachments ? [this.resourceDir] : [];
 
-    const analysisRes = await this.agyRunner.analyzeCode({
-      repoPath: repo.path,
-      prompt,
-      conversationId: current.agy_conversation_id || undefined,
-    });
+    let lastProgressPatchAt = 0;
+    let lastProgressStage = '';
+    let progressPatchInFlight = false;
+    let progressPatchPromise = Promise.resolve();
 
-    const analysis = analysisRes?.structured ?? analysisRes;
-    const nextConversationId = analysisRes?.conversationId ?? current.agy_conversation_id ?? null;
+    const onProgress = ({ stage, toolName, target, stepCount = 0, elapsedMs = 0 } = {}) => {
+      if (progressPatchInFlight) {
+        return;
+      }
+      const now = Date.now();
+      const normalizedStage = String(stage || toolName || 'analyzing').trim();
+      if (normalizedStage === lastProgressStage && now - lastProgressPatchAt < 12000) {
+        return;
+      }
+      const latest = this.db.getCase(caseId);
+      if (!latest || latest.state !== CASE_STATES.ANALYZING_CODE) {
+        return;
+      }
 
-    const updated = this.db.updateCase(caseId, {
-      state: CASE_STATES.PENDING_REPLY_REVIEW,
-      repo_id: repo.id,
-      agy_conversation_id: nextConversationId,
-      analysis_json: analysis,
-    });
-    this.db.appendAudit(caseId, 'code_qa_completed', { repoId: repo.id });
+      const rawTarget = typeof target === 'string' ? target.trim() : '';
+      const targetText = rawTarget
+        ? (path.basename(rawTarget) || rawTarget).slice(0, 60)
+        : '';
+      const stepLabel = [toolName || stage || '正在排查代码', targetText].filter(Boolean).join(': ');
+      const elapsedSec = Math.max(0, Math.round((Number(elapsedMs) || 0) / 1000));
+      const steps = Number.isFinite(Number(stepCount)) ? Number(stepCount) : 0;
+      const stageText = `⏳ [${repoLabel} · ${branchDisplay}] ${stepLabel}（已执行 ${steps} 步 · ${elapsedSec}s）`;
 
-    await this._sendOrPatchCaseCard(
-      updated,
-      buildReplyReviewCard({
+      lastProgressPatchAt = now;
+      lastProgressStage = normalizedStage;
+      progressPatchInFlight = true;
+      progressPatchPromise = this._sendOrPatchCaseCard(
+        latest,
+        buildProgressCard({
+          title: '正在快速排查代码',
+          stageText,
+          caseId,
+          sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
+        })
+      )
+        .catch(() => {})
+        .finally(() => {
+          progressPatchInFlight = false;
+        });
+    };
+
+    let snapshot = null;
+    try {
+      let analyzeTargetDir = '';
+      let effectiveShortSha = '';
+      let commitSha = '';
+      let repoIndex = '';
+      let projectPath = '';
+
+      if (sameBranch) {
+        const projectSubdir = resolveRepoProjectSubdir(repo.path, repo.projectSubdir);
+        projectPath =
+          projectSubdir === '.'
+            ? path.resolve(repo.path)
+            : path.resolve(repo.path, projectSubdir);
+        analyzeTargetDir = projectPath;
+        effectiveShortSha = branch.shortSha || headSha.slice(0, 7);
+        commitSha = branchFullSha || headSha;
+        repoIndex = '';
+      } else {
+        snapshot = await this.gitManager.createDetachedWorktree({
+          repoPath: repo.path,
+          repoId: repo.id,
+          caseId,
+          branchRef: branch.ref,
+        });
+        analyzeTargetDir = snapshot.worktreePath;
+        effectiveShortSha = snapshot.shortSha || branch.shortSha || '';
+        commitSha = snapshot.commitSha || '';
+        repoIndex = await buildRepoReadOnlyIndex({
+          worktreePath: snapshot.worktreePath,
+          queryText: [
+            caseData.triage?.problem_summary,
+            caseData.triage?.summary,
+            payload.demand?.problem_summary,
+            payload.demand?.demand_summary,
+            enriched.combinedText,
+            effectiveNotes,
+            safeFocusHint,
+          ]
+            .filter(Boolean)
+            .join('\n'),
+        }).catch(() => '');
+      }
+
+      if (this.db.getCase(caseId)?.state === CASE_STATES.IGNORED) {
+        await progressPatchPromise;
+        return this.db.getCase(caseId);
+      }
+
+      const prompt = buildCodeQaPrompt({
+        combinedText: enriched.combinedText || '',
+        attachments: enriched.attachments || [],
+        attachmentPreviews: enriched.attachmentPreviews || [],
+        docExcerpts: enriched.docExcerpts || [],
+        repo: { ...repo, path: analyzeTargetDir },
+        branch: {
+          displayName: branchDisplay,
+          ref: branch.ref,
+          shortSha: effectiveShortSha,
+        },
+        ownerNotes: effectiveNotes,
+        focusHint: safeFocusHint,
+        repoIndex,
+        sameBranchMcp: sameBranch,
+        projectPath,
+        deepHandoffHint: true,
+      });
+
+      const analysisRes = await this.agyRunner.analyzeCode({
+        repoPath: analyzeTargetDir,
+        extraAddDirs,
+        prompt,
+        conversationId: undefined,
+        sameBranchMcp: sameBranch,
+        cancelKey: caseId,
+        onProgress,
+      });
+
+      await progressPatchPromise;
+
+      const latestAfterAnalyze = this.db.getCase(caseId);
+      if (!latestAfterAnalyze || latestAfterAnalyze.state === CASE_STATES.IGNORED) {
+        return latestAfterAnalyze;
+      }
+
+      const analysis = analysisRes?.structured ?? analysisRes;
+      const nextConversationId = analysisRes?.conversationId ?? null;
+
+      const { ok: savedOk, caseData: updated } = this.db.transitionCase(
         caseId,
-        repoLabel,
-        internalAnalysis: String(analysis?.internal_analysis || ''),
-        evidenceFiles: analysis?.evidence_files || [],
-        externalReplyDraft: analysis?.external_reply_draft || '',
-        sourceAppLink,
-        confidence: analysis?.confidence || '',
-        checkedMacros: Array.isArray(analysis?.checked_macros) ? analysis.checked_macros : [],
-        needsMoreInfo: Boolean(analysis?.needs_more_info),
-        followupQuestions: Array.isArray(analysis?.followup_questions)
-          ? analysis.followup_questions
-          : [],
-      })
-    );
+        [CASE_STATES.ANALYZING_CODE],
+        {
+          state: CASE_STATES.PENDING_REPLY_REVIEW,
+          repo_id: repo.id,
+          agy_conversation_id: nextConversationId,
+          analysis_json: analysis,
+          payload: {
+            ...(current.payload || {}),
+            lastAnalyzedCommitSha: commitSha,
+            lastAnalyzedSameBranch: sameBranch,
+          },
+        }
+      );
+      if (!savedOk) {
+        return this.db.getCase(caseId);
+      }
 
-    return updated;
+      this.db.appendAudit(caseId, 'code_qa_completed', {
+        repoId: repo.id,
+        branchRef: branch.ref,
+        commitSha,
+        sameBranch,
+      });
+
+      await this._sendOrPatchCaseCard(
+        updated,
+        buildReplyReviewCard({
+          caseId,
+          repoLabel,
+          branchLabel: branchDisplay,
+          commitSha: effectiveShortSha,
+          internalAnalysis: String(analysis?.internal_analysis || ''),
+          evidenceFiles: analysis?.evidence_files || [],
+          externalReplyDraft: analysis?.external_reply_draft || '',
+          sourceAppLink,
+          confidence: analysis?.confidence || '',
+          checkedMacros: Array.isArray(analysis?.checked_macros) ? analysis.checked_macros : [],
+          needsMoreInfo: Boolean(analysis?.needs_more_info),
+          followupQuestions: Array.isArray(analysis?.followup_questions)
+            ? analysis.followup_questions
+            : [],
+        })
+      );
+
+      return updated;
+    } catch (err) {
+      await progressPatchPromise;
+      const latestOnError = this.db.getCase(caseId);
+      if (err?.isCancelled || latestOnError?.state === CASE_STATES.IGNORED) {
+        return latestOnError;
+      }
+      throw err;
+    } finally {
+      await progressPatchPromise;
+      if (snapshot?.worktreePath) {
+        await this.gitManager
+          .removeDetachedWorktree({
+            repoPath: repo.path,
+            worktreePath: snapshot.worktreePath,
+          })
+          .catch((cleanErr) => {
+            this.logger.warn?.(
+              `[Orchestrator] Failed to remove detached worktree "${snapshot.worktreePath}":`,
+              cleanErr?.message || cleanErr
+            );
+          });
+      }
+    }
   }
 
   handleCardAction(event) {
@@ -1631,13 +2342,54 @@ export class CopilotOrchestrator {
       return caseData;
     }
 
+    if (action === CARD_ACTIONS.IGNORE) {
+      const { ok, caseData: current } = this.db.transitionCase(
+        caseId,
+        NON_TERMINAL_STATES,
+        { state: CASE_STATES.IGNORED }
+      );
+      if (!ok) {
+        return this.db.getCase(caseId);
+      }
+
+      this._pendingSelectRepo.delete(caseId);
+      this.agyRunner?.cancelByKey?.(caseId);
+      this.db.appendAudit(caseId, 'ignored_by_owner');
+
+      const payload = current.payload || {};
+      const enriched = payload.enriched || {};
+      const sourceAppLink = current.source_app_link || enriched.sourceAppLink || '';
+      await this._sendOrPatchCaseCard(
+        current,
+        buildCompletedCard({
+          title: '已忽略',
+          detailMarkdown: '该会话已标记为忽略。',
+          sourceAppLink,
+          sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
+        }),
+        { allowTerminal: true }
+      );
+      return current;
+    }
+
     if (this._activeCaseActions.has(caseId)) {
+      const activeAction = this._activeCaseActions.get(caseId);
+      if (
+        action === CARD_ACTIONS.SELECT_REPO &&
+        activeAction === CARD_ACTIONS.SELECT_REPO
+      ) {
+        this._pendingSelectRepo.set(caseId, event);
+        this.logger.info?.(
+          `[Orchestrator] Coalesced rapid select_repo for case ${caseId} -> ${actionValue.repoId || ''}`
+        );
+        return this.db.getCase(caseId);
+      }
       this.logger.info?.(
         `[Orchestrator] Ignored concurrent card_action ${action} for in-flight case ${caseId}`
       );
       return this.db.getCase(caseId);
     }
-    this._activeCaseActions.add(caseId);
+    this._activeCaseActions.set(caseId, action);
 
     const payload = caseData.payload || {};
     const enriched = payload.enriched || {};
@@ -1670,7 +2422,13 @@ export class CopilotOrchestrator {
             const { ok, caseData: closed } = this.db.transitionCase(
               caseId,
               [CASE_STATES.PENDING_TARGET_PICK],
-              { state: CASE_STATES.IGNORED }
+              {
+                state: CASE_STATES.IGNORED,
+                payload: {
+                  ...payload,
+                  lookupTarget: candidate,
+                },
+              }
             );
             if (!ok) break;
             this.db.appendAudit(caseId, 'lookup_no_p2p', { label: candidate.label || '' });
@@ -1679,7 +2437,9 @@ export class CopilotOrchestrator {
               buildCompletedCard({
                 title: '暂无私聊会话记录',
                 detailMarkdown: `已选择同事 **${candidate.label || candidate.userId}**，但当前没有历史私聊会话，无法拉取聊天记录。`,
-              })
+                sourceLabel: formatCaseSourceLabel(closed, this.config.ownerOpenId),
+              }),
+              { allowTerminal: true }
             );
             break;
           }
@@ -1697,6 +2457,7 @@ export class CopilotOrchestrator {
               title: '正在拉取聊天记录',
               stageText: `⏳ 正在拉取「${candidate.label || candidate.chatId}」近期消息与诉求...`,
               caseId,
+              sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
             })
           );
           await this._runDemandWindowPipeline(current, candidate);
@@ -1722,6 +2483,7 @@ export class CopilotOrchestrator {
               title: '正在加载更多聊天记录',
               stageText: '⏳ 正在往前扩展历史消息窗口并重新提取诉求...',
               caseId,
+              sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
             })
           );
           await this._runDemandWindowPipeline(current, payload.lookupTarget, {
@@ -1731,24 +2493,227 @@ export class CopilotOrchestrator {
         }
 
         case CARD_ACTIONS.APPROVE_RECOMMENDED_REPO: {
-          const guidance = String(formValues.extra_guidance ?? '').trim();
-          const nextNotes = [payload.ownerNotes, guidance].filter(Boolean).join('\n');
-          const targetRepoId =
-            payload.recommendedRepoId || actionValue.repoId || caseData.repo_id || '';
-          await this._analyzeCaseRepo(caseData, targetRepoId, nextNotes, [
-            CASE_STATES.PENDING_APPROVAL,
-          ]);
+          if (
+            caseData.state !== CASE_STATES.PENDING_APPROVAL &&
+            caseData.state !== CASE_STATES.PENDING_REPO_SELECT
+          ) {
+            break;
+          }
+
+          const resolved = await this._resolveApprovalRepoAndBranch(caseData, {
+            actionValue,
+            formValues,
+          });
+          if (!resolved.ok) {
+            break;
+          }
+
+          await this._analyzeCaseRepo(
+            resolved.workingCase,
+            resolved.repo.id,
+            resolved.nextNotes,
+            [CASE_STATES.PENDING_APPROVAL, CASE_STATES.PENDING_REPO_SELECT],
+            { branch: resolved.targetBranch }
+          );
+          break;
+        }
+
+        case CARD_ACTIONS.HANDOFF_DEEP_QA: {
+          if (
+            caseData.state !== CASE_STATES.PENDING_APPROVAL &&
+            caseData.state !== CASE_STATES.PENDING_REPO_SELECT
+          ) {
+            break;
+          }
+
+          const resolved = await this._resolveApprovalRepoAndBranch(caseData, {
+            actionValue,
+            formValues,
+          });
+          if (!resolved.ok || this.db.getCase(caseId)?.state === CASE_STATES.IGNORED) {
+            break;
+          }
+
+          const { workingCase, repo, targetBranch, nextNotes } = resolved;
+          const branchDisplay = formatBranchDisplay(targetBranch);
+          const repoLabel = repo.label || repo.id;
+          const selectedBranchSnapshot = {
+            ref: targetBranch.ref,
+            shortName: targetBranch.shortName || '',
+            refShort: targetBranch.refShort || '',
+            shortSha: targetBranch.shortSha || '',
+            fullSha: targetBranch.fullSha || '',
+            source: targetBranch.source || '',
+            hasDivergedPeer: Boolean(targetBranch.hasDivergedPeer),
+            displayName: branchDisplay,
+          };
+
+          await this._sendOrPatchCaseCard(
+            workingCase,
+            buildProgressCard({
+              title: '正在生成深度排查交接',
+              stageText: '⏳ 正在生成 Antigravity 深度排查上下文...',
+              caseId,
+              sourceLabel: formatCaseSourceLabel(workingCase, this.config.ownerOpenId),
+            })
+          );
+
+          if (this.db.getCase(caseId)?.state === CASE_STATES.IGNORED) {
+            break;
+          }
+
+          const projectSubdir = resolveRepoProjectSubdir(repo.path, repo.projectSubdir);
+          const rawFocusHint = String(workingCase.payload?.lookupQuery?.focusHint || '').trim();
+          const trimmedNotes = String(nextNotes || '').trim();
+          const safeFocusHint =
+            rawFocusHint &&
+            (trimmedNotes === rawFocusHint || trimmedNotes.startsWith(`${rawFocusHint}\n`))
+              ? ''
+              : rawFocusHint;
+
+          const handoffCaseData = {
+            ...workingCase,
+            payload: {
+              ...(workingCase.payload || {}),
+              problem_summary:
+                workingCase.payload?.problem_summary ||
+                workingCase.payload?.demand?.problem_summary ||
+                workingCase.triage?.problem_summary ||
+                workingCase.triage?.summary ||
+                '',
+              demand_summary:
+                workingCase.payload?.demand_summary ||
+                workingCase.payload?.demand?.demand_summary ||
+                workingCase.triage?.demand_summary ||
+                '',
+              combinedText:
+                workingCase.payload?.combinedText ||
+                workingCase.payload?.enriched?.combinedText ||
+                '',
+              attachments:
+                workingCase.payload?.attachments ||
+                workingCase.payload?.enriched?.attachments ||
+                [],
+            },
+          };
+
+          const prompt = buildDeepHandoffPrompt({
+            caseData: handoffCaseData,
+            repo,
+            projectSubdir,
+            branch: targetBranch,
+            ownerNotes: nextNotes,
+            focusHint: safeFocusHint,
+          });
+
+          const handoffOpts = {
+            caseId,
+            prompt,
+            repo,
+            projectSubdir,
+            branch: targetBranch,
+            writeClipboardFn: this.writeClipboard,
+            conversationServiceUrl: this.config.ideHandoff?.conversationServiceUrl,
+            csrfToken: this.config.ideHandoff?.csrfToken,
+          };
+          if (this.config.ideHandoff?.handoffDir) {
+            handoffOpts.handoffDir = this.config.ideHandoff.handoffDir;
+          }
+          const handoffRes = await executeDeepHandoff(handoffOpts);
+
+          if (this.db.getCase(caseId)?.state === CASE_STATES.IGNORED) {
+            break;
+          }
+
+          const { ok: handoffSaved, caseData: completedCase } = this.db.transitionCase(
+            caseId,
+            [CASE_STATES.PENDING_APPROVAL, CASE_STATES.PENDING_REPO_SELECT],
+            {
+              state: CASE_STATES.COMPLETED,
+              repo_id: repo.id,
+              agy_conversation_id: handoffRes.conversationId || null,
+              payload: {
+                ...(workingCase.payload || {}),
+                selectedRepoId: repo.id,
+                selectedBranchRef: targetBranch.ref,
+                selectedBranch: selectedBranchSnapshot,
+                deepHandoff: handoffRes,
+              },
+            }
+          );
+          if (!handoffSaved) {
+            break;
+          }
+
+          this.db.appendAudit(caseId, 'deep_handoff_created', {
+            repoId: repo.id,
+            branchRef: targetBranch.ref,
+            projectSubdir,
+            mode: handoffRes.mode,
+            filePath: handoffRes.filePath,
+            conversationId: handoffRes.conversationId || null,
+          });
+
+          const resolvedProjectPath =
+            projectSubdir === '.'
+              ? path.resolve(repo.path)
+              : path.resolve(repo.path, projectSubdir);
+          const modeLabel =
+            handoffRes.mode === 'conversation_service'
+              ? `Antigravity 会话服务直连（Conversation ID: \`${handoffRes.conversationId || '-'}\`）`
+              : '本地文件 + 剪贴板交接（`clipboard_file`）';
+          const detailLines = [
+            `- **交接模式**：${modeLabel}`,
+            `- **目标平台 / 子目录**：\`${repoLabel}\`（\`${projectSubdir}\`）`,
+            `- **目标分支**：\`${branchDisplay}${targetBranch.shortSha ? ` @ ${targetBranch.shortSha}` : ''}\``,
+            `- **交接文件路径**：\`${handoffRes.filePath}\``,
+            `- **剪贴板状态**：${handoffRes.copiedToClipboard ? '✅ 已复制到剪贴板' : '⚠️ 未复制到剪贴板，请直接读取上方文件'}`,
+            '',
+            '**打开 Antigravity IDE 指引**：',
+            handoffRes.mode === 'conversation_service'
+              ? `已在 Antigravity IDE 创建深度排查会话，可使用 \`agy "${resolvedProjectPath}"\` 或在 IDE 中打开该工作区继续排查。`
+              : `请使用 \`agy "${resolvedProjectPath}"\` 打开 Antigravity IDE，按 \`Ctrl+V\` 粘贴提示词（或直接打开 \`${handoffRes.filePath}\`）开始深度排查。`,
+          ];
+
+          await this._sendOrPatchCaseCard(
+            completedCase,
+            buildCompletedCard({
+              title: '🚀 已转交 Antigravity 深度排查',
+              detailMarkdown: detailLines.join('\n'),
+              sourceAppLink,
+              sourceLabel: formatCaseSourceLabel(completedCase, this.config.ownerOpenId),
+            })
+          );
           break;
         }
 
         case CARD_ACTIONS.SELECT_REPO: {
-          const targetRepoId = actionValue.repoId || caseData.repo_id;
-          await this._analyzeCaseRepo(caseData, targetRepoId, undefined, [
-            CASE_STATES.PENDING_REPO_SELECT,
-            CASE_STATES.PENDING_APPROVAL,
-            CASE_STATES.PENDING_REPLY_REVIEW,
-            CASE_STATES.ERROR,
-          ]);
+          const nextRepoId = actionValue.repoId || '';
+          const { ok, caseData: current } = this.db.transitionCase(
+            caseId,
+            [
+              CASE_STATES.PENDING_APPROVAL,
+              CASE_STATES.PENDING_REPO_SELECT,
+              CASE_STATES.PENDING_REPLY_REVIEW,
+              CASE_STATES.ERROR,
+            ],
+            {
+              state: CASE_STATES.PENDING_APPROVAL,
+              repo_id: nextRepoId || null,
+              agy_conversation_id: null,
+              payload: {
+                ...payload,
+                selectedRepoId: nextRepoId,
+                selectedBranchRef: '',
+                selectedBranch: null,
+              },
+            }
+          );
+          if (!ok) break;
+
+          await this._renderPlatformBranchApprovalCard(current, {
+            selectedRepoId: nextRepoId,
+          });
           break;
         }
 
@@ -1769,6 +2734,7 @@ export class CopilotOrchestrator {
                 title: '正在重试处理',
                 stageText: '⏳ 正在重新拉取上下文与分拣...',
                 caseId,
+                sourceLabel: formatCaseSourceLabel(currentCase, this.config.ownerOpenId),
               })
             );
 
@@ -1807,15 +2773,37 @@ export class CopilotOrchestrator {
             }
           }
 
-          await this._analyzeCaseRepo(caseData, targetRepoId, undefined, [
-            CASE_STATES.PENDING_REPLY_REVIEW,
-            CASE_STATES.ERROR,
-          ]);
+          const savedBranch = payload.selectedBranch;
+          if (savedBranch?.ref) {
+            await this._analyzeCaseRepo(
+              caseData,
+              targetRepoId,
+              undefined,
+              [CASE_STATES.PENDING_REPLY_REVIEW, CASE_STATES.ERROR],
+              { branch: savedBranch }
+            );
+          } else {
+            const { ok, caseData: current } = this.db.transitionCase(
+              caseId,
+              [CASE_STATES.PENDING_REPLY_REVIEW, CASE_STATES.ERROR],
+              {
+                state: CASE_STATES.PENDING_APPROVAL,
+                payload: {
+                  ...payload,
+                  selectedRepoId: targetRepoId || '',
+                },
+              }
+            );
+            if (ok) {
+              await this._renderPlatformBranchApprovalCard(current, {
+                selectedRepoId: targetRepoId || '',
+              });
+            }
+          }
           break;
         }
 
         case CARD_ACTIONS.SWITCH_REPO: {
-          const repos = this._reloadReposSafe();
           const { ok, caseData: current } = this.db.transitionCase(
             caseId,
             [
@@ -1825,26 +2813,18 @@ export class CopilotOrchestrator {
               CASE_STATES.ERROR,
             ],
             {
-              state: CASE_STATES.PENDING_REPO_SELECT,
+              state: CASE_STATES.PENDING_APPROVAL,
               agy_conversation_id: null,
+              payload: {
+                ...payload,
+                selectedRepoId:
+                  payload.selectedRepoId || caseData.repo_id || payload.recommendedRepoId || '',
+              },
             }
           );
           if (!ok) break;
 
-          await this._sendOrPatchCaseCard(
-            current,
-            buildRepoPickerCard({
-              caseId,
-              summary:
-                payload.demand?.demand_summary ||
-                current.triage?.summary ||
-                enriched.combinedText?.slice(0, 200) ||
-                '',
-              repos,
-              recommendedRepoId: payload.recommendedRepoId || '',
-              sourceAppLink,
-            })
-          );
+          await this._renderPlatformBranchApprovalCard(current);
           break;
         }
 
@@ -1910,7 +2890,6 @@ export class CopilotOrchestrator {
         }
 
         case CARD_ACTIONS.CONVERT_TO_CODE_QA: {
-          const repos = this._reloadReposSafe();
           const { ok, caseData: current } = this.db.transitionCase(
             caseId,
             [
@@ -1920,25 +2899,17 @@ export class CopilotOrchestrator {
               CASE_STATES.ERROR,
             ],
             {
-              state: CASE_STATES.PENDING_REPO_SELECT,
+              state: CASE_STATES.PENDING_APPROVAL,
+              payload: {
+                ...payload,
+                selectedRepoId:
+                  payload.selectedRepoId || caseData.repo_id || payload.recommendedRepoId || '',
+              },
             }
           );
           if (!ok) break;
 
-          await this._sendOrPatchCaseCard(
-            current,
-            buildRepoPickerCard({
-              caseId,
-              summary:
-                payload.demand?.demand_summary ||
-                current.triage?.summary ||
-                enriched.combinedText?.slice(0, 200) ||
-                '',
-              repos,
-              recommendedRepoId: payload.recommendedRepoId || current.repo_id || '',
-              sourceAppLink,
-            })
-          );
+          await this._renderPlatformBranchApprovalCard(current);
           break;
         }
 
@@ -1976,6 +2947,7 @@ export class CopilotOrchestrator {
               detailMarkdown,
               copyableText: textToCopy,
               sourceAppLink,
+              sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
             })
           );
           await this._sendPlainTextToOwner(textToCopy, `copy-reply-${caseId}`);
@@ -2004,6 +2976,7 @@ export class CopilotOrchestrator {
               detailMarkdown: '追问话术已复制到 Windows 剪贴板，请直接粘贴发送给同事。',
               copyableText: followupText,
               sourceAppLink,
+              sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
             })
           );
           await this._sendPlainTextToOwner(followupText, `copy-followup-${caseId}`);
@@ -2034,6 +3007,7 @@ export class CopilotOrchestrator {
               title: '正在结合补充信息重跑',
               stageText: '⏳ 正在结合补充上下文重新分拣与分析...',
               caseId,
+              sourceLabel: formatCaseSourceLabel(updated, this.config.ownerOpenId),
             })
           );
 
@@ -2042,12 +3016,22 @@ export class CopilotOrchestrator {
         }
 
         case CARD_ACTIONS.CONFIRM_CREATE_TASK: {
-          const { ok } = this.db.transitionCase(
+          const { ok, caseData: creatingCase } = this.db.transitionCase(
             caseId,
             [CASE_STATES.PENDING_TASK_CONFIRM],
             { state: CASE_STATES.ENRICHING }
           );
           if (!ok) break;
+
+          await this._sendOrPatchCaseCard(
+            creatingCase,
+            buildProgressCard({
+              title: '正在创建飞书任务',
+              stageText: '⏳ 正在提交飞书待办任务...',
+              caseId,
+              sourceLabel: formatCaseSourceLabel(creatingCase, this.config.ownerOpenId),
+            })
+          );
 
           const normalizedFormValues = { ...formValues };
           const rawFormDesc = String(
@@ -2129,26 +3113,7 @@ export class CopilotOrchestrator {
               title: '✅ 飞书任务已创建',
               detailMarkdown: detailParts.join('\n'),
               sourceAppLink,
-            })
-          );
-          break;
-        }
-
-        case CARD_ACTIONS.IGNORE: {
-          const { ok, caseData: current } = this.db.transitionCase(
-            caseId,
-            NON_TERMINAL_STATES,
-            { state: CASE_STATES.IGNORED }
-          );
-          if (!ok) break;
-
-          this.db.appendAudit(caseId, 'ignored_by_owner');
-          await this._sendOrPatchCaseCard(
-            current,
-            buildCompletedCard({
-              title: '已忽略',
-              detailMarkdown: '该会话已标记为忽略。',
-              sourceAppLink,
+              sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
             })
           );
           break;
@@ -2158,11 +3123,14 @@ export class CopilotOrchestrator {
           this.logger.warn?.(`[Orchestrator] Unknown card action: ${action}`);
       }
     } catch (err) {
+      const latest = this.db.getCase(caseId) || caseData;
+      if (err?.isCancelled || latest.state === CASE_STATES.IGNORED) {
+        return latest;
+      }
       this.logger.error?.(
         `[Orchestrator] card_action ${action} failed for case ${caseId}:`,
         err?.message || err
       );
-      const latest = this.db.getCase(caseId) || caseData;
       this.db.updateCase(caseId, { state: CASE_STATES.ERROR });
       this.db.appendAudit(caseId, 'action_error', {
         action,
@@ -2175,10 +3143,25 @@ export class CopilotOrchestrator {
           title: '操作执行失败',
           errorMessage: err?.message || String(err),
           sourceAppLink,
+          sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
         })
       );
     } finally {
       this._activeCaseActions.delete(caseId);
+    }
+
+    if (this._pendingSelectRepo.has(caseId)) {
+      const nextSelectEvent = this._pendingSelectRepo.get(caseId);
+      this._pendingSelectRepo.delete(caseId);
+      const latestCase = this.db.getCase(caseId);
+      if (
+        latestCase &&
+        !TERMINAL_CASE_STATES.has(latestCase.state) &&
+        (latestCase.state === CASE_STATES.PENDING_APPROVAL ||
+          latestCase.state === CASE_STATES.PENDING_REPO_SELECT)
+      ) {
+        return await this._handleCardActionInternal(nextSelectEvent);
+      }
     }
 
     return this.db.getCase(caseId);

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { resolveProjectPath } from './types.mjs';
 
 const DEFAULT_CONFIG = Object.freeze({
@@ -17,13 +18,22 @@ const DEFAULT_CONFIG = Object.freeze({
   }),
   triage: Object.freeze({
     mode: 'stream',
-    model: 'gemini-3.8-flash-low',
+    model: 'gemini-4-hydrogen-low',
     timeoutMs: 90000,
     recycleAfterTurns: 10,
   }),
+  demandWindow: Object.freeze({
+    model: 'gemini-4-hydrogen-medium',
+    timeoutMs: 120000,
+  }),
   codeQa: Object.freeze({
-    model: 'claude-sonnet-5-5-medium',
-    timeoutMs: 180000,
+    model: 'gemini-4-hydrogen-medium',
+    timeoutMs: 240000,
+  }),
+  ideHandoff: Object.freeze({
+    conversationServiceUrl: '',
+    csrfToken: '',
+    handoffDir: '',
   }),
   lookup: Object.freeze({
     pageSize: 25,
@@ -120,6 +130,35 @@ function readJsonFile(configPath) {
   return parsed;
 }
 
+function validateProjectSubdir(rawValue, repoId) {
+  if (rawValue === undefined || rawValue === null) {
+    return '';
+  }
+  if (typeof rawValue !== 'string') {
+    throw new Error(`Invalid repo entry "${repoId}": "projectSubdir" must be a string`);
+  }
+  const sub = rawValue.trim();
+  if (!sub || sub === '.') {
+    return sub;
+  }
+  if (/[\x00-\x1f\x7f]/.test(sub)) {
+    throw new Error(`Invalid repo entry "${repoId}": "projectSubdir" contains control characters`);
+  }
+  if (
+    path.isAbsolute(sub) ||
+    path.posix.isAbsolute(sub) ||
+    path.win32.isAbsolute(sub) ||
+    /^[A-Za-z]:/.test(sub)
+  ) {
+    throw new Error(`Invalid repo entry "${repoId}": "projectSubdir" must be a relative path`);
+  }
+  const segments = sub.split(/[\\/]+/).filter(Boolean);
+  if (segments.some((seg) => seg === '..')) {
+    throw new Error(`Invalid repo entry "${repoId}": "projectSubdir" must not contain ".." segments`);
+  }
+  return sub;
+}
+
 function normalizeRepo(repo, index) {
   if (!isPlainObject(repo)) {
     throw new Error(`Invalid repo entry at index ${index}: expected an object`);
@@ -136,12 +175,14 @@ function normalizeRepo(repo, index) {
 
   const label = typeof repo.label === 'string' && repo.label.trim() ? repo.label.trim() : id;
   const hint = typeof repo.hint === 'string' ? repo.hint : String(repo.hint ?? '');
+  const projectSubdir = validateProjectSubdir(repo.projectSubdir, id);
 
   return {
     id,
     label,
     path: pathStr,
     hint,
+    projectSubdir,
   };
 }
 
@@ -195,6 +236,7 @@ export function loadConfig(configPath = resolveProjectPath('config', 'repos.json
   return {
     ownerOpenId: raw.ownerOpenId.trim(),
     appId: raw.appId.trim(),
+    appSecret: resolveBinOverride('FEISHU_APP_SECRET', raw.appSecret, ''),
     defaultTasklistGuid,
     agyBin: resolveBinOverride('AGY_BIN', raw.agyBin, DEFAULT_CONFIG.agyBin),
     larkCliBin: resolveBinOverride('LARK_CLI_BIN', raw.larkCliBin, DEFAULT_CONFIG.larkCliBin),
@@ -210,9 +252,18 @@ export function loadConfig(configPath = resolveProjectPath('config', 'repos.json
       timeoutMs: positiveNumberOrDefault,
       recycleAfterTurns: positiveIntOrDefault,
     }),
+    demandWindow: mergeSection(DEFAULT_CONFIG.demandWindow, raw.demandWindow, {
+      model: nonEmptyStringOrDefault,
+      timeoutMs: positiveNumberOrDefault,
+    }),
     codeQa: mergeSection(DEFAULT_CONFIG.codeQa, raw.codeQa, {
       model: nonEmptyStringOrDefault,
       timeoutMs: positiveNumberOrDefault,
+    }),
+    ideHandoff: mergeSection(DEFAULT_CONFIG.ideHandoff, raw.ideHandoff, {
+      conversationServiceUrl: nonEmptyStringOrDefault,
+      csrfToken: nonEmptyStringOrDefault,
+      handoffDir: nonEmptyStringOrDefault,
     }),
     lookup: mergeSection(DEFAULT_CONFIG.lookup, raw.lookup, {
       pageSize: positiveIntOrDefault,

@@ -1,6 +1,7 @@
 {
   "ownerOpenId": "ou_your_open_id",
   "appId": "cli_your_app_id",
+  "appSecret": "",
   "defaultTasklistGuid": "",
   "flagPoller": {
     "enabled": true,
@@ -14,13 +15,17 @@
   },
   "triage": {
     "mode": "stream",
-    "model": "gemini-3.8-flash-low",
+    "model": "gemini-4-hydrogen-low",
     "timeoutMs": 90000,
     "recycleAfterTurns": 10
   },
+  "demandWindow": {
+    "model": "gemini-4-hydrogen-medium",
+    "timeoutMs": 120000
+  },
   "codeQa": {
-    "model": "claude-sonnet-5-5-medium",
-    "timeoutMs": 180000
+    "model": "gemini-4-hydrogen-medium",
+    "timeoutMs": 240000
   },
   "lookup": {
     "pageSize": 25,
@@ -39,10 +44,18 @@
   "authCheckIntervalMs": 21600000,
   "repos": [
     {
-      "id": "example-repo",
-      "label": "Example Repo",
-      "path": "D:\\Code\\example-repo",
-      "hint": "Firmware / C"
+      "id": "UPS1-3K",
+      "label": "UPS1-3K",
+      "path": "D:\\Code\\u.psdr.l.ct3k",
+      "projectSubdir": ".",
+      "hint": "UPS 1-3K 低压单相平台（CT1K / CT3K / 1KLI / 2-3KLV）"
+    },
+    {
+      "id": "INV3KU",
+      "label": "INV3KU",
+      "path": "D:\\Code\\vmh_ct3k_center_ctr",
+      "projectSubdir": "INV3K_5K_VMH",
+      "hint": "离网逆变器 3KU 平台（中控与主控同库多分支）"
     }
   ]
 }

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -10,6 +11,13 @@ import { CopilotDb } from '../src/store/db.mjs';
 import { SingleFlightQueue } from '../src/core/locks.mjs';
 import { FlagPoller } from '../src/lark/flag-poller.mjs';
 import { validateCard2Schema } from '../src/lark/cards.mjs';
+import {
+  createGitBranchManager,
+  formatBranchOptionLabel,
+  getHeadCommitSha,
+  rankBranchCandidates,
+  resolveManualBranchInput,
+} from '../src/git/branches.mjs';
 import { CopilotOrchestrator } from '../src/core/orchestrator.mjs';
 
 const OWNER_ID = 'ou_owner_joey';
@@ -28,6 +36,10 @@ function createTempConfigFile(repos, extraConfig = {}) {
     debounce: { textMs: 15, mediaMs: 25, maxWaitMs: 60, ...(extraConfig.debounce || {}) },
     triage: { mode: 'stream', model: 'gemini-3.8-flash-low', timeoutMs: 5000, recycleAfterTurns: 10 },
     codeQa: { model: 'claude-sonnet-5-5-medium', timeoutMs: 5000 },
+    ideHandoff: {
+      handoffDir: path.join(dir, 'handoffs'),
+      ...(extraConfig.ideHandoff || {}),
+    },
     lookup: {
       pageSize: 25,
       maxPages: 3,
@@ -59,6 +71,7 @@ function createHarness({
   sendPlainTextHandler,
   authStatusHandler,
   createTaskHandler,
+  gitManager,
   repos,
   extraConfig,
   withRealFlagPoller = false,
@@ -78,7 +91,126 @@ function createHarness({
   const triageCalls = [];
   const demandWindowCalls = [];
   const analyzeCalls = [];
+  const cancelCalls = [];
+  const branchCalls = [];
+  const prewarmCalls = [];
+  const createdWorktrees = [];
+  const removedWorktrees = [];
   let cardSeq = 0;
+
+  const defaultMockBranchesForRepo = (repoPath) => {
+    const p = String(repoPath || '').toLowerCase();
+    if (p.includes('wt')) {
+      return [
+        {
+          ref: 'refs/heads/main',
+          shortName: 'main',
+          refShort: 'main',
+          shortSha: '444dddd',
+          fullSha: '444dddd000000000000000000000000000000000',
+          committerUnix: 1732400000,
+          committerDate: '2026-11-24',
+          source: 'local+origin',
+          hasDivergedPeer: false,
+          isCheckedOut: true,
+        },
+        {
+          ref: 'refs/heads/Debug_WT_CAN',
+          shortName: 'Debug_WT_CAN',
+          refShort: 'Debug_WT_CAN',
+          shortSha: '555eeee',
+          fullSha: '555eeee000000000000000000000000000000000',
+          committerUnix: 1732350000,
+          committerDate: '2026-11-23',
+          source: 'local',
+          hasDivergedPeer: false,
+          isCheckedOut: false,
+        },
+      ];
+    }
+    return [
+      {
+        ref: 'refs/heads/main',
+        shortName: 'main',
+        refShort: 'main',
+        shortSha: '111aaaa',
+        fullSha: '111aaaa000000000000000000000000000000000',
+        committerUnix: 1732400000,
+        committerDate: '2026-11-24',
+        source: 'local+origin',
+        hasDivergedPeer: false,
+        isCheckedOut: true,
+      },
+      {
+        ref: 'refs/heads/Dev_zy',
+        shortName: 'Dev_zy',
+        refShort: 'Dev_zy',
+        shortSha: '222bbbb',
+        fullSha: '222bbbb000000000000000000000000000000000',
+        committerUnix: 1732300000,
+        committerDate: '2026-11-23',
+        source: 'local',
+        hasDivergedPeer: false,
+        isCheckedOut: false,
+      },
+      {
+        ref: 'refs/remotes/origin/Customization_天科纳能_V156',
+        shortName: 'Customization_天科纳能_V156',
+        refShort: 'origin/Customization_天科纳能_V156',
+        shortSha: '333cccc',
+        fullSha: '333cccc000000000000000000000000000000000',
+        committerUnix: 1732200000,
+        committerDate: '2026-11-22',
+        source: 'origin',
+        hasDivergedPeer: false,
+        isCheckedOut: false,
+      },
+    ];
+  };
+
+  const mockGitManager = {
+    formatBranchOptionLabel,
+    rankBranchCandidates,
+    resolveManualBranchInput,
+    async listRepoBranches(repoPath, opts = {}) {
+      branchCalls.push({ repoPath, opts });
+      return defaultMockBranchesForRepo(repoPath);
+    },
+    async prewarmRepoBranches(reposList = []) {
+      prewarmCalls.push(
+        (Array.isArray(reposList) ? reposList : []).map((r) =>
+          typeof r === 'string' ? { path: r } : { id: r?.id || '', path: r?.path || '' }
+        )
+      );
+      return { warmed: Array.isArray(reposList) ? reposList.length : 0, failed: 0 };
+    },
+    async createDetachedWorktree({ repoPath, repoId, caseId, branchRef }) {
+      const branches = defaultMockBranchesForRepo(repoPath);
+      const matched = branches.find((b) => b.ref === branchRef) || branches[0];
+      const worktreePath = path.join(
+        os.tmpdir(),
+        'feishu-agy-wt-mock',
+        `${repoId || 'repo'}-${String(caseId || 'case').slice(0, 8)}-${createdWorktrees.length + 1}`
+      );
+      const snapshot = {
+        worktreePath,
+        repoPath,
+        ref: branchRef,
+        commitSha: matched?.fullSha || '111aaaa000000000000000000000000000000000',
+        shortSha: matched?.shortSha || '111aaaa',
+      };
+      createdWorktrees.push(snapshot);
+      return snapshot;
+    },
+    async removeDetachedWorktree({ repoPath, worktreePath }) {
+      removedWorktrees.push({ repoPath, worktreePath });
+    },
+    async cleanupOrphanWorktrees() {
+      return { removedEntries: [], prunedRepos: [], errors: [] };
+    },
+  };
+
+  const effectiveGitManager = gitManager || mockGitManager;
 
   const larkCli = {
     async sendInteractiveCard({ userId, card, idempotencyKey }) {
@@ -158,8 +290,19 @@ function createHarness({
     larkCli.searchChats = searchChatsHandler;
   }
 
+  let cancelByKeyHandler = null;
   const agyRunner = {
     disposed: false,
+    setCancelByKeyHandler(fn) {
+      cancelByKeyHandler = fn;
+    },
+    cancelByKey(key) {
+      cancelCalls.push(key);
+      if (typeof cancelByKeyHandler === 'function') {
+        return cancelByKeyHandler(key);
+      }
+      return false;
+    },
     async triage(prompt) {
       triageCalls.push(prompt);
       if (triageHandler) return triageHandler(prompt, triageCalls.length);
@@ -230,6 +373,7 @@ function createHarness({
     eventBus,
     flagPoller,
     agyRunner,
+    gitManager: effectiveGitManager,
     writeClipboard: async (text) => {
       clipboardWrites.push(text);
     },
@@ -256,6 +400,12 @@ function createHarness({
     triageCalls,
     demandWindowCalls,
     analyzeCalls,
+    cancelCalls,
+    agyRunner,
+    branchCalls,
+    prewarmCalls,
+    createdWorktrees,
+    removedWorktrees,
     cleanup,
   };
 }
@@ -305,17 +455,17 @@ test('Scenario 1 (Code QA): merge_forward -> READY_CODE_QA -> SELECT_REPO -> ana
     assert.equal(h.sentCards[0].userId, OWNER_ID);
     assert.equal(h.sentCards[0].card.header.title.content, '正在处理新消息');
 
-    const repoPickerPatch = h.patchedCards.find(
-      (p) => p.card.header.title.content === '请选择目标代码仓库'
+    const approvalPatch = h.patchedCards.find(
+      (p) => p.card.header.title.content === '请确认目标平台与分支'
     );
-    assert.ok(repoPickerPatch, 'Should patch card to repo picker');
+    assert.ok(approvalPatch, 'Should patch card to unified platform+branch approval card');
 
     const cases = h.db.listRecentCases(5);
     assert.equal(cases.length, 1);
     const caseId = cases[0].case_id;
-    assert.equal(cases[0].state, CASE_STATES.PENDING_REPO_SELECT);
+    assert.equal(cases[0].state, CASE_STATES.PENDING_APPROVAL);
 
-    // Click SELECT_REPO
+    // Click SELECT_REPO -> switches platform & refreshes branch dropdown without analyzing
     await h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
       message_id: h.sentCards[0].messageId,
@@ -326,13 +476,30 @@ test('Scenario 1 (Code QA): merge_forward -> READY_CODE_QA -> SELECT_REPO -> ana
       }),
     });
 
+    assert.equal(h.analyzeCalls.length, 0, 'SELECT_REPO must not start analyzeCode directly');
+    assert.equal(h.db.getCase(caseId).state, CASE_STATES.PENDING_APPROVAL);
+
+    // Submit platform + branch approval form
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: h.sentCards[0].messageId,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({
+        branch_select: 'refs/heads/main',
+        branch_input: '',
+        extra_guidance: '',
+      }),
+    });
+
     assert.equal(h.analyzeCalls.length, 1);
-    assert.equal(h.analyzeCalls[0].repoPath, 'C:\\repos\\ups');
+    assert.equal(h.createdWorktrees.length, 1);
+    assert.equal(h.removedWorktrees.length, 1);
+    assert.equal(h.analyzeCalls[0].repoPath, h.createdWorktrees[0].worktreePath);
 
     const analyzingPatch = h.patchedCards.find((p) =>
-      JSON.stringify(p.card).includes('⏳ 正在只读分析仓库 6-10k-ups-hv-single...')
+      JSON.stringify(p.card).includes('⏳ 正在创建分支快照并只读分析 6-10k-ups-hv-single（main）...')
     );
-    assert.ok(analyzingPatch, 'Should patch card with analyzing progress message');
+    assert.ok(analyzingPatch, 'Should patch card with analyzing snapshot progress message');
 
     const reviewPatch = h.patchedCards.find(
       (p) => p.card.header.title.content === '代码分析完成 · 请确认回复'
@@ -429,7 +596,7 @@ test('Scenario 1B (Clarification): group @Joey -> NEED_CLARIFICATION sent ONLY t
       action_name: CARD_ACTIONS.RERUN_WITH_CONTEXT,
       form_value: JSON.stringify({ extra_context: '型号是 VMH CT3K' }),
     });
-    assert.equal(h.db.getCase(caseId).state, CASE_STATES.PENDING_REPO_SELECT);
+    assert.equal(h.db.getCase(caseId).state, CASE_STATES.PENDING_APPROVAL);
 
     // Also test COPY_FOLLOWUP on another clarify case
     triageTurn = 0;
@@ -599,7 +766,7 @@ test('Flag Poller Trigger: cold start skips old flags, new om_ flag enters triag
     const cases = h.db.listRecentCases(5);
     assert.equal(cases.length, 1);
     assert.equal(cases[0].source_msg_id, 'om_flag_new_1');
-    assert.equal(cases[0].state, CASE_STATES.PENDING_REPO_SELECT);
+    assert.equal(cases[0].state, CASE_STATES.PENDING_APPROVAL);
 
     // Third tick with same flag -> ignored cleanly
     await h.flagPoller.tick();
@@ -775,7 +942,7 @@ test('Security Gate, DM Slash Commands, WAIT_MORE reuse, and Auth Alert', async 
     cases = h.db.listRecentCases(5);
     assert.equal(cases.length, 1, 'Should reuse existing WAITING_MORE case');
     assert.equal(cases[0].case_id, originalCaseId);
-    assert.equal(cases[0].state, CASE_STATES.PENDING_REPO_SELECT);
+    assert.equal(cases[0].state, CASE_STATES.PENDING_APPROVAL);
     assert.ok(h.triageCalls[1].includes('在吗，我想问个问题'));
     assert.ok(h.triageCalls[1].includes('母线过压保护阈值是多少？'));
 
@@ -828,17 +995,11 @@ test('REANALYZE (with & without repo_id), SWITCH_REPO, IGNORE, and >900-char rep
     },
     analyzeHandler: async ({ repoPath, conversationId }) => {
       analyzeCount += 1;
-      if (analyzeCount === 1) {
-        assert.equal(repoPath, 'C:\\repos\\ups');
-        assert.equal(conversationId, undefined);
-      } else if (analyzeCount === 2) {
-        // REANALYZE should reuse conversationId
-        assert.equal(repoPath, 'C:\\repos\\ups');
-        assert.equal(conversationId, 'conv_qa_1');
+      assert.equal(conversationId, undefined, 'Detached worktree runs must not reuse stale conversationId');
+      if (analyzeCount === 1 || analyzeCount === 2) {
+        assert.ok(repoPath.includes('repo-ups'), `Expected ups snapshot path, got ${repoPath}`);
       } else if (analyzeCount === 3) {
-        // SWITCH_REPO -> SELECT_REPO repo-wt must clear agy_conversation_id
-        assert.equal(repoPath, 'C:\\repos\\wt');
-        assert.equal(conversationId, undefined);
+        assert.ok(repoPath.includes('repo-wt'), `Expected wt snapshot path, got ${repoPath}`);
       }
       return {
         conversationId: `conv_qa_${analyzeCount}`,
@@ -876,9 +1037,9 @@ test('REANALYZE (with & without repo_id), SWITCH_REPO, IGNORE, and >900-char rep
       operator_id: OWNER_ID,
       action_value: JSON.stringify({ action: CARD_ACTIONS.REANALYZE, caseId: case1.case_id }),
     });
-    assert.equal(h.db.getCase(case1.case_id).state, CASE_STATES.PENDING_REPO_SELECT);
+    assert.equal(h.db.getCase(case1.case_id).state, CASE_STATES.PENDING_APPROVAL);
 
-    // 2. SELECT_REPO -> REANALYZE (reuses conversationId & includes followup_questions) -> SWITCH_REPO -> SELECT_REPO
+    // 2. SELECT_REPO (switches platform) -> APPROVE_RECOMMENDED_REPO -> REANALYZE -> SWITCH_REPO -> SELECT_REPO -> APPROVE_RECOMMENDED_REPO
     await h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
       action_value: JSON.stringify({
@@ -886,6 +1047,13 @@ test('REANALYZE (with & without repo_id), SWITCH_REPO, IGNORE, and >900-char rep
         caseId: case1.case_id,
         repoId: 'repo-ups',
       }),
+    });
+    assert.equal(h.analyzeCalls.length, 0);
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: h.db.getCase(case1.case_id).inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({ branch_select: 'refs/heads/main', branch_input: '', extra_guidance: '' }),
     });
     assert.equal(h.db.getCase(case1.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
 
@@ -900,7 +1068,7 @@ test('REANALYZE (with & without repo_id), SWITCH_REPO, IGNORE, and >900-char rep
       operator_id: OWNER_ID,
       action_value: JSON.stringify({ action: CARD_ACTIONS.SWITCH_REPO, caseId: case1.case_id }),
     });
-    assert.equal(h.db.getCase(case1.case_id).state, CASE_STATES.PENDING_REPO_SELECT);
+    assert.equal(h.db.getCase(case1.case_id).state, CASE_STATES.PENDING_APPROVAL);
 
     await h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
@@ -909,6 +1077,13 @@ test('REANALYZE (with & without repo_id), SWITCH_REPO, IGNORE, and >900-char rep
         caseId: case1.case_id,
         repoId: 'repo-wt',
       }),
+    });
+    assert.equal(h.analyzeCalls.length, 2);
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: h.db.getCase(case1.case_id).inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({ branch_select: 'refs/heads/Debug_WT_CAN', branch_input: '', extra_guidance: '' }),
     });
     assert.equal(h.analyzeCalls.length, 3);
 
@@ -1119,7 +1294,7 @@ test('Edge cases: cards.mjs task form fields, group WAITING_MORE sender isolatio
     const afterFlagCases = h.db.listRecentCases(10);
     assert.equal(afterFlagCases.length, 3);
     const flagCase = afterFlagCases.find((c) => c.source_msg_id === 'om_flag_mf_1');
-    assert.equal(flagCase.state, CASE_STATES.PENDING_REPO_SELECT);
+    assert.equal(flagCase.state, CASE_STATES.PENDING_APPROVAL);
 
     // 4. Lookup by inbox_card_msg_id works even when >200 newer cases exist
     const oldTarget = h.db.createCase({
@@ -1138,7 +1313,7 @@ test('Edge cases: cards.mjs task form fields, group WAITING_MORE sender isolatio
     assert.equal(h.db.getCase(oldTarget.case_id).state, CASE_STATES.IGNORED);
 
     // 5. Concurrent double-click on same case is deduplicated while analyzeCode is in flight
-    const p1 = h.orchestrator.handleCardAction({
+    await h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
       action_value: JSON.stringify({
         action: CARD_ACTIONS.SELECT_REPO,
@@ -1146,14 +1321,18 @@ test('Edge cases: cards.mjs task form fields, group WAITING_MORE sender isolatio
         repoId: 'repo-ups',
       }),
     });
+    const p1 = h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: flagCase.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({ branch_select: 'refs/heads/main', branch_input: '', extra_guidance: '' }),
+    });
     await sleep(10);
     const p2 = h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
-      action_value: JSON.stringify({
-        action: CARD_ACTIONS.SELECT_REPO,
-        caseId: flagCase.case_id,
-        repoId: 'repo-ups',
-      }),
+      message_id: flagCase.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({ branch_select: 'refs/heads/main', branch_input: '', extra_guidance: '' }),
     });
     resolveSlowAnalyze();
     await Promise.all([p1, p2]);
@@ -1522,7 +1701,7 @@ test('DM Lookup Main Flow: elastic NEED_MORE_HISTORY -> PENDING_APPROVAL -> APPR
       };
     },
     analyzeHandler: async ({ repoPath, prompt }) => {
-      assert.equal(repoPath, 'C:\\repos\\ups');
+      assert.ok(repoPath.includes('repo-ups'), `Expected ups snapshot path, got ${repoPath}`);
       assert.ok(prompt.includes('Owner focus hint:\nE03报错'));
       assert.ok(prompt.includes('Owner notes:\n重点检查继电器切换时序'));
       assert.equal(
@@ -1565,7 +1744,7 @@ test('DM Lookup Main Flow: elastic NEED_MORE_HISTORY -> PENDING_APPROVAL -> APPR
     assert.equal(c1.payload.recommendedRepoId, 'repo-ups');
 
     const approvalPatch = h.patchedCards.find(
-      (p) => p.card.header.title.content === '聊天诉求已提取 · 请确认仓库'
+      (p) => p.card.header.title.content === '聊天诉求已提取 · 请确认平台与分支'
     );
     assert.ok(approvalPatch, 'Should show buildDemandApprovalCard');
     assert.ok(JSON.stringify(approvalPatch.card).includes('6-10k-ups-hv-single'));
@@ -1583,7 +1762,7 @@ test('DM Lookup Main Flow: elastic NEED_MORE_HISTORY -> PENDING_APPROVAL -> APPR
       operator_id: OWNER_ID,
       message_id: c1.inbox_card_msg_id,
       action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
-      form_value: JSON.stringify({ extra_guidance: '重点检查继电器切换时序' }),
+      form_value: JSON.stringify({ branch_select: 'refs/heads/main', extra_guidance: '重点检查继电器切换时序' }),
     });
 
     assert.equal(h.analyzeCalls.length, 1);
@@ -1734,7 +1913,7 @@ test('DM Lookup Ambiguous -> PICK_LOOKUP_TARGET -> CONVERT_TO_CODE_QA / CONVERT_
         caseId: ambigCase.case_id,
       }),
     });
-    assert.equal(h.db.getCase(ambigCase.case_id).state, CASE_STATES.PENDING_REPO_SELECT);
+    assert.equal(h.db.getCase(ambigCase.case_id).state, CASE_STATES.PENDING_APPROVAL);
 
     await h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
@@ -2254,11 +2433,2376 @@ test('Fixes P1/P2: auth needs_refresh, REANALYZE failed lookup/LOAD_MORE_HISTORY
         operator_id: OWNER_ID,
         message_id: zhaoCase.inbox_card_msg_id,
         action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
-        form_value: JSON.stringify({ extra_guidance: '' }),
+        form_value: JSON.stringify({ branch_select: 'refs/heads/main', extra_guidance: '' }),
       });
       assert.equal(h.analyzeCalls.length, 1);
     } finally {
       await h.cleanup();
     }
+  }
+});
+
+test('Fix 2 & Fix 3: post DM slash/lookup routing (media post excluded), NO_ACTIVE_DEMAND tag/sourceLabel, and Flag READY_CODE_QA sourceLabel', async () => {
+  const nowMs = Date.now();
+  let dwMode = 'no_active_demand';
+
+  const h = createHarness({
+    searchUsersHandler: async ({ query }) => {
+      assert.equal(query, '张峰');
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          data: {
+            users: [{ open_id: 'ou_zhangfeng', name: '张峰', p2p_chat_id: 'oc_p2p_zf' }],
+          },
+        },
+      };
+    },
+    listChatHandler: async () => ({
+      ok: true,
+      data: {
+        ok: true,
+        data: {
+          messages: [
+            {
+              message_id: 'om_zf_2',
+              sender_id: 'ou_zhangfeng',
+              sender_name: '张峰',
+              message_type: 'text',
+              content: '好的收到，回头聊',
+              create_time: '2026-11-24 10:51',
+            },
+            {
+              message_id: 'om_zf_1',
+              sender_id: OWNER_ID,
+              sender_name: 'Joey',
+              message_type: 'text',
+              content: '中午一起吃饭吗',
+              create_time: '2026-11-24 10:49',
+            },
+          ],
+          has_more: false,
+          page_token: '',
+        },
+      },
+    }),
+    extractDemandWindowHandler: async () => {
+      if (dwMode === 'no_active_demand') {
+        return {
+          conversationId: 'conv_dw_nodemand',
+          structured: {
+            decision: INTENTS.NO_ACTIVE_DEMAND,
+            start_message_id: '',
+            end_message_id: '',
+            time_range_label: '2026-11-24 10:49 ~ 10:51',
+            problem_summary: '双方仅闲聊约饭，无待处理技术问题或任务。',
+            demand_summary: '',
+            recommended_repo_ids: [],
+            recommendation_reason: '',
+            missing_info: [],
+            suggested_followup_reply: '',
+            task_draft: { summary: '', description: '', due_iso: '' },
+            confidence: 'HIGH',
+          },
+        };
+      }
+      return {
+        conversationId: 'conv_dw_nodemand_fallback',
+        structured: {
+          decision: INTENTS.NO_ACTIVE_DEMAND,
+          start_message_id: '',
+          end_message_id: '',
+          time_range_label: '',
+          problem_summary: '无有效需求',
+          demand_summary: '',
+          recommended_repo_ids: [],
+          recommendation_reason: '',
+          missing_info: [],
+          suggested_followup_reply: '',
+          task_draft: { summary: '', description: '', due_iso: '' },
+          confidence: 'HIGH',
+        },
+      };
+    },
+  });
+
+  try {
+    h.orchestrator.start();
+
+    // 1. DM /status sent as message_type: 'post' invokes _handleSlashCommand directly without agyRunner.triage
+    await h.orchestrator.handleMessage({
+      message_id: 'om_post_status',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'post',
+      content: '/status',
+      create_time: String(nowMs),
+    });
+    assert.equal(h.triageCalls.length, 0);
+    assert.equal(h.sentCards.length, 1);
+    assert.equal(h.sentCards[0].card.header.title.content, 'Joey Copilot 运行状态');
+
+    // 2. DM lookup "张峰" sent as message_type: 'post' triggers handleLookupQuery & NO_ACTIVE_DEMAND card
+    await h.orchestrator.handleMessage({
+      message_id: 'om_post_lookup',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'post',
+      content: '张峰',
+      create_time: String(nowMs + 100),
+    });
+    assert.equal(h.triageCalls.length, 0);
+    assert.equal(h.demandWindowCalls.length, 1);
+
+    const noDemandPatch = h.patchedCards.find(
+      (p) => p.card.header.title.content === '未发现待处理的有效需求'
+    );
+    assert.ok(noDemandPatch, 'Should patch NO_ACTIVE_DEMAND card');
+    assert.equal(noDemandPatch.card.header.template, 'wathet');
+    assert.equal(noDemandPatch.card.header.text_tag_list[0].text.content, '无需处理');
+    assert.ok(
+      JSON.stringify(noDemandPatch.card).includes('**来源**：查找：张峰（2026-11-24 10:49 ~ 10:51）')
+    );
+
+    // 3. post containing "[image]" or resources must NOT hijack to lookup; enters debouncer -> triage
+    await h.orchestrator.handleMessage({
+      message_id: 'om_post_with_img_tag',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'post',
+      content: '张峰 [image]',
+      create_time: String(nowMs + 200),
+    });
+    await h.orchestrator.handleMessage({
+      message_id: 'om_post_with_resources',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'post',
+      content: '张峰',
+      resources: [{ message_id: 'om_post_with_resources', key: 'img_k1', type: 'image' }],
+      create_time: String(nowMs + 300),
+    });
+    await sleep(60);
+    assert.equal(h.demandWindowCalls.length, 1, 'Media post must not trigger lookup');
+    assert.equal(h.triageCalls.length, 1, 'Media post should go through normal debouncer -> triage');
+
+    // 4. Flag READY_CODE_QA repo picker card includes 来源：收藏 Flag：...
+    await h.orchestrator.handleFlagMessage({
+      message_id: 'om_flag_prov_1',
+      chat_id: 'oc_grp_flag_prov',
+      chat_type: 'group',
+      sender: { id: COLLEAGUE_ID, name: '陈工' },
+      message_type: 'text',
+      content: '请帮忙排查这个 CAN 报文异常',
+      create_time: '2026-11-24 11:05',
+    });
+    await sleep(30);
+
+    const flagApprovalPatch = h.patchedCards
+      .slice()
+      .reverse()
+      .find((p) => p.card.header.title.content === '请确认目标平台与分支');
+    assert.ok(flagApprovalPatch, 'Flagged message should produce unified platform+branch approval card');
+    assert.ok(
+      JSON.stringify(flagApprovalPatch.card).includes(
+        '**来源**：收藏 Flag：陈工（2026-11-24 11:05）'
+      )
+    );
+
+    // 5. NO_ACTIVE_DEMAND falls back to formatTimelineForPrompt timeRangeLabel when demand.time_range_label is empty
+    dwMode = 'fallback_time_range';
+    await h.orchestrator.handleMessage({
+      message_id: 'om_post_lookup_fallback',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'post',
+      content: '张峰',
+      create_time: String(nowMs + 400),
+    });
+    const fallbackNoDemandPatch = h.patchedCards
+      .slice()
+      .reverse()
+      .find((p) => p.card.header.title.content === '未发现待处理的有效需求');
+    assert.ok(fallbackNoDemandPatch);
+    assert.ok(
+      JSON.stringify(fallbackNoDemandPatch.card).includes(
+        '**来源**：查找：张峰（2026-11-24 10:49 ~ 2026-11-24 10:51）'
+      )
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('Provenance coverage across post slash with media, group @Joey, p2p merge_forward, lookup empty/not_found/no_p2p, REANALYZE, CONFIRM_CREATE_TASK, IGNORE, and hydrated flag', async () => {
+  let searchUserMode = 'normal';
+  let listChatEmpty = false;
+  let triageMode = 'code_qa';
+
+  const h = createHarness({
+    searchUsersHandler: async ({ query }) => {
+      if (searchUserMode === 'not_found') {
+        return { ok: true, data: { ok: true, data: { users: [] } } };
+      }
+      if (searchUserMode === 'ambiguous_no_p2p') {
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            data: {
+              users: [
+                { open_id: 'ou_n1', name: '李无私聊' },
+                { open_id: 'ou_n2', name: '李有私聊', p2p_chat_id: 'oc_p2p_n2' },
+              ],
+            },
+          },
+        };
+      }
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          data: { users: [{ open_id: 'ou_empty', name: query, p2p_chat_id: 'oc_p2p_empty' }] },
+        },
+      };
+    },
+    searchChatsHandler: async () => ({
+      ok: true,
+      data: { ok: true, data: { items: [] } },
+    }),
+    listChatHandler: async () => ({
+      ok: true,
+      data: {
+        ok: true,
+        data: {
+          messages: listChatEmpty ? [] : [],
+          has_more: false,
+          page_token: '',
+        },
+      },
+    }),
+    mgetHandler: async ({ messageIds }) => ({
+      ok: true,
+      data: {
+        ok: true,
+        data: {
+          messages: [
+            {
+              message_id: messageIds[0],
+              msg_type: messageIds[0] === 'om_flag_hydr' ? 'file' : 'merge_forward',
+              sender: { id: COLLEAGUE_ID, name: '周工' },
+              create_time: '2026-11-24 14:20',
+              content: '报文异常请排查',
+            },
+          ],
+        },
+      },
+    }),
+    triageHandler: async () => {
+      if (triageMode === 'task') {
+        return {
+          conversationId: 'conv_prov_task',
+          structured: {
+            intent: INTENTS.READY_TASK,
+            summary: '跟进固件发版',
+            missing_info: [],
+            suggested_followup_reply: '',
+            task_draft: { summary: '发版确认', description: '确认版本号', due_iso: '2026-12-10' },
+            confidence: 'HIGH',
+          },
+        };
+      }
+      if (triageMode === 'error_once') {
+        triageMode = 'code_qa';
+        throw new Error('transient triage failure');
+      }
+      return {
+        conversationId: 'conv_prov_qa',
+        structured: {
+          intent: INTENTS.READY_CODE_QA,
+          summary: 'E03 保护排查',
+          missing_info: [],
+          suggested_followup_reply: '',
+          task_draft: { summary: '', description: '', due_iso: '' },
+          confidence: 'HIGH',
+        },
+      };
+    },
+  });
+
+  try {
+    h.orchestrator.start();
+
+    // 1. post /help triggers slash command directly; post /status with [file] goes to debouncer -> triage
+    await h.orchestrator.handleMessage({
+      message_id: 'om_post_help',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'post',
+      content: '/help',
+    });
+    assert.equal(h.sentCards.at(-1).card.header.title.content, 'Joey Copilot 使用帮助');
+    assert.equal(h.triageCalls.length, 0);
+
+    await h.orchestrator.handleMessage({
+      message_id: 'om_post_slash_file',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'post',
+      content: '/status [file]',
+    });
+    await sleep(45);
+    assert.equal(h.triageCalls.length, 1);
+
+    // 2. p2p merge_forward -> progress, repo picker, CONFIRM_COPY_REPLY all carry 私聊合并转发
+    await h.orchestrator.handleMessage({
+      message_id: 'om_mf_prov',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'merge_forward',
+      content: '[Merge Forward]',
+      create_time: '1000',
+    });
+    await sleep(60);
+    const mfCase = h.db.listRecentCases(10).find((c) => c.source_msg_id === 'om_mf_prov');
+    const mfCardJsons = [
+      ...h.sentCards.map((c) => JSON.stringify(c.card)),
+      ...h.patchedCards.filter((p) => p.messageId === mfCase.inbox_card_msg_id).map((p) => JSON.stringify(p.card)),
+    ];
+    assert.ok(mfCardJsons.some((j) => j.includes('**来源**：私聊合并转发')));
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({ action: CARD_ACTIONS.SELECT_REPO, caseId: mfCase.case_id, repoId: 'repo-ups' }),
+    });
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: mfCase.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({ branch_select: 'refs/heads/main', branch_input: '', extra_guidance: '' }),
+    });
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: mfCase.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.CONFIRM_COPY_REPLY,
+      form_value: JSON.stringify({ reply_draft: '已排查' }),
+    });
+    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：私聊合并转发'));
+
+    // 3. group @Joey -> READY_TASK -> CONFIRM_CREATE_TASK includes 群聊 @Joey：...
+    triageMode = 'task';
+    await h.orchestrator.handleMessage({
+      message_id: 'om_grp_prov_task',
+      chat_id: 'oc_grp_prov_1',
+      chat_type: 'group',
+      sender_id: COLLEAGUE_ID,
+      sender_name: '林工',
+      sender_type: 'user',
+      message_type: 'text',
+      content: '@Joey 确认下发版版本号',
+      create_time: '2000',
+    });
+    await sleep(45);
+    const grpTaskCase = h.db.listRecentCases(10).find((c) => c.source_msg_id === 'om_grp_prov_task');
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: grpTaskCase.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.CONFIRM_CREATE_TASK,
+      form_value: JSON.stringify({ summary: '发版确认', description: '确认版本号', due: '2026-12-10' }),
+    });
+    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：群聊 @Joey：林工'));
+
+    // 4. Error -> REANALYZE -> IGNORE preserve sourceLabel (私聊转发)
+    triageMode = 'error_once';
+    await h.orchestrator.handleMessage({
+      message_id: 'om_reanalyze_prov',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '帮忙看看这段报错日志内容比较长超过三十字避免走短文本查找分支进入正常分拣流程',
+      create_time: '3000',
+    });
+    await sleep(45);
+    const errCase = h.db.listRecentCases(10).find((c) => c.source_msg_id === 'om_reanalyze_prov');
+    assert.equal(errCase.state, CASE_STATES.ERROR);
+    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：私聊转发'));
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({ action: CARD_ACTIONS.REANALYZE, caseId: errCase.case_id }),
+    });
+    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：私聊转发'));
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({ action: CARD_ACTIONS.IGNORE, caseId: errCase.case_id }),
+    });
+    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：私聊转发'));
+
+    // 5. lookup_not_found, lookup_empty_timeline, and PICK_LOOKUP_TARGET lookup_no_p2p
+    searchUserMode = 'not_found';
+    await h.orchestrator.handleMessage({
+      message_id: 'om_lk_nf',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '查无此人',
+    });
+    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：查找：查无此人'));
+
+    searchUserMode = 'normal';
+    listChatEmpty = true;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_lk_empty',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '空会话对象',
+    });
+    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：查找：空会话对象'));
+
+    searchUserMode = 'ambiguous_no_p2p';
+    await h.orchestrator.handleMessage({
+      message_id: 'om_lk_pick_nop2p',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '李',
+    });
+    const pickCase = h.db.listRecentCases(10).find((c) => c.source_msg_id === 'om_lk_pick_nop2p');
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.PICK_LOOKUP_TARGET,
+        caseId: pickCase.case_id,
+        candidateIndex: 0,
+      }),
+    });
+    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：查找：李无私聊'));
+
+    // 6. Flag hydrated via enrichIncomingBatch mgetMessages resolves sender.name & create_time
+    await h.orchestrator.handleFlagMessage({
+      message_id: 'om_flag_hydr',
+      chat_id: 'oc_grp_flag_hydr',
+      message_type: 'file',
+      content: 'fault.bin',
+      resources: [],
+    });
+    await sleep(45);
+    assert.ok(
+      JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：收藏 Flag：周工（2026-11-24 14:20）')
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('Phase B-1: 5-platform recommendation + branch hints on Triage -> auto-preselect -> 1-click snapshot analysis', async () => {
+  const fiveRepos = [
+    { id: 'repo-ups', label: '6-10k-ups-hv-single', path: 'C:\\repos\\ups', hint: '6-10k UPS 单相高压' },
+    { id: 'repo-wt', label: 'vmh_ct3k_wt', path: 'C:\\repos\\wt', hint: 'WT 三相微逆' },
+    { id: 'repo-3ph', label: 'hybrid-15k-3ph', path: 'C:\\repos\\3ph', hint: '15k 三相储能' },
+    { id: 'repo-ess', label: 'ess-lv-pack', path: 'C:\\repos\\ess', hint: '低压储能电池' },
+    { id: 'repo-bms', label: 'bms-master-can', path: 'C:\\repos\\bms', hint: 'BMS 主控通信' },
+  ];
+
+  const h = createHarness({
+    repos: fiveRepos,
+    triageHandler: async (prompt) => {
+      for (const r of fiveRepos) {
+        assert.ok(prompt.includes(r.id), `Triage prompt must list repo ${r.id}`);
+      }
+      return {
+        conversationId: 'conv_triage_5p',
+        structured: {
+          intent: INTENTS.READY_CODE_QA,
+          summary: '天科纳能 V156 定制版 E03 故障排查',
+          recommended_repo_ids: ['repo-ups', 'repo-ess'],
+          recommendation_reason: '匹配 6-10k UPS 机型及天科纳能定制需求',
+          branch_hints: ['天科纳能'],
+          missing_info: [],
+          suggested_followup_reply: '',
+          task_draft: { summary: '', description: '', due_iso: '' },
+          confidence: 'HIGH',
+        },
+      };
+    },
+  });
+
+  try {
+    h.orchestrator.start();
+
+    h.eventBus.emit('message', {
+      message_id: 'om_5p_grp_1',
+      chat_id: 'oc_grp_5p',
+      chat_type: 'group',
+      sender_id: COLLEAGUE_ID,
+      sender_name: '林工',
+      sender_type: 'user',
+      message_type: 'text',
+      content: '@Joey 帮忙查一下天科纳能 V156 的 6-10k UPS 报 E03 原因',
+      create_time: '1000',
+    });
+    await sleep(60);
+
+    const c = h.db.listRecentCases(5)[0];
+    assert.equal(c.state, CASE_STATES.PENDING_APPROVAL);
+    assert.equal(c.payload.recommendedRepoId, 'repo-ups');
+    assert.equal(c.payload.selectedRepoId, 'repo-ups');
+    assert.equal(
+      c.payload.selectedBranchRef,
+      'refs/remotes/origin/Customization_天科纳能_V156'
+    );
+
+    const approvalPatch = h.patchedCards.find(
+      (p) => p.card.header.title.content === '请确认目标平台与分支'
+    );
+    assert.ok(approvalPatch, 'Should render unified platform+branch approval card');
+    const cardJson = JSON.stringify(approvalPatch.card);
+    for (const r of fiveRepos) {
+      assert.ok(cardJson.includes(r.label), `Card must include platform button ${r.label}`);
+    }
+    const formEl = approvalPatch.card.body.elements.find((e) => e.tag === 'form');
+    const selectEl = formEl.elements.find((e) => e.name === 'branch_select');
+    assert.equal(
+      selectEl.initial_option,
+      'refs/remotes/origin/Customization_天科纳能_V156',
+      'Unique branch hint must auto-preselect dropdown option'
+    );
+
+    // 1-click submit using preselected option
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: c.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({
+        branch_select: 'refs/remotes/origin/Customization_天科纳能_V156',
+        branch_input: '',
+        extra_guidance: '',
+      }),
+    });
+
+    assert.equal(h.analyzeCalls.length, 1);
+    assert.equal(h.createdWorktrees.length, 1);
+    assert.equal(h.removedWorktrees.length, 1);
+    assert.ok(h.analyzeCalls[0].prompt.includes('origin/Customization_天科纳能_V156'));
+    assert.equal(h.db.getCase(c.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
+
+    const reviewPatch = h.patchedCards.at(-1);
+    assert.equal(reviewPatch.card.header.title.content, '代码分析完成 · 请确认回复');
+    const reviewJson = JSON.stringify(reviewPatch.card);
+    assert.ok(reviewJson.includes('origin/Customization_天科纳能_V156'));
+    assert.ok(reviewJson.includes('333cccc'));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('Phase B-2: SELECT_REPO switches platform and refreshes branch dropdown WITHOUT calling analyzeCode', async () => {
+  const h = createHarness();
+  try {
+    h.orchestrator.start();
+    const seeded = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_switch_p_1',
+      inbox_card_msg_id: 'om_card_switch_p_1',
+      triage_json: {
+        intent: INTENTS.READY_CODE_QA,
+        summary: '排查 CAN 通信异常',
+        recommended_repo_ids: ['repo-ups'],
+        recommendation_reason: '默认推荐 UPS',
+      },
+      payload: {
+        trigger: 'message',
+        recommendedRepoId: 'repo-ups',
+        selectedRepoId: 'repo-ups',
+        enriched: { combinedText: 'CAN 通信异常' },
+      },
+    });
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.SELECT_REPO,
+        caseId: seeded.case_id,
+        repoId: 'repo-wt',
+      }),
+    });
+
+    assert.equal(h.analyzeCalls.length, 0, 'SELECT_REPO must never trigger analyzeCode');
+    assert.equal(h.createdWorktrees.length, 0);
+    const updated = h.db.getCase(seeded.case_id);
+    assert.equal(updated.state, CASE_STATES.PENDING_APPROVAL);
+    assert.equal(updated.repo_id, 'repo-wt');
+    assert.equal(updated.payload.selectedRepoId, 'repo-wt');
+
+    const patch = h.patchedCards.at(-1);
+    const patchJson = JSON.stringify(patch.card);
+    assert.ok(patchJson.includes('Debug_WT_CAN'), 'Dropdown must refresh to repo-wt branches');
+    assert.ok(patchJson.includes('⚡ 快速查代码（~1-3分钟）：vmh_ct3k_wt'));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('Phase B-3: APPROVE_RECOMMENDED_REPO validation (empty branch, manual override exact/unique, ambiguous narrowing, invalid/not_found)', async () => {
+  const h = createHarness();
+  try {
+    h.orchestrator.start();
+    const seeded = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_val_1',
+      inbox_card_msg_id: 'om_card_val_1',
+      triage_json: {
+        intent: INTENTS.READY_CODE_QA,
+        summary: '参数确认',
+        recommended_repo_ids: ['repo-ups'],
+      },
+      payload: {
+        trigger: 'message',
+        recommendedRepoId: 'repo-ups',
+        selectedRepoId: 'repo-ups',
+        ownerNotes: '',
+        enriched: { combinedText: '参数确认' },
+      },
+    });
+
+    // 1. Both branch_select and branch_input empty -> stays in PENDING_APPROVAL, inline notice, preserves extra_guidance
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({
+        branch_select: '',
+        branch_input: '',
+        extra_guidance: '保留这条补充分析提示',
+      }),
+    });
+    assert.equal(h.analyzeCalls.length, 0);
+    assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.PENDING_APPROVAL);
+    assert.equal(h.db.getCase(seeded.case_id).payload.ownerNotes, '保留这条补充分析提示');
+    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('请先从下拉框选择目标分支'));
+
+    // 2. Ambiguous manual input ('_' matches Dev_zy and Customization_天科纳能_V156) -> narrows dropdown
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({
+        branch_select: 'refs/heads/main',
+        branch_input: '_',
+        extra_guidance: '',
+      }),
+    });
+    assert.equal(h.analyzeCalls.length, 0);
+    assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.PENDING_APPROVAL);
+    const ambigCard = h.patchedCards.at(-1).card;
+    assert.ok(JSON.stringify(ambigCard).includes('命中 2 个分支'));
+    const ambigSelect = ambigCard.body.elements
+      .find((e) => e.tag === 'form')
+      .elements.find((e) => e.name === 'branch_select');
+    assert.equal(ambigSelect.options.length, 2);
+
+    // 3. Invalid manual input ('bad..ref') -> inline invalid notice, preserves branchInputDefault
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({
+        branch_select: '',
+        branch_input: 'bad..ref',
+        extra_guidance: '',
+      }),
+    });
+    assert.equal(h.analyzeCalls.length, 0);
+    const invalidCard = h.patchedCards.at(-1).card;
+    assert.ok(JSON.stringify(invalidCard).includes('分支输入格式不合法'));
+    const invalidInput = invalidCard.body.elements
+      .find((e) => e.tag === 'form')
+      .elements.find((e) => e.name === 'branch_input');
+    assert.equal(invalidInput.default_value, 'bad..ref');
+
+    // 4. Not-found manual input -> inline not-found notice
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({
+        branch_select: 'refs/heads/main',
+        branch_input: 'nonexistent_branch_xyz',
+        extra_guidance: '',
+      }),
+    });
+    assert.equal(h.analyzeCalls.length, 0);
+    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('未找到与 `nonexistent_branch_xyz` 匹配的分支'));
+
+    // 5. Manual unique/exact input overrides branch_select ('Dev_zy' overrides 'refs/heads/main')
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({
+        branch_select: 'refs/heads/main',
+        branch_input: 'Dev_zy',
+        extra_guidance: '',
+      }),
+    });
+    assert.equal(h.analyzeCalls.length, 1);
+    assert.equal(h.createdWorktrees[0].ref, 'refs/heads/Dev_zy');
+    assert.ok(h.analyzeCalls[0].prompt.includes('Owner notes:\n保留这条补充分析提示'));
+    assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('Phase B-4: finally cleanup guarantee on analyzeCode failure + REANALYZE recovery on saved repo & branch', async () => {
+  let failOnce = true;
+  const h = createHarness({
+    analyzeHandler: async () => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('simulated analyzeCode crash');
+      }
+      return {
+        conversationId: 'conv_after_crash',
+        structured: {
+          internal_analysis: '恢复分析成功',
+          evidence_files: ['src/app.c:10'],
+          external_reply_draft: '已排查完成',
+          needs_more_info: false,
+          followup_questions: [],
+        },
+      };
+    },
+  });
+
+  try {
+    h.orchestrator.start();
+    const seeded = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_finally_1',
+      inbox_card_msg_id: 'om_card_finally_1',
+      triage_json: {
+        intent: INTENTS.READY_CODE_QA,
+        summary: '故障分析',
+        recommended_repo_ids: ['repo-ups'],
+      },
+      payload: {
+        trigger: 'message',
+        recommendedRepoId: 'repo-ups',
+        selectedRepoId: 'repo-ups',
+        enriched: { combinedText: '故障分析' },
+      },
+    });
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({
+        branch_select: 'refs/heads/Dev_zy',
+        branch_input: '',
+        extra_guidance: '',
+      }),
+    });
+
+    assert.equal(h.createdWorktrees.length, 1);
+    assert.equal(
+      h.removedWorktrees.length,
+      1,
+      'removeDetachedWorktree must run in finally even when analyzeCode throws'
+    );
+    assert.equal(h.removedWorktrees[0].worktreePath, h.createdWorktrees[0].worktreePath);
+
+    const errored = h.db.getCase(seeded.case_id);
+    assert.equal(errored.state, CASE_STATES.ERROR);
+    assert.equal(errored.repo_id, 'repo-ups');
+    assert.equal(errored.payload.selectedBranch?.ref, 'refs/heads/Dev_zy');
+
+    // Click REANALYZE -> re-runs on saved repo_id + selectedBranch with fresh snapshot
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({ action: CARD_ACTIONS.REANALYZE, caseId: seeded.case_id }),
+    });
+
+    assert.equal(h.analyzeCalls.length, 2);
+    assert.equal(h.createdWorktrees.length, 2);
+    assert.equal(h.removedWorktrees.length, 2);
+    assert.equal(h.createdWorktrees[1].ref, 'refs/heads/Dev_zy');
+    assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('Phase B-5: Real temp git repo E2E (dirty worktree isolation, Chinese branch snapshot, cleanup, orphan cleanup)', async () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-agy-e2e-git-'));
+  const repoDir = path.join(tmpBase, 'real-repo');
+  const ephemeralRoot = path.join(tmpBase, 'wt-root');
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Test User',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test User',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  };
+  const runGit = (args) =>
+    execFileSync('git', ['-C', repoDir, ...args], { env: gitEnv, encoding: 'utf8' }).trim();
+
+  fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+  execFileSync('git', ['init', '-b', 'main', repoDir], { env: gitEnv, encoding: 'utf8' });
+  fs.writeFileSync(path.join(repoDir, 'src', 'protect.c'), '#define E03_LIMIT 400 // main_v1\n', 'utf8');
+  runGit(['add', '.']);
+  runGit(['commit', '-m', 'init main']);
+
+  runGit(['checkout', '-b', 'Customization_天科纳能_V156']);
+  fs.writeFileSync(
+    path.join(repoDir, 'src', 'protect.c'),
+    '#define E03_LIMIT 450 // tianke_v156\n',
+    'utf8'
+  );
+  runGit(['add', '.']);
+  runGit(['commit', '-m', 'tianke customization']);
+  const tiankeShortSha = runGit(['rev-parse', '--short=7', 'HEAD']);
+
+  runGit(['checkout', 'main']);
+  // Dirty edits and untracked file on primary repo must NEVER leak into snapshot or get wiped
+  fs.writeFileSync(
+    path.join(repoDir, 'src', 'protect.c'),
+    '#define E03_LIMIT 999 // DIRTY_UNCOMMITTED_EDIT\n',
+    'utf8'
+  );
+  fs.writeFileSync(path.join(repoDir, 'dirty.tmp'), 'keep me intact', 'utf8');
+
+  // Seed an orphan directory inside ephemeralRoot to verify startup cleanup
+  const orphanDir = path.join(ephemeralRoot, 'orphan-stale-wt');
+  fs.mkdirSync(orphanDir, { recursive: true });
+  fs.writeFileSync(path.join(orphanDir, 'junk.txt'), 'stale', 'utf8');
+
+  const realGitManager = createGitBranchManager({ ephemeralRoot });
+  const nowMs = Date.now();
+  let capturedSnapshotPath = '';
+  let capturedSnapshotContent = '';
+  let capturedDirtyExistsInSnapshot = true;
+
+  const h = createHarness({
+    gitManager: realGitManager,
+    repos: [{ id: 'repo-real', label: 'RealRepo', path: repoDir, hint: 'Real temp git repo' }],
+    searchUsersHandler: async () => ({
+      ok: true,
+      data: {
+        ok: true,
+        data: { users: [{ open_id: 'ou_tk', name: '天科同事', p2p_chat_id: 'oc_p2p_tk' }] },
+      },
+    }),
+    listChatHandler: async () => ({
+      ok: true,
+      data: {
+        ok: true,
+        data: {
+          messages: [
+            {
+              message_id: 'om_tk_1',
+              sender_id: 'ou_tk',
+              sender_name: '天科同事',
+              message_type: 'text',
+              content: '天科纳能 V156 的 E03 阈值是多少？',
+              create_time: String(nowMs - 10000),
+            },
+          ],
+          has_more: false,
+          page_token: '',
+        },
+      },
+    }),
+    extractDemandWindowHandler: async () => ({
+      conversationId: 'conv_dw_real',
+      structured: {
+        decision: INTENTS.READY_CODE_QA,
+        start_message_id: 'om_tk_1',
+        end_message_id: 'om_tk_1',
+        time_range_label: '刚刚',
+        problem_summary: '天科纳能 V156 报 E03 阈值确认',
+        demand_summary: '核对 Customization_天科纳能_V156 分支保护阈值',
+        recommended_repo_ids: ['repo-real'],
+        recommendation_reason: '唯一配置仓库',
+        branch_hints: ['天科纳能'],
+        missing_info: [],
+        suggested_followup_reply: '',
+        task_draft: { summary: '', description: '', due_iso: '' },
+        confidence: 'HIGH',
+      },
+    }),
+    analyzeHandler: async ({ repoPath, prompt }) => {
+      capturedSnapshotPath = repoPath;
+      assert.notEqual(path.resolve(repoPath), path.resolve(repoDir));
+      assert.ok(path.resolve(repoPath).startsWith(path.resolve(ephemeralRoot)));
+      assert.ok(fs.existsSync(repoPath), 'Snapshot worktree must exist during analyzeCode');
+      capturedSnapshotContent = fs.readFileSync(path.join(repoPath, 'src', 'protect.c'), 'utf8');
+      capturedDirtyExistsInSnapshot = fs.existsSync(path.join(repoPath, 'dirty.tmp'));
+      assert.ok(prompt.includes('Customization_天科纳能_V156'));
+      return {
+        conversationId: 'conv_real_qa',
+        structured: {
+          internal_analysis: '实测分支阈值为 450',
+          evidence_files: ['src/protect.c:1'],
+          external_reply_draft: '天科纳能 V156 分支中 E03 保护阈值为 450。',
+          needs_more_info: false,
+          followup_questions: [],
+          confidence: 'HIGH',
+        },
+      };
+    },
+  });
+
+  try {
+    h.orchestrator.start();
+    // Wait briefly for non-blocking startup orphan cleanup
+    await sleep(80);
+    assert.equal(fs.existsSync(orphanDir), false, 'Startup cleanupOrphanWorktrees must remove orphan dir');
+
+    await h.orchestrator.handleMessage({
+      message_id: 'om_real_lookup_1',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '天科同事 E03',
+      create_time: String(nowMs),
+    });
+
+    const c = h.db.listRecentCases(5)[0];
+    assert.equal(c.state, CASE_STATES.PENDING_APPROVAL);
+    assert.equal(c.payload.selectedBranchRef, 'refs/heads/Customization_天科纳能_V156');
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: c.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({
+        branch_select: 'refs/heads/Customization_天科纳能_V156',
+        branch_input: '',
+        extra_guidance: '',
+      }),
+    });
+
+    assert.ok(capturedSnapshotContent.includes('tianke_v156'));
+    assert.equal(capturedSnapshotContent.includes('DIRTY_UNCOMMITTED_EDIT'), false);
+    assert.equal(capturedDirtyExistsInSnapshot, false);
+
+    // After completion: ephemeral snapshot removed, primary dirty files untouched
+    assert.equal(fs.existsSync(capturedSnapshotPath), false, 'Detached worktree must be removed after analysis');
+    assert.ok(
+      fs.readFileSync(path.join(repoDir, 'src', 'protect.c'), 'utf8').includes('DIRTY_UNCOMMITTED_EDIT'),
+      'Primary repo dirty edits must remain untouched'
+    );
+    assert.equal(fs.readFileSync(path.join(repoDir, 'dirty.tmp'), 'utf8'), 'keep me intact');
+
+    const reviewCardJson = JSON.stringify(h.patchedCards.at(-1).card);
+    assert.ok(reviewCardJson.includes('Customization_天科纳能_V156'));
+    assert.ok(reviewCardJson.includes(tiankeShortSha));
+  } finally {
+    await h.cleanup();
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('L2-1: formatAttachmentsSummary hides img_v3_* hashes into count while keeping xlsx preview and doc excerpt', async () => {
+  const h = createHarness();
+  try {
+    h.orchestrator.start();
+    const seeded = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_att_1',
+      inbox_card_msg_id: 'om_card_att_1',
+      triage_json: {
+        intent: INTENTS.READY_CODE_QA,
+        summary: '带图片与表格的故障排查',
+        recommended_repo_ids: ['repo-ups'],
+      },
+      payload: {
+        trigger: 'message',
+        recommendedRepoId: 'repo-ups',
+        selectedRepoId: 'repo-ups',
+        enriched: {
+          combinedText: '现场截图和参数表如下',
+          attachmentPreviews: [
+            { type: 'image', name: 'img_v3_02a1b2c3.jpg', status: 'image', previewText: '' },
+            { type: 'image', key: 'img_v3_02d4e5f6', previewText: '' },
+            { status: 'image', name: 'img_v3_02g7h8i9.png' },
+            { name: 'img_v3_02j0k1l2.webp' },
+            { type: 'file', name: '保护参数表.xlsx', previewText: 'Sheet1: E03_LIMIT=450' },
+          ],
+          docExcerpts: [
+            { title: '逆变器故障码规格书', url: 'https://example.feishu.cn/docx/doc1' },
+          ],
+        },
+      },
+    });
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.SELECT_REPO,
+        caseId: seeded.case_id,
+        repoId: 'repo-ups',
+      }),
+    });
+
+    const cardJson = JSON.stringify(h.patchedCards.at(-1).card);
+    assert.ok(
+      cardJson.includes('共 4 张（代码分析时将一并读取）'),
+      'Card must aggregate opaque image attachments into a count'
+    );
+    assert.ok(cardJson.includes('保护参数表.xlsx'));
+    assert.ok(cardJson.includes('Sheet1: E03_LIMIT=450'));
+    assert.ok(cardJson.includes('逆变器故障码规格书'));
+    assert.equal(cardJson.includes('img_v3_'), false, 'Card must never expose raw img_v3_ hashes');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('L2-2: Compact default branch dropdown (6 options) + non-blocking prewarmRepoBranches for other platforms', async () => {
+  const threeRepos = [
+    { id: 'repo-ups', label: '6-10k-ups-hv-single', path: 'C:\\repos\\ups', hint: 'UPS' },
+    { id: 'repo-wt', label: 'vmh_ct3k_wt', path: 'C:\\repos\\wt', hint: 'WT' },
+    { id: 'repo-3ph', label: 'hybrid-15k-3ph', path: 'C:\\repos\\3ph', hint: '3PH' },
+  ];
+
+  const manyBranches = [
+    {
+      ref: 'refs/heads/main',
+      shortName: 'main',
+      refShort: 'main',
+      shortSha: 'aaa0001',
+      fullSha: 'aaa0001000000000000000000000000000000000',
+      committerUnix: 1732400000,
+      committerDate: '2026-11-24',
+      source: 'local+origin',
+      hasDivergedPeer: false,
+      isCheckedOut: true,
+    },
+    {
+      ref: 'refs/heads/Feature_E03_Hotfix',
+      shortName: 'Feature_E03_Hotfix',
+      refShort: 'Feature_E03_Hotfix',
+      shortSha: 'bbb0002',
+      fullSha: 'bbb0002000000000000000000000000000000000',
+      committerUnix: 1732390000,
+      committerDate: '2026-11-24',
+      source: 'local',
+      hasDivergedPeer: false,
+      isCheckedOut: false,
+    },
+  ];
+  for (let i = 1; i <= 16; i += 1) {
+    const idxStr = String(i).padStart(2, '0');
+    manyBranches.push({
+      ref: `refs/heads/branch_${idxStr}`,
+      shortName: `branch_${idxStr}`,
+      refShort: `branch_${idxStr}`,
+      shortSha: `ccc00${idxStr}`,
+      fullSha: `ccc00${idxStr}000000000000000000000000000000000`,
+      committerUnix: 1732380000 - i * 1000,
+      committerDate: '2026-11-23',
+      source: 'local',
+      hasDivergedPeer: false,
+      isCheckedOut: false,
+    });
+  }
+
+  const prewarmCalls = [];
+  const customGitManager = {
+    formatBranchOptionLabel,
+    rankBranchCandidates,
+    resolveManualBranchInput,
+    async listRepoBranches() {
+      return [...manyBranches];
+    },
+    async prewarmRepoBranches(otherRepos) {
+      prewarmCalls.push(otherRepos.map((r) => r.id));
+      return { warmed: otherRepos.length, failed: 0 };
+    },
+    async createDetachedWorktree({ repoPath, branchRef }) {
+      const matched = manyBranches.find((b) => b.ref === branchRef) || manyBranches[0];
+      return {
+        worktreePath: path.join(os.tmpdir(), 'feishu-agy-wt-l2', matched.shortName),
+        repoPath,
+        ref: branchRef,
+        commitSha: matched.fullSha,
+        shortSha: matched.shortSha,
+      };
+    },
+    async removeDetachedWorktree() {},
+    async cleanupOrphanWorktrees() {
+      return { removedEntries: [], prunedRepos: [], errors: [] };
+    },
+  };
+
+  const h = createHarness({
+    repos: threeRepos,
+    gitManager: customGitManager,
+    triageHandler: async () => ({
+      conversationId: 'conv_l2_2',
+      structured: {
+        intent: INTENTS.READY_CODE_QA,
+        summary: 'E03 故障排查',
+        recommended_repo_ids: ['repo-ups'],
+        recommendation_reason: '匹配 UPS',
+        branch_hints: ['Feature_E03_Hotfix'],
+        missing_info: [],
+        suggested_followup_reply: '',
+        task_draft: { summary: '', description: '', due_iso: '' },
+        confidence: 'HIGH',
+      },
+    }),
+  });
+
+  try {
+    h.orchestrator.start();
+    h.eventBus.emit('message', {
+      message_id: 'om_l2_2_1',
+      chat_id: 'oc_grp_l2_2',
+      chat_type: 'group',
+      sender_id: COLLEAGUE_ID,
+      sender_name: '张工',
+      sender_type: 'user',
+      message_type: 'text',
+      content: '@Joey 查一下 Feature_E03_Hotfix',
+      create_time: '1000',
+    });
+    await sleep(60);
+
+    const approvalCard = h.patchedCards.find(
+      (p) => p.card.header.title.content === '请确认目标平台与分支'
+    )?.card;
+    assert.ok(approvalCard);
+
+    const selectEl = approvalCard.body.elements
+      .find((e) => e.tag === 'form')
+      .elements.find((e) => e.name === 'branch_select');
+    assert.equal(selectEl.options.length, 6, 'Default dropdown must cap to 6 concise options');
+    assert.equal(selectEl.options[0].value, 'refs/heads/Feature_E03_Hotfix');
+    assert.equal(selectEl.options[1].value, 'refs/heads/main');
+
+    assert.equal(prewarmCalls.length, 1, 'prewarmRepoBranches must be triggered once');
+    assert.deepEqual(prewarmCalls[0], ['repo-wt', 'repo-3ph']);
+
+    // Branches outside the 6-item dropdown remain searchable via manual branch_input
+    const c = h.db.listRecentCases(5)[0];
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: c.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({
+        branch_select: '',
+        branch_input: 'branch_16',
+        extra_guidance: '',
+      }),
+    });
+    assert.equal(h.analyzeCalls.length, 1);
+    assert.ok(h.analyzeCalls[0].prompt.includes('branch_16'));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('L2-3: SELECT_REPO latest-wins coalescing skips intermediate platform and lands on latest click', async () => {
+  const threeRepos = [
+    { id: 'repo-a', label: 'Repo A', path: 'C:\\repos\\a', hint: 'A' },
+    { id: 'repo-b', label: 'Repo B', path: 'C:\\repos\\b', hint: 'B' },
+    { id: 'repo-c', label: 'Repo C', path: 'C:\\repos\\c', hint: 'C' },
+  ];
+  const h = createHarness({ repos: threeRepos });
+
+  try {
+    h.orchestrator.start();
+    const seeded = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_coal_1',
+      inbox_card_msg_id: 'om_card_coal_1',
+      triage_json: {
+        intent: INTENTS.READY_CODE_QA,
+        summary: '并发切换平台测试',
+        recommended_repo_ids: ['repo-a'],
+      },
+      payload: {
+        trigger: 'message',
+        recommendedRepoId: 'repo-a',
+        selectedRepoId: 'repo-a',
+        enriched: { combinedText: '并发切换测试' },
+      },
+    });
+
+    let releaseFirstPatch;
+    const firstPatchStarted = new Promise((resolveStart) => {
+      const origPatch = h.orchestrator.larkCli.patchInteractiveCard.bind(h.orchestrator.larkCli);
+      let callCount = 0;
+      h.orchestrator.larkCli.patchInteractiveCard = async (opts) => {
+        callCount += 1;
+        if (callCount === 1) {
+          resolveStart();
+          await new Promise((resolvePause) => {
+            releaseFirstPatch = resolvePause;
+          });
+        }
+        return origPatch(opts);
+      };
+    });
+
+    const p1 = h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.SELECT_REPO,
+        caseId: seeded.case_id,
+        repoId: 'repo-a',
+      }),
+    });
+    await firstPatchStarted;
+
+    // Rapidly click repo-b then repo-c while repo-a card render is in-flight
+    const p2 = h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.SELECT_REPO,
+        caseId: seeded.case_id,
+        repoId: 'repo-b',
+      }),
+    });
+    const p3 = h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.SELECT_REPO,
+        caseId: seeded.case_id,
+        repoId: 'repo-c',
+      }),
+    });
+
+    releaseFirstPatch();
+    await Promise.all([p1, p2, p3]);
+
+    const finalCase = h.db.getCase(seeded.case_id);
+    assert.equal(finalCase.payload.selectedRepoId, 'repo-c');
+    assert.equal(finalCase.repo_id, 'repo-c');
+    assert.equal(h.analyzeCalls.length, 0);
+
+    const listedRepoPaths = h.branchCalls.map((c) => c.repoPath);
+    assert.equal(
+      listedRepoPaths.some((p) => p.endsWith('\\b')),
+      false,
+      'Coalesced intermediate repo-b must be skipped'
+    );
+    assert.ok(listedRepoPaths.some((p) => p.endsWith('\\a')));
+    assert.ok(listedRepoPaths.some((p) => p.endsWith('\\c')));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('L2-4: Concurrent duplicate side-effect actions (APPROVE, CREATE_TASK, COPY_REPLY) remain strictly blocked', async () => {
+  let resolveAnalyzeEntered;
+  const analyzeStarted = new Promise((r) => {
+    resolveAnalyzeEntered = r;
+  });
+  let finishAnalyze;
+
+  let resolveTaskEntered;
+  const taskStarted = new Promise((r) => {
+    resolveTaskEntered = r;
+  });
+  let finishTask;
+
+  let resolveReplyEntered;
+  const replyStarted = new Promise((r) => {
+    resolveReplyEntered = r;
+  });
+  let finishReply;
+
+  const h = createHarness({
+    analyzeHandler: async () => {
+      resolveAnalyzeEntered();
+      await new Promise((r) => {
+        finishAnalyze = r;
+      });
+      return {
+        conversationId: 'conv_dup_1',
+        structured: {
+          internal_analysis: '分析结果',
+          evidence_files: ['src/app.c:1'],
+          external_reply_draft: '建议核查',
+          needs_more_info: false,
+          followup_questions: [],
+        },
+      };
+    },
+    createTaskHandler: async (opts) => {
+      resolveTaskEntered();
+      await new Promise((r) => {
+        finishTask = r;
+      });
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          data: { task: { guid: 'task_dup_1', summary: opts.summary, url: 'https://feishu.cn/task/1' } },
+        },
+      };
+    },
+    sendPlainTextHandler: async () => {
+      resolveReplyEntered();
+      await new Promise((r) => {
+        finishReply = r;
+      });
+      return { ok: true, data: { ok: true, data: { message_id: 'om_sent_dup_1' } } };
+    },
+  });
+
+  try {
+    h.orchestrator.start();
+
+    // 1. Concurrent APPROVE_RECOMMENDED_REPO
+    const approveCase = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_dup_app_1',
+      inbox_card_msg_id: 'om_card_dup_app_1',
+      triage_json: { intent: INTENTS.READY_CODE_QA, summary: '并发审批测试', recommended_repo_ids: ['repo-ups'] },
+      payload: { trigger: 'message', recommendedRepoId: 'repo-ups', selectedRepoId: 'repo-ups', enriched: { combinedText: '测试' } },
+    });
+    const a1 = h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: approveCase.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({ branch_select: 'refs/heads/main', branch_input: '', extra_guidance: '' }),
+    });
+    await analyzeStarted;
+    const a2 = h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: approveCase.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({ branch_select: 'refs/heads/main', branch_input: '', extra_guidance: '' }),
+    });
+    finishAnalyze();
+    await Promise.all([a1, a2]);
+    assert.equal(h.analyzeCalls.length, 1, 'Duplicate APPROVE_RECOMMENDED_REPO must invoke analyzeCode strictly once');
+
+    // 2. Concurrent CONFIRM_CREATE_TASK
+    const taskCase = h.db.createCase({
+      state: CASE_STATES.PENDING_TASK_CONFIRM,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_dup_task_1',
+      inbox_card_msg_id: 'om_card_dup_task_1',
+      triage_json: {
+        intent: INTENTS.CREATE_TASK,
+        summary: '并发建单',
+        task_draft: { summary: '跟进逆变器测试', description: '详情', due_iso: '' },
+      },
+      payload: { trigger: 'message', enriched: { combinedText: '并发建单' } },
+    });
+    const t1 = h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: taskCase.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.CONFIRM_CREATE_TASK,
+      form_value: JSON.stringify({ task_summary: '跟进逆变器测试', task_description: '详情', task_due: '' }),
+    });
+    await taskStarted;
+    const t2 = h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: taskCase.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.CONFIRM_CREATE_TASK,
+      form_value: JSON.stringify({ task_summary: '跟进逆变器测试', task_description: '详情', task_due: '' }),
+    });
+    finishTask();
+    await Promise.all([t1, t2]);
+    assert.equal(h.createdTasks.length, 1, 'Duplicate CONFIRM_CREATE_TASK must create strictly 1 task');
+
+    // 3. Concurrent CONFIRM_COPY_REPLY
+    const replyCase = h.db.createCase({
+      state: CASE_STATES.PENDING_REPLY_REVIEW,
+      source_chat_id: 'oc_dm_colleague',
+      source_msg_id: 'om_dup_rep_1',
+      inbox_card_msg_id: 'om_card_dup_rep_1',
+      triage_json: { intent: INTENTS.READY_CODE_QA, summary: '并发回复' },
+      payload: {
+        trigger: 'message',
+        analysis: { external_reply_draft: '已排查完成' },
+        enriched: { combinedText: '并发回复' },
+      },
+    });
+    const r1 = h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: replyCase.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.CONFIRM_COPY_REPLY,
+      form_value: JSON.stringify({ reply_draft: '最终确认回复' }),
+    });
+    await replyStarted;
+    const r2 = h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: replyCase.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.CONFIRM_COPY_REPLY,
+      form_value: JSON.stringify({ reply_draft: '最终确认回复' }),
+    });
+    finishReply();
+    await Promise.all([r1, r2]);
+    assert.equal(h.sentPlainTexts.length, 1, 'Duplicate CONFIRM_COPY_REPLY must send strictly 1 reply');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('L2-5: APPROVE_RECOMMENDED_REPO cache-miss refresh fallback retries with bypassCache=true before failing', async () => {
+  const cachedBranches = [
+    {
+      ref: 'refs/heads/main',
+      shortName: 'main',
+      refShort: 'main',
+      shortSha: '111aaaa',
+      fullSha: '111aaaa000000000000000000000000000000000',
+      committerUnix: 1732400000,
+      committerDate: '2026-11-24',
+      source: 'local+origin',
+      hasDivergedPeer: false,
+      isCheckedOut: true,
+    },
+  ];
+  const freshBranches = [
+    ...cachedBranches,
+    {
+      ref: 'refs/heads/Dev_hotfix_new',
+      shortName: 'Dev_hotfix_new',
+      refShort: 'Dev_hotfix_new',
+      shortSha: '999ffff',
+      fullSha: '999ffff000000000000000000000000000000000',
+      committerUnix: 1732450000,
+      committerDate: '2026-11-24',
+      source: 'local',
+      hasDivergedPeer: false,
+      isCheckedOut: false,
+    },
+  ];
+
+  const listCalls = [];
+  const customGitManager = {
+    formatBranchOptionLabel,
+    rankBranchCandidates,
+    resolveManualBranchInput,
+    async listRepoBranches(repoPath, opts = {}) {
+      listCalls.push({ repoPath, bypassCache: Boolean(opts?.bypassCache) });
+      return opts?.bypassCache ? [...freshBranches] : [...cachedBranches];
+    },
+    async createDetachedWorktree({ repoPath, branchRef }) {
+      const matched = freshBranches.find((b) => b.ref === branchRef) || freshBranches[0];
+      return {
+        worktreePath: path.join(os.tmpdir(), 'feishu-agy-wt-miss', matched.shortName),
+        repoPath,
+        ref: branchRef,
+        commitSha: matched.fullSha,
+        shortSha: matched.shortSha,
+      };
+    },
+    async removeDetachedWorktree() {},
+    async cleanupOrphanWorktrees() {
+      return { removedEntries: [], prunedRepos: [], errors: [] };
+    },
+  };
+
+  const h = createHarness({ gitManager: customGitManager });
+  try {
+    h.orchestrator.start();
+
+    // 1. Manual branch_input cache-miss -> bypassCache refresh finds Dev_hotfix_new
+    const case1 = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_miss_1',
+      inbox_card_msg_id: 'om_card_miss_1',
+      triage_json: { intent: INTENTS.READY_CODE_QA, summary: '新分支缓存刷新测试', recommended_repo_ids: ['repo-ups'] },
+      payload: { trigger: 'message', recommendedRepoId: 'repo-ups', selectedRepoId: 'repo-ups', enriched: { combinedText: '测试' } },
+    });
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: case1.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({
+        branch_select: 'refs/heads/main',
+        branch_input: 'Dev_hotfix_new',
+        extra_guidance: '',
+      }),
+    });
+
+    assert.equal(listCalls.length, 2);
+    assert.equal(listCalls[0].bypassCache, false);
+    assert.equal(listCalls[1].bypassCache, true);
+    assert.equal(h.analyzeCalls.length, 1);
+    assert.ok(h.analyzeCalls[0].prompt.includes('Dev_hotfix_new'));
+    assert.equal(h.db.getCase(case1.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
+
+    // 2. branch_select missing from stale cache -> bypassCache refresh finds Dev_hotfix_new
+    listCalls.length = 0;
+    const case2 = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_miss_2',
+      inbox_card_msg_id: 'om_card_miss_2',
+      triage_json: { intent: INTENTS.READY_CODE_QA, summary: '下拉分支缓存刷新测试', recommended_repo_ids: ['repo-ups'] },
+      payload: { trigger: 'message', recommendedRepoId: 'repo-ups', selectedRepoId: 'repo-ups', enriched: { combinedText: '测试' } },
+    });
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: case2.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({
+        branch_select: 'refs/heads/Dev_hotfix_new',
+        branch_input: '',
+        extra_guidance: '',
+      }),
+    });
+
+    assert.equal(listCalls.length, 2);
+    assert.equal(listCalls[0].bypassCache, false);
+    assert.equal(listCalls[1].bypassCache, true);
+    assert.equal(h.analyzeCalls.length, 2);
+    assert.equal(h.db.getCase(case2.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('GATE-2 & GATE-4: _analyzeCaseRepo passes extraAddDirs only when attachments exist, and _runDemandWindowPipeline keeps pos 1104->1105->1106 order', async () => {
+  const h = createHarness({
+    searchUsersHandler: async () => ({
+      ok: true,
+      data: {
+        ok: true,
+        data: {
+          users: [
+            {
+              open_id: COLLEAGUE_ID,
+              p2p_chat_id: 'oc_p2p_colleague',
+              localized_name: '张三',
+            },
+          ],
+        },
+      },
+    }),
+    listChatHandler: async () => ({
+      ok: true,
+      data: {
+        ok: true,
+        data: {
+          has_more: false,
+          page_token: '',
+          messages: [
+            {
+              message_id: 'om_1106',
+              chat_id: 'oc_p2p_colleague',
+              create_time: '2026-11-24 16:15',
+              message_position: 1106,
+              sender: { id: COLLEAGUE_ID, name: '张三' },
+              msg_type: 'text',
+              content: '软启时间是多少来着',
+            },
+            {
+              message_id: 'om_1105',
+              chat_id: 'oc_p2p_colleague',
+              create_time: '2026-11-24 16:15',
+              message_position: 1105,
+              sender: { id: COLLEAGUE_ID, name: '张三' },
+              msg_type: 'image',
+              content: '',
+            },
+            {
+              message_id: 'om_1104',
+              chat_id: 'oc_p2p_colleague',
+              create_time: '2026-11-24 16:15',
+              message_position: 1104,
+              sender: { id: COLLEAGUE_ID, name: '张三' },
+              msg_type: 'text',
+              content: '没事 不用了',
+            },
+          ],
+        },
+      },
+    }),
+    extractDemandWindowHandler: async () => ({
+      conversationId: 'conv_dw_order',
+      structured: {
+        decision: INTENTS.READY_CODE_QA,
+        start_message_id: 'om_1104',
+        end_message_id: 'om_1106',
+        time_range_label: '2026-11-24 16:15',
+        problem_summary: '询问软启时间',
+        demand_summary: '查询固件软启时间',
+        recommended_repo_ids: ['repo-ups'],
+        recommendation_reason: '匹配 UPS 固件',
+        missing_info: [],
+        suggested_followup_reply: '',
+        task_draft: { summary: '', description: '', due_iso: '' },
+        confidence: 'HIGH',
+      },
+    }),
+  });
+
+  try {
+    h.orchestrator.start();
+
+    // 1. Verify _analyzeCaseRepo passes extraAddDirs: [resourceDir] when local attachment exists, and [] when empty
+    const caseWithAttachment = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_att_1',
+      inbox_card_msg_id: 'om_card_att_1',
+      triage_json: { intent: INTENTS.READY_CODE_QA, summary: '带附件排查', recommended_repo_ids: ['repo-ups'] },
+      payload: {
+        trigger: 'message',
+        recommendedRepoId: 'repo-ups',
+        selectedRepoId: 'repo-ups',
+        enriched: {
+          combinedText: '见日志附件',
+          attachments: [{ message_id: 'om_att_1', key: 'k1', type: 'file', local_path: path.join(h.orchestrator.resourceDir, 'a.log') }],
+        },
+      },
+    });
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: caseWithAttachment.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({ branch_select: 'refs/heads/main', branch_input: '', extra_guidance: '' }),
+    });
+
+    assert.equal(h.analyzeCalls.length, 1);
+    assert.deepEqual(h.analyzeCalls[0].extraAddDirs, [h.orchestrator.resourceDir]);
+
+    const caseWithoutAttachment = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_no_att_1',
+      inbox_card_msg_id: 'om_card_no_att_1',
+      triage_json: { intent: INTENTS.READY_CODE_QA, summary: '无附件排查', recommended_repo_ids: ['repo-ups'] },
+      payload: {
+        trigger: 'message',
+        recommendedRepoId: 'repo-ups',
+        selectedRepoId: 'repo-ups',
+        enriched: { combinedText: '纯文本问题', attachments: [] },
+      },
+    });
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: caseWithoutAttachment.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({ branch_select: 'refs/heads/main', branch_input: '', extra_guidance: '' }),
+    });
+
+    assert.equal(h.analyzeCalls.length, 2);
+    assert.deepEqual(h.analyzeCalls[1].extraAddDirs, []);
+
+    // 2. Verify _runDemandWindowPipeline preserves pos 1104 -> 1105 -> 1106 order in extractDemandWindow prompt and materialized window
+    h.eventBus.emit('message', {
+      message_id: 'om_lookup_order_1',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '张三',
+      create_time: '5000',
+    });
+
+    await sleep(90);
+
+    assert.equal(h.demandWindowCalls.length, 1);
+    const prompt = h.demandWindowCalls[0];
+    const idx1104 = prompt.indexOf('[id:om_1104]');
+    const idx1105 = prompt.indexOf('[id:om_1105]');
+    const idx1106 = prompt.indexOf('[id:om_1106]');
+    assert.ok(idx1104 !== -1 && idx1105 !== -1 && idx1106 !== -1);
+    assert.ok(idx1104 < idx1105 && idx1105 < idx1106, 'Prompt timeline must be in 1104 -> 1105 -> 1106 order');
+
+    const lookupCase = h.db.listRecentCases(5).find((c) => c.source_msg_id === 'om_lookup_order_1');
+    assert.ok(lookupCase);
+    assert.deepEqual(
+      lookupCase.payload.enriched.rawMessages.map((m) => m.message_id),
+      ['om_1104', 'om_1105', 'om_1106']
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('Stage2-1: Same-branch HEAD match routes directly to projectSubdir with sameBranchMcp=true and skips detached worktree', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-same-branch-'));
+  const repoDir = path.join(tempRoot, 'vmhct6ku');
+  const projectSubdir = path.join(repoDir, 'InvertProject');
+  fs.mkdirSync(path.join(projectSubdir, '.codegraph'), { recursive: true });
+  fs.writeFileSync(path.join(projectSubdir, 'main.c'), 'void main(void) {}\n', 'utf8');
+
+  const headSha = '111aaaa000000000000000000000000000000000';
+  const branch = {
+    ref: 'refs/heads/main',
+    shortName: 'main',
+    refShort: 'main',
+    shortSha: '111aaaa',
+    fullSha: headSha,
+    committerUnix: 1732400000,
+    committerDate: '2026-11-24',
+    source: 'local+origin',
+    hasDivergedPeer: false,
+    isCheckedOut: true,
+  };
+  const createdWorktrees = [];
+  const customGitManager = {
+    formatBranchOptionLabel,
+    rankBranchCandidates,
+    resolveManualBranchInput,
+    async listRepoBranches() {
+      return [branch];
+    },
+    async getHeadCommitSha() {
+      return { ok: true, commitSha: headSha };
+    },
+    async createDetachedWorktree(opts) {
+      createdWorktrees.push(opts);
+      throw new Error('createDetachedWorktree should not be called on same-branch match');
+    },
+    async removeDetachedWorktree() {},
+    async cleanupOrphanWorktrees() {
+      return { removedEntries: [], prunedRepos: [], errors: [] };
+    },
+  };
+
+  const h = createHarness({
+    repos: [
+      { id: 'INV6KU', label: 'INV6KU', path: repoDir, projectSubdir: 'InvertProject', hint: '6KU' },
+    ],
+    gitManager: customGitManager,
+  });
+
+  try {
+    h.orchestrator.start();
+    const seeded = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_same_1',
+      inbox_card_msg_id: 'om_card_same_1',
+      triage_json: { intent: INTENTS.READY_CODE_QA, summary: '同分支测试', recommended_repo_ids: ['INV6KU'] },
+      payload: {
+        trigger: 'message',
+        recommendedRepoId: 'INV6KU',
+        selectedRepoId: 'INV6KU',
+        enriched: { combinedText: '母线过压保护怎么触发的' },
+      },
+    });
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({ branch_select: 'refs/heads/main', branch_input: '', extra_guidance: '' }),
+    });
+
+    assert.equal(createdWorktrees.length, 0);
+    assert.equal(h.analyzeCalls.length, 1);
+    assert.equal(h.analyzeCalls[0].sameBranchMcp, true);
+    assert.equal(h.analyzeCalls[0].repoPath, path.resolve(projectSubdir));
+    assert.equal(h.analyzeCalls[0].cancelKey, seeded.case_id);
+    assert.ok(h.analyzeCalls[0].prompt.includes('codegraph_explore'));
+    assert.equal(h.analyzeCalls[0].prompt.includes('<repo_readonly_index>\n'), false);
+
+    const updated = h.db.getCase(seeded.case_id);
+    assert.equal(updated.state, CASE_STATES.PENDING_REPLY_REVIEW);
+    assert.equal(updated.payload.lastAnalyzedSameBranch, true);
+    assert.equal(updated.payload.lastAnalyzedCommitSha, headSha);
+  } finally {
+    await h.cleanup();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('Stage2-2: Cross-branch HEAD mismatch creates detached worktree with sameBranchMcp=false and builds repoIndex with demand/problem summary', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-cross-branch-'));
+  const repoDir = path.join(tempRoot, 'repo');
+  fs.mkdirSync(path.join(repoDir, 'App'), { recursive: true });
+  execFileSync('git', ['init', '-b', 'main', repoDir], { windowsHide: true });
+  execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'Test'], { windowsHide: true });
+  execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.com'], { windowsHide: true });
+  fs.writeFileSync(
+    path.join(repoDir, 'App', 'softstart.c'),
+    'void SoftStartCheck(void) {\n  int SoftStartDelayMs = 500;\n}\n',
+    'utf8'
+  );
+  execFileSync('git', ['-C', repoDir, 'add', '.'], { windowsHide: true });
+  execFileSync('git', ['-C', repoDir, 'commit', '-m', 'init'], { windowsHide: true });
+  const mainSha = execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], {
+    encoding: 'utf8',
+    windowsHide: true,
+  }).trim();
+
+  // Create second commit on Dev_zy so HEAD on main != Dev_zy
+  execFileSync('git', ['-C', repoDir, 'checkout', '-b', 'Dev_zy'], { windowsHide: true });
+  fs.writeFileSync(
+    path.join(repoDir, 'App', 'softstart.c'),
+    'void SoftStartCheck(void) {\n  int SoftStartDelayMs = 800;\n}\n',
+    'utf8'
+  );
+  execFileSync('git', ['-C', repoDir, 'add', '.'], { windowsHide: true });
+  execFileSync('git', ['-C', repoDir, 'commit', '-m', 'dev_zy'], { windowsHide: true });
+  const devSha = execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], {
+    encoding: 'utf8',
+    windowsHide: true,
+  }).trim();
+  execFileSync('git', ['-C', repoDir, 'checkout', 'main'], { windowsHide: true });
+
+  const realHead = await getHeadCommitSha(repoDir);
+  assert.equal(realHead.ok, true);
+  assert.equal(realHead.commitSha, mainSha);
+
+  const realGitManager = createGitBranchManager({
+    ephemeralRoot: path.join(tempRoot, 'wt-ephemeral'),
+  });
+
+  const h = createHarness({
+    repos: [{ id: 'repo-ups', label: 'UPS', path: repoDir, hint: 'UPS firmware' }],
+    gitManager: realGitManager,
+  });
+
+  try {
+    h.orchestrator.start();
+    const seeded = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_cross_1',
+      inbox_card_msg_id: 'om_card_cross_1',
+      triage_json: {
+        intent: INTENTS.READY_CODE_QA,
+        summary: '分支不一致测试',
+        recommended_repo_ids: ['repo-ups'],
+      },
+      payload: {
+        trigger: 'lookup',
+        recommendedRepoId: 'repo-ups',
+        selectedRepoId: 'repo-ups',
+        demand: {
+          problem_summary: '逆变器启动异常',
+          demand_summary: '核对软启时间参数',
+        },
+        enriched: { combinedText: '麻烦帮忙看一下这个现象' },
+      },
+    });
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({ branch_select: 'refs/heads/Dev_zy', branch_input: '', extra_guidance: '' }),
+    });
+
+    assert.equal(h.analyzeCalls.length, 1);
+    assert.equal(h.analyzeCalls[0].sameBranchMcp, false);
+    assert.notEqual(h.analyzeCalls[0].repoPath, repoDir);
+    assert.ok(h.analyzeCalls[0].prompt.includes('<repo_readonly_index>\n'));
+    assert.ok(h.analyzeCalls[0].prompt.includes('SoftStartDelayMs = 800'));
+
+    const updated = h.db.getCase(seeded.case_id);
+    assert.equal(updated.state, CASE_STATES.PENDING_REPLY_REVIEW);
+    assert.equal(updated.payload.lastAnalyzedSameBranch, false);
+    assert.equal(updated.payload.lastAnalyzedCommitSha, devSha);
+  } finally {
+    await h.cleanup();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('Stage2-3: Streaming onProgress throttles duplicate stages, patches distinct stages, and awaits in-flight patch before final reply card', async () => {
+  let releaseDelayedProgress;
+  let delayedProgressStartedResolve;
+  const delayedProgressStarted = new Promise((r) => {
+    delayedProgressStartedResolve = r;
+  });
+
+  const h = createHarness({
+    analyzeHandler: async (opts) => {
+      assert.equal(typeof opts.onProgress, 'function');
+      // First stage -> should patch immediately
+      opts.onProgress({
+        stage: 'tool_call',
+        toolName: 'read_file',
+        target: '/repo/App/fault.c',
+        stepCount: 1,
+        elapsedMs: 1100,
+      });
+      await sleep(10);
+
+      // Same stage within 12s -> throttled
+      opts.onProgress({
+        stage: 'tool_call',
+        toolName: 'read_file',
+        target: '/repo/App/other.c',
+        stepCount: 2,
+        elapsedMs: 1500,
+      });
+
+      // Distinct stage while patch is delayed -> starts in-flight patch that overlaps completion
+      opts.onProgress({
+        stage: 'mcp_call',
+        toolName: 'codegraph_explore',
+        target: 'FaultCheck',
+        stepCount: 3,
+        elapsedMs: 3200,
+      });
+      await delayedProgressStarted;
+
+      // Another event while progressPatchInFlight is true -> skipped
+      opts.onProgress({
+        stage: 'third_stage',
+        toolName: 'read_file',
+        target: '/repo/App/skip.c',
+        stepCount: 4,
+        elapsedMs: 3300,
+      });
+
+      // Release delayed progress patch shortly after analyzeCode finishes
+      setTimeout(() => releaseDelayedProgress?.(), 25);
+      return {
+        conversationId: 'conv_stream_1',
+        structured: {
+          internal_analysis: '流式分析完成',
+          evidence_files: ['App/fault.c:10'],
+          external_reply_draft: '已排查完成',
+          needs_more_info: false,
+          followup_questions: [],
+        },
+      };
+    },
+  });
+
+  const origPatch = h.orchestrator.larkCli.patchInteractiveCard.bind(h.orchestrator.larkCli);
+  h.orchestrator.larkCli.patchInteractiveCard = async (args) => {
+    const json = JSON.stringify(args.card);
+    if (json.includes('codegraph_explore')) {
+      delayedProgressStartedResolve();
+      await new Promise((r) => {
+        releaseDelayedProgress = r;
+      });
+    }
+    return origPatch(args);
+  };
+
+  try {
+    h.orchestrator.start();
+    const seeded = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_prog_1',
+      inbox_card_msg_id: 'om_card_prog_1',
+      triage_json: { intent: INTENTS.READY_CODE_QA, summary: '流式进度测试', recommended_repo_ids: ['repo-ups'] },
+      payload: { trigger: 'message', recommendedRepoId: 'repo-ups', selectedRepoId: 'repo-ups', enriched: { combinedText: '测试' } },
+    });
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({ branch_select: 'refs/heads/main', branch_input: '', extra_guidance: '' }),
+    });
+
+    const progressPatches = h.patchedCards.filter(
+      (p) => p.card.header.title.content === '正在快速排查代码'
+    );
+    assert.equal(progressPatches.length, 2, 'Expected 2 progress patches (throttling same-stage & in-flight overlap)');
+    assert.ok(JSON.stringify(progressPatches[0].card).includes('read_file: fault.c'));
+    assert.ok(JSON.stringify(progressPatches[1].card).includes('codegraph_explore: FaultCheck'));
+    assert.equal(JSON.stringify(progressPatches).includes('other.c'), false);
+    assert.equal(JSON.stringify(progressPatches).includes('skip.c'), false);
+
+    // Final card must NOT be overwritten by delayed progress patch
+    const lastPatch = h.patchedCards.at(-1);
+    assert.equal(lastPatch.card.header.title.content, '代码分析完成 · 请确认回复');
+    assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('Stage2-4: HANDOFF_DEEP_QA resolves repo/branch, creates handoff file, writes clipboard, and completes card', async () => {
+  const h = createHarness();
+  try {
+    h.orchestrator.start();
+    const seeded = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_handoff_1',
+      inbox_card_msg_id: 'om_card_handoff_1',
+      triage_json: {
+        intent: INTENTS.READY_CODE_QA,
+        summary: '复杂多模块问题',
+        recommended_repo_ids: ['repo-ups'],
+      },
+      payload: {
+        trigger: 'lookup',
+        recommendedRepoId: 'repo-ups',
+        selectedRepoId: 'repo-ups',
+        demand: {
+          problem_summary: '并机均流震荡',
+          demand_summary: '追踪并机 CAN 与锁相环耦合逻辑',
+        },
+        enriched: { combinedText: '并机时偶发震荡' },
+      },
+    });
+
+    // Missing branch triggers shared _resolveApprovalRepoAndBranch validation notice
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.HANDOFF_DEEP_QA,
+      form_value: JSON.stringify({ branch_select: '', branch_input: '', extra_guidance: '' }),
+    });
+    assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.PENDING_APPROVAL);
+    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('请先从下拉框选择目标分支'));
+
+    // Valid branch executes deep handoff
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.HANDOFF_DEEP_QA,
+      form_value: JSON.stringify({
+        branch_select: 'refs/heads/Dev_zy',
+        branch_input: '',
+        extra_guidance: '重点查母线电容与并机同步脚',
+      }),
+    });
+
+    assert.equal(h.analyzeCalls.length, 0, 'HANDOFF_DEEP_QA must not invoke headless analyzeCode');
+    assert.equal(h.clipboardWrites.length, 1);
+
+    const completed = h.db.getCase(seeded.case_id);
+    assert.equal(completed.state, CASE_STATES.COMPLETED);
+    assert.equal(completed.repo_id, 'repo-ups');
+    assert.equal(completed.payload.selectedBranchRef, 'refs/heads/Dev_zy');
+
+    const deepHandoff = completed.payload.deepHandoff;
+    assert.ok(deepHandoff);
+    assert.equal(deepHandoff.mode, 'clipboard_file');
+    assert.equal(deepHandoff.copiedToClipboard, true);
+    assert.equal(fs.existsSync(deepHandoff.filePath), true);
+
+    const fileContent = fs.readFileSync(deepHandoff.filePath, 'utf8');
+    assert.ok(fileContent.includes('Dev_zy'));
+    assert.ok(fileContent.includes('重点查母线电容与并机同步脚'));
+    assert.ok(fileContent.includes('并机均流震荡'));
+
+    const lastPatch = h.patchedCards.at(-1);
+    assert.equal(lastPatch.card.header.title.content, '🚀 已转交 Antigravity 深度排查');
+    const lastJson = JSON.stringify(lastPatch.card);
+    assert.ok(lastJson.includes('clipboard_file'));
+    assert.ok(lastJson.includes('Dev_zy'));
+    assert.ok(lastJson.includes('agy'));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('Stage2-5: Preemptive IGNORE during in-flight ANALYZING_CODE cancels agyRunner and is never overwritten', async () => {
+  let rejectAnalyze;
+  let analyzeEnteredResolve;
+  const analyzeEntered = new Promise((r) => {
+    analyzeEnteredResolve = r;
+  });
+  let savedOnProgress = null;
+
+  const h = createHarness({
+    analyzeHandler: async (opts) => {
+      savedOnProgress = opts.onProgress;
+      analyzeEnteredResolve();
+      return await new Promise((_, reject) => {
+        rejectAnalyze = reject;
+      });
+    },
+  });
+
+  h.agyRunner.setCancelByKeyHandler(() => {
+    const err = new Error('cancelled by ignore');
+    err.isCancelled = true;
+    rejectAnalyze?.(err);
+    return true;
+  });
+
+  try {
+    h.orchestrator.start();
+    const seeded = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_ignore_inflight_1',
+      inbox_card_msg_id: 'om_card_ignore_inflight_1',
+      triage_json: { intent: INTENTS.READY_CODE_QA, summary: '抢占取消测试', recommended_repo_ids: ['repo-ups'] },
+      payload: { trigger: 'message', recommendedRepoId: 'repo-ups', selectedRepoId: 'repo-ups', enriched: { combinedText: '测试' } },
+    });
+
+    const approvePromise = h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({ branch_select: 'refs/heads/main', branch_input: '', extra_guidance: '' }),
+    });
+
+    await analyzeEntered;
+    assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.ANALYZING_CODE);
+
+    // Preemptive IGNORE while APPROVE_RECOMMENDED_REPO is in-flight
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({ action: CARD_ACTIONS.IGNORE, caseId: seeded.case_id }),
+    });
+
+    await approvePromise;
+
+    // Late onProgress callback after IGNORE must be ignored cleanly
+    savedOnProgress?.({
+      stage: 'late_stage',
+      toolName: 'read_file',
+      target: '/repo/App/late.c',
+      stepCount: 9,
+      elapsedMs: 9900,
+    });
+    await sleep(20);
+
+    assert.deepEqual(h.cancelCalls, [seeded.case_id]);
+    assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.IGNORED);
+    const lastPatch = h.patchedCards.at(-1);
+    assert.equal(lastPatch.card.header.title.content, '已忽略');
+    assert.equal(
+      h.patchedCards.some((p) => p.card.header.title.content === '操作执行失败'),
+      false,
+      'Cancelled analyzeCode must never overwrite IGNORED card with error card'
+    );
+
+    // Also verify when analyzeCode resolves normally after IGNORE, reply card never overwrites IGNORED
+    let resolveLateAnalyze;
+    let lateEnteredResolve;
+    const lateEntered = new Promise((r) => {
+      lateEnteredResolve = r;
+    });
+    const h2 = createHarness({
+      analyzeHandler: async () => {
+        lateEnteredResolve();
+        return await new Promise((resolve) => {
+          resolveLateAnalyze = resolve;
+        });
+      },
+    });
+    try {
+      h2.orchestrator.start();
+      const seeded2 = h2.db.createCase({
+        state: CASE_STATES.PENDING_APPROVAL,
+        source_chat_id: 'oc_dm_owner',
+        source_msg_id: 'om_ignore_settle_1',
+        inbox_card_msg_id: 'om_card_ignore_settle_1',
+        triage_json: { intent: INTENTS.READY_CODE_QA, summary: '抢占完成覆盖测试', recommended_repo_ids: ['repo-ups'] },
+        payload: { trigger: 'message', recommendedRepoId: 'repo-ups', selectedRepoId: 'repo-ups', enriched: { combinedText: '测试' } },
+      });
+      const p2 = h2.orchestrator.handleCardAction({
+        operator_id: OWNER_ID,
+        message_id: seeded2.inbox_card_msg_id,
+        action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+        form_value: JSON.stringify({ branch_select: 'refs/heads/main', branch_input: '', extra_guidance: '' }),
+      });
+      await lateEntered;
+      await h2.orchestrator.handleCardAction({
+        operator_id: OWNER_ID,
+        action_value: JSON.stringify({ action: CARD_ACTIONS.IGNORE, caseId: seeded2.case_id }),
+      });
+      resolveLateAnalyze?.({
+        conversationId: 'conv_late_1',
+        structured: {
+          internal_analysis: '迟到结果',
+          evidence_files: ['a.c:1'],
+          external_reply_draft: '迟到草稿',
+          needs_more_info: false,
+          followup_questions: [],
+        },
+      });
+      await p2;
+      assert.equal(h2.db.getCase(seeded2.case_id).state, CASE_STATES.IGNORED);
+      assert.equal(h2.patchedCards.at(-1).card.header.title.content, '已忽略');
+    } finally {
+      await h2.cleanup();
+    }
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('Stage2-6: IGNORE serializes behind in-flight progress patch and cancels pending HANDOFF_DEEP_QA branch lookup', async () => {
+  let releaseInFlightProgress;
+  let inFlightPatchStartedResolve;
+  const inFlightPatchStarted = new Promise((r) => {
+    inFlightPatchStartedResolve = r;
+  });
+
+  const h = createHarness({
+    analyzeHandler: async (opts) => {
+      opts.onProgress({
+        stage: 'tool_call',
+        toolName: 'read_file',
+        target: '/repo/App/slow.c',
+        stepCount: 1,
+        elapsedMs: 1000,
+      });
+      await inFlightPatchStarted;
+      return await new Promise((resolve) => {
+        setTimeout(() => resolve({ conversationId: 'conv_never', structured: {} }), 500);
+      });
+    },
+  });
+
+  const origPatch = h.orchestrator.larkCli.patchInteractiveCard.bind(h.orchestrator.larkCli);
+  h.orchestrator.larkCli.patchInteractiveCard = async (args) => {
+    if (JSON.stringify(args.card).includes('slow.c')) {
+      inFlightPatchStartedResolve();
+      await new Promise((r) => {
+        releaseInFlightProgress = r;
+      });
+    }
+    return origPatch(args);
+  };
+
+  try {
+    h.orchestrator.start();
+    const seeded = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_race_1',
+      inbox_card_msg_id: 'om_card_race_1',
+      triage_json: { intent: INTENTS.READY_CODE_QA, summary: '并发队列测试', recommended_repo_ids: ['repo-ups'] },
+      payload: { trigger: 'message', recommendedRepoId: 'repo-ups', selectedRepoId: 'repo-ups', enriched: { combinedText: '测试' } },
+    });
+
+    const pAnalyze = h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: seeded.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+      form_value: JSON.stringify({ branch_select: 'refs/heads/main', branch_input: '', extra_guidance: '' }),
+    });
+
+    await inFlightPatchStarted;
+
+    // Click IGNORE while progress patch is still in-flight on the network
+    const pIgnore = h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({ action: CARD_ACTIONS.IGNORE, caseId: seeded.case_id }),
+    });
+    await sleep(15);
+    releaseInFlightProgress?.();
+    await Promise.all([pIgnore, pAnalyze]);
+
+    assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.IGNORED);
+    assert.equal(h.patchedCards.at(-1).card.header.title.content, '已忽略');
+
+    // Case B: IGNORE clicked while HANDOFF_DEEP_QA awaits listRepoBranches -> handoff must not run or overwrite
+    let releaseBranches;
+    let branchesStartedResolve;
+    const branchesStarted = new Promise((r) => {
+      branchesStartedResolve = r;
+    });
+    const h2 = createHarness({
+      gitManager: {
+        listRepoBranches: async () => {
+          branchesStartedResolve();
+          return await new Promise((resolve) => {
+            releaseBranches = () =>
+              resolve([
+                {
+                  ref: 'refs/heads/main',
+                  shortName: 'main',
+                  refShort: 'main',
+                  shortSha: '111aaaa',
+                  fullSha: '111aaaa000000000000000000000000000000000',
+                  committerUnix: 1732400000,
+                  committerDate: '2026-11-24',
+                  source: 'local',
+                  hasDivergedPeer: false,
+                  isCheckedOut: true,
+                },
+              ]);
+          });
+        },
+        rankBranchCandidates: () => ({ options: [], ranked: [], autoSelectedRef: '', autoSelectedBranch: null, matchedCount: 0 }),
+        resolveManualBranchInput: (_b, q) => ({
+          status: 'exact',
+          branch: { ref: 'refs/heads/main', shortName: 'main', refShort: 'main', shortSha: '111aaaa' },
+          query: q,
+        }),
+        createDetachedWorktree: async () => ({ worktreePath: 'C:\\wt\\unused', commitSha: '111', shortSha: '111' }),
+        removeDetachedWorktree: async () => {},
+      },
+    });
+    try {
+      h2.orchestrator.start();
+      const seeded2 = h2.db.createCase({
+        state: CASE_STATES.PENDING_APPROVAL,
+        source_chat_id: 'oc_dm_owner',
+        source_msg_id: 'om_race_2',
+        inbox_card_msg_id: 'om_card_race_2',
+        triage_json: { intent: INTENTS.READY_CODE_QA, summary: 'Handoff 竞态测试', recommended_repo_ids: ['repo-ups'] },
+        payload: { trigger: 'message', recommendedRepoId: 'repo-ups', selectedRepoId: 'repo-ups', enriched: { combinedText: '测试' } },
+      });
+
+      const pHandoff = h2.orchestrator.handleCardAction({
+        operator_id: OWNER_ID,
+        message_id: seeded2.inbox_card_msg_id,
+        action_name: CARD_ACTIONS.HANDOFF_DEEP_QA,
+        form_value: JSON.stringify({ branch_select: 'refs/heads/main', branch_input: '', extra_guidance: '' }),
+      });
+
+      await branchesStarted;
+      await h2.orchestrator.handleCardAction({
+        operator_id: OWNER_ID,
+        action_value: JSON.stringify({ action: CARD_ACTIONS.IGNORE, caseId: seeded2.case_id }),
+      });
+      releaseBranches?.();
+      await pHandoff;
+
+      assert.equal(h2.db.getCase(seeded2.case_id).state, CASE_STATES.IGNORED);
+      assert.equal(h2.clipboardWrites.length, 0);
+      assert.equal(h2.patchedCards.at(-1).card.header.title.content, '已忽略');
+    } finally {
+      await h2.cleanup();
+    }
+  } finally {
+    await h.cleanup();
   }
 });
