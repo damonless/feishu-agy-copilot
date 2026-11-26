@@ -1,0 +1,10 @@
+{
+  "type": "object",
+  "properties": {
+    "reply": {
+      "type": "string",
+      "description": "Concise, natural Chinese plain-text reply to the owner without confidence tags, internal meta notes, or local file paths."
+    }
+  },
+  "required": ["reply"]
+}

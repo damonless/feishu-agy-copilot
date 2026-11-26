@@ -415,6 +415,70 @@ export function buildCodeQaPrompt({
   return sections.join('\n');
 }
 
+export function buildDirectChatPrompt({
+  userText = '',
+  repos = [],
+  quotedText = '',
+  isFirstTurn = true,
+  currentDate,
+} = {}) {
+  const effectiveDate = formatShanghaiDate(currentDate);
+  const cleanQuoted = typeof quotedText === 'string' ? quotedText.trim() : String(quotedText ?? '').trim();
+  const cleanUser = typeof userText === 'string' ? userText.trim() : String(userText ?? '').trim();
+
+  const sections = [];
+  if (isFirstTurn) {
+    sections.push(
+      'System instruction: You are Joey, the owner\'s concise, helpful personal AI assistant in Feishu private chat. Output strict JSON with a single string field "reply" containing your plain-text Chinese answer.',
+      NO_TOOLS_CLASSIFICATION_INSTRUCTION,
+      'Do NOT scan local directories, read source files, or claim you inspected live code in this direct-chat mode. If the owner asks about exact code implementation, thresholds, or macros in a repository, answer conceptually if helpful and briefly remind them they can send "#仓名 问题" (or "#问题") to inspect actual source code, or "!事项" to create a Feishu task.',
+      'Style rules: Write like a sharp, friendly colleague in normal Feishu plain text—direct, clear, concise, no card-style boilerplate, no "[置信度:...]" tags, no "[HIGH]/[MID]/[LOW]" tags, no "file:///" links, and no Windows local paths.',
+      `Current local date (Asia/Shanghai): ${effectiveDate}`,
+      '',
+      formatReposList(repos)
+    );
+  } else {
+    sections.push(
+      'System instruction: Continue this Feishu direct-chat conversation concisely in natural plain Chinese inside JSON field "reply". Do NOT invoke ANY tools (no filesystem, shell, MCP, CodeGraph, or EvoKernel). Never output confidence tags, file:/// links, or local file paths.'
+    );
+  }
+
+  if (cleanQuoted) {
+    sections.push(
+      '',
+      'The owner is replying to / quoting this previous message—focus your answer on it:',
+      wrapUntrustedTag('quoted_message', cleanQuoted)
+    );
+  }
+
+  sections.push('', wrapUntrustedTag('owner_message', cleanUser));
+  return sections.join('\n');
+}
+
+export function buildQuickTaskPrompt({ text = '', quotedText = '', currentDate } = {}) {
+  const effectiveDate = formatShanghaiDate(currentDate);
+  const cleanText = typeof text === 'string' ? text.trim() : String(text ?? '').trim();
+  const cleanQuoted = typeof quotedText === 'string' ? quotedText.trim() : String(quotedText ?? '').trim();
+
+  const sections = [
+    'System instruction: Convert the owner\'s quick one-line task request into a structured READY_TASK draft and output strict JSON matching the triage schema.',
+    NO_TOOLS_CLASSIFICATION_INSTRUCTION,
+    'Always set "intent" to "READY_TASK", "confidence" to "HIGH", "missing_info" to [], "suggested_followup_reply" to "", "recommended_repo_ids" to [], "recommendation_reason" to "", and "branch_hints" to [].',
+    `Current local date (Asia/Shanghai): ${effectiveDate}`,
+    'Task extraction rules:',
+    '- Put a concise, actionable Chinese title (<= 50 chars) in "task_draft.summary" and also mirror it in "summary".',
+    '- Put concrete context, deliverables, and any quoted background into "task_draft.description".',
+    '- Resolve relative Chinese deadlines (e.g., "今天", "明天", "后天", "本周五", "下周一", "月底") against the current local date into "YYYY-MM-DD" in "task_draft.due_iso"; leave "" if no deadline is mentioned.',
+  ];
+
+  if (cleanQuoted) {
+    sections.push('', 'Quoted context:', wrapUntrustedTag('quoted_message', cleanQuoted));
+  }
+
+  sections.push('', wrapUntrustedChatLog(cleanText));
+  return sections.join('\n');
+}
+
 export function sanitizeExternalDraft(text) {
   if (text == null) {
     return '';

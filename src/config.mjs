@@ -22,6 +22,14 @@ const DEFAULT_CONFIG = Object.freeze({
     timeoutMs: 90000,
     recycleAfterTurns: 10,
   }),
+  directChat: Object.freeze({
+    mode: 'stream',
+    model: 'gemini-4-hydrogen-low',
+    timeoutMs: 60000,
+    maxTurns: 10,
+    idleTimeoutMs: 1800000,
+    thinkingEmoji: 'THINKING',
+  }),
   demandWindow: Object.freeze({
     mode: 'stream',
     model: 'gemini-4-hydrogen-medium',
@@ -253,6 +261,14 @@ export function loadConfig(configPath = resolveProjectPath('config', 'repos.json
       model: nonEmptyStringOrDefault,
       timeoutMs: positiveNumberOrDefault,
       recycleAfterTurns: positiveIntOrDefault,
+    }),
+    directChat: mergeSection(DEFAULT_CONFIG.directChat, raw.directChat, {
+      mode: triageModeOrDefault,
+      model: nonEmptyStringOrDefault,
+      timeoutMs: positiveNumberOrDefault,
+      maxTurns: positiveIntOrDefault,
+      idleTimeoutMs: positiveNumberOrDefault,
+      thinkingEmoji: (v, d) => (typeof v === 'string' ? v.trim() : d),
     }),
     demandWindow: mergeSection(DEFAULT_CONFIG.demandWindow, raw.demandWindow, {
       mode: triageModeOrDefault,

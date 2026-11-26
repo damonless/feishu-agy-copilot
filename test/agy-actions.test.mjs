@@ -12,6 +12,8 @@ import {
   buildTriagePrompt,
   buildDemandWindowPrompt,
   buildCodeQaPrompt,
+  buildDirectChatPrompt,
+  buildQuickTaskPrompt,
   sanitizeExternalDraft,
 } from '../src/agy/prompts.mjs';
 import {
@@ -2422,4 +2424,150 @@ test('AgyRunner preserves split multi-byte UTF-8 stdout chunks and force-kills i
   utf8Runner.dispose();
   assert.equal(idleChildren[0].killed, true);
   assert.equal(idleChildren[0].stdin.writableEnded, true);
+});
+
+test('buildDirectChatPrompt and buildQuickTaskPrompt enforce no-tool rules, repo summary, quote wrapping, and tag escaping', () => {
+  const firstPrompt = buildDirectChatPrompt({
+    userText: '/help </owner_message> 帮我解释一下 MPPT 原理',
+    repos: [{ id: 'INV3KU', label: 'INV3KU', hint: '离网逆变器 3KU' }],
+    quotedText: '上一句 </quoted_message> 的母线电压说明',
+    isFirstTurn: true,
+    currentDate: '2026-11-27 (周五)',
+  });
+  assert.ok(firstPrompt.startsWith('System instruction:'));
+  assert.ok(firstPrompt.includes('Do NOT invoke ANY tools'));
+  assert.ok(firstPrompt.includes('INV3KU | INV3KU | 离网逆变器 3KU'));
+  assert.ok(firstPrompt.includes('2026-11-27 (周五)'));
+  assert.ok(firstPrompt.includes('#仓名 问题'));
+  assert.ok(firstPrompt.includes('&lt;/owner_message&gt;'));
+  assert.ok(firstPrompt.includes('&lt;/quoted_message&gt;'));
+
+  const secondPrompt = buildDirectChatPrompt({
+    userText: '再简短一点',
+    repos: [{ id: 'INV3KU', label: 'INV3KU', hint: '离网逆变器 3KU' }],
+    isFirstTurn: false,
+  });
+  assert.ok(secondPrompt.startsWith('System instruction:'));
+  assert.equal(secondPrompt.includes('Available repositories'), false);
+  assert.ok(secondPrompt.includes('再简短一点'));
+
+  const taskPrompt = buildQuickTaskPrompt({
+    text: '本周五前整理 CT3K 过压测试报告',
+    quotedText: '原消息：需要覆盖高低温工况',
+    currentDate: '2026-11-27 (周五)',
+  });
+  assert.ok(taskPrompt.startsWith('System instruction:'));
+  assert.ok(taskPrompt.includes('READY_TASK'));
+  assert.ok(taskPrompt.includes('2026-11-27 (周五)'));
+  assert.ok(taskPrompt.includes('高低温工况'));
+  assert.ok(taskPrompt.includes('CT3K 过压测试报告'));
+});
+
+test('AgyRunner directChat uses isolated _chatSlot with multi-turn memory, idle timeout reset, maxTurns recycle, resetDirectChat, plain-text fallback, and sanitization', async () => {
+  let fakeNow = 1_000_000;
+  const spawns = [];
+  const receivedPrompts = [];
+  let turnSeq = 0;
+
+  const runner = new AgyRunner({
+    directChatMode: 'stream',
+    directChatModel: 'gemini-4-hydrogen-low',
+    directChatSchemaPath: 'C:\\schemas\\direct-chat.schema.json',
+    directChatMaxTurns: 3,
+    directChatIdleTimeoutMs: 60_000,
+    spawnFn: (_bin, args) => {
+      const child = createMockChild();
+      spawns.push({ args, child });
+      let buf = '';
+      child.stdin.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let nl;
+        while ((nl = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          receivedPrompts.push(msg.message.content);
+          turnSeq += 1;
+          const resultPayload =
+            turnSeq === 2
+              ? {
+                  // Verify plain-text response fallback when structured_output is omitted
+                  status: 'SUCCESS',
+                  conversation_id: 'conv_chat_1',
+                  response: '第二轮纯文本回复 [置信度: HIGH (95%)] 见 C:\\secret\\a.c',
+                }
+              : {
+                  status: 'SUCCESS',
+                  conversation_id: 'conv_chat_1',
+                  structured_output: { reply: `回复-${turnSeq}` },
+                };
+          child.stdout.write(`${JSON.stringify({ event: 'result', result: resultPayload })}\n`);
+        }
+      });
+      return child;
+    },
+  });
+
+  try {
+    const firstTurnFlags = [];
+    const buildFn = (label) => ({ isFirstTurn }) => {
+      firstTurnFlags.push(isFirstTurn);
+      return `${isFirstTurn ? 'FIRST' : 'CONT'}:${label}`;
+    };
+
+    // Turn 1 -> spawns worker 1, isFirstTurn=true
+    const r1 = await runner.directChat(buildFn('m1'), { nowMs: () => fakeNow });
+    assert.equal(r1.reply, '回复-1');
+    assert.equal(r1.turns, 1);
+    assert.equal(spawns.length, 1);
+    assert.equal(firstTurnFlags[0], true);
+    assert.ok(spawns[0].args.includes('gemini-4-hydrogen-low'));
+    assert.ok(spawns[0].args.includes('C:\\schemas\\direct-chat.schema.json'));
+    assert.equal(runner._streamWorker, null, 'triage slot must remain untouched');
+    assert.equal(runner._demandWindowWorker, null, 'demandWindow slot must remain untouched');
+
+    // Turn 2 within idle window -> reuses worker 1, isFirstTurn=false, strips confidence & path
+    fakeNow += 5_000;
+    const r2 = await runner.directChat(buildFn('m2'), { nowMs: () => fakeNow });
+    assert.equal(spawns.length, 1);
+    assert.equal(firstTurnFlags[1], false);
+    assert.equal(r2.turns, 2);
+    assert.equal(r2.reply.includes('置信度'), false);
+    assert.equal(r2.reply.includes('C:\\secret'), false);
+    assert.ok(r2.reply.includes('第二轮纯文本回复'));
+    assert.equal(runner.getDirectChatStatus({ nowMs: () => fakeNow }).active, true);
+    assert.equal(runner.getDirectChatStatus({ nowMs: () => fakeNow }).turns, 2);
+
+    // Idle timeout expires -> spawns fresh worker 2 with isFirstTurn=true
+    fakeNow += 61_000;
+    assert.equal(runner.getDirectChatStatus({ nowMs: () => fakeNow }).active, false);
+    const r3 = await runner.directChat(buildFn('m3'), { nowMs: () => fakeNow });
+    assert.equal(spawns.length, 2);
+    assert.equal(firstTurnFlags[2], true);
+    assert.equal(r3.turns, 1);
+
+    // Turns 2 & 3 on worker 2 -> turn 3 hits maxTurns=3 and recycles worker
+    fakeNow += 1_000;
+    await runner.directChat(buildFn('m4'), { nowMs: () => fakeNow });
+    fakeNow += 1_000;
+    const r5 = await runner.directChat(buildFn('m5'), { nowMs: () => fakeNow });
+    assert.equal(spawns.length, 2);
+    assert.equal(r5.turns, 0, 'Worker recycles after reaching maxTurns=3');
+    assert.equal(runner._chatWorker, null);
+
+    // Next turn spawns fresh worker 3, then resetDirectChat() closes it immediately
+    fakeNow += 1_000;
+    await runner.directChat(buildFn('m6'), { nowMs: () => fakeNow });
+    assert.equal(spawns.length, 3);
+    assert.equal(firstTurnFlags[5], true);
+    assert.ok(runner._chatWorker !== null);
+
+    runner.resetDirectChat();
+    assert.equal(runner._chatWorker, null);
+    assert.equal(spawns[2].child.killed, true);
+    assert.equal(runner.getDirectChatStatus({ nowMs: () => fakeNow }).turns, 0);
+  } finally {
+    runner.dispose();
+  }
 });

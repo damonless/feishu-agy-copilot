@@ -19,6 +19,14 @@
     "timeoutMs": 90000,
     "recycleAfterTurns": 10
   },
+  "directChat": {
+    "mode": "stream",
+    "model": "gemini-4-hydrogen-low",
+    "timeoutMs": 60000,
+    "maxTurns": 10,
+    "idleTimeoutMs": 1800000,
+    "thinkingEmoji": "THINKING"
+  },
   "demandWindow": {
     "mode": "stream",
     "model": "gemini-4-hydrogen-medium",

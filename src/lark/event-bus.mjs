@@ -131,6 +131,28 @@ export function normalizeSdkCardActionEvent(data) {
   };
 }
 
+export function normalizeSdkBotMenuEvent(data) {
+  const operator = data?.operator || {};
+  const operatorId =
+    operator?.operator_id?.open_id ||
+    operator?.open_id ||
+    data?.operator_id?.open_id ||
+    (typeof data?.operator_id === 'string' ? data.operator_id : '') ||
+    '';
+
+  return {
+    type: 'application.bot.menu_v6',
+    event_id: data?.event_id || data?.header?.event_id || '',
+    event_key:
+      typeof data?.event_key === 'string'
+        ? data.event_key.trim()
+        : String(data?.event_key ?? '').trim(),
+    operator_id: operatorId,
+    operator_name: operator?.operator_name || '',
+    timestamp: String(data?.timestamp || data?.create_time || Date.now()),
+  };
+}
+
 export class LarkEventBus extends EventEmitter {
   constructor({
     larkCli,
@@ -201,6 +223,11 @@ export class LarkEventBus extends EventEmitter {
         'im.message.receive_v1': async (data) => {
           if (!this.stopping) {
             this.emit('message', normalizeSdkMessageEvent(data));
+          }
+        },
+        'application.bot.menu_v6': async (data) => {
+          if (!this.stopping) {
+            this.emit('bot_menu', normalizeSdkBotMenuEvent(data));
           }
         },
         'card.action.trigger': async (data) => {

@@ -372,6 +372,130 @@ export class LarkCli {
     return this.exec(args, { stdin });
   }
 
+  async addMessageReaction({ messageId, emojiType = 'THINKING' } = {}) {
+    const cleanMessageId =
+      typeof messageId === 'string' ? messageId.trim() : String(messageId ?? '').trim();
+    const cleanEmoji =
+      typeof emojiType === 'string' ? emojiType.trim() : String(emojiType ?? '').trim();
+    if (!cleanMessageId || !cleanEmoji) {
+      return {
+        ok: false,
+        exitCode: 1,
+        stdout: '',
+        stderr: 'messageId and emojiType are required',
+        data: null,
+        reactionId: '',
+        error: { type: 'validation_error', message: 'messageId and emojiType are required' },
+      };
+    }
+
+    if (
+      this.fastPatcher?.isEnabled?.() &&
+      typeof this.fastPatcher.addMessageReaction === 'function'
+    ) {
+      try {
+        const fastRes = await this.fastPatcher.addMessageReaction({
+          messageId: cleanMessageId,
+          emojiType: cleanEmoji,
+        });
+        if (fastRes?.ok) {
+          return fastRes;
+        }
+        const rawErr = fastRes?.error?.message || 'unknown error';
+        const msg = this.fastPatcher?._sanitize?.(rawErr) || rawErr;
+        this.logger?.warn?.(
+          `[LarkCli] fast_http addMessageReaction failed, falling back to lark-cli: ${msg}`
+        );
+      } catch (err) {
+        const rawErr = err?.message || 'unknown error';
+        const msg = this.fastPatcher?._sanitize?.(rawErr) || rawErr;
+        this.logger?.warn?.(
+          `[LarkCli] fast_http addMessageReaction error, falling back to lark-cli: ${msg}`
+        );
+      }
+    }
+
+    const args = [
+      'im',
+      'reactions',
+      'create',
+      '--as',
+      'bot',
+      '--message-id',
+      cleanMessageId,
+      '--data',
+      '-',
+      '--json',
+    ];
+    const stdin = JSON.stringify({ reaction_type: { emoji_type: cleanEmoji } });
+    const res = await this.exec(args, { stdin, timeoutMs: 10000 });
+    const reactionId =
+      res?.data?.data?.reaction_id ||
+      res?.data?.reaction_id ||
+      '';
+    return {
+      ...res,
+      reactionId: typeof reactionId === 'string' ? reactionId.trim() : '',
+    };
+  }
+
+  async deleteMessageReaction({ messageId, reactionId } = {}) {
+    const cleanMessageId =
+      typeof messageId === 'string' ? messageId.trim() : String(messageId ?? '').trim();
+    const cleanReactionId =
+      typeof reactionId === 'string' ? reactionId.trim() : String(reactionId ?? '').trim();
+    if (!cleanMessageId || !cleanReactionId) {
+      return {
+        ok: false,
+        exitCode: 1,
+        stdout: '',
+        stderr: 'messageId and reactionId are required',
+        data: null,
+        error: { type: 'validation_error', message: 'messageId and reactionId are required' },
+      };
+    }
+
+    if (
+      this.fastPatcher?.isEnabled?.() &&
+      typeof this.fastPatcher.deleteMessageReaction === 'function'
+    ) {
+      try {
+        const fastRes = await this.fastPatcher.deleteMessageReaction({
+          messageId: cleanMessageId,
+          reactionId: cleanReactionId,
+        });
+        if (fastRes?.ok) {
+          return fastRes;
+        }
+        const rawErr = fastRes?.error?.message || 'unknown error';
+        const msg = this.fastPatcher?._sanitize?.(rawErr) || rawErr;
+        this.logger?.warn?.(
+          `[LarkCli] fast_http deleteMessageReaction failed, falling back to lark-cli: ${msg}`
+        );
+      } catch (err) {
+        const rawErr = err?.message || 'unknown error';
+        const msg = this.fastPatcher?._sanitize?.(rawErr) || rawErr;
+        this.logger?.warn?.(
+          `[LarkCli] fast_http deleteMessageReaction error, falling back to lark-cli: ${msg}`
+        );
+      }
+    }
+
+    const args = [
+      'im',
+      'reactions',
+      'delete',
+      '--as',
+      'bot',
+      '--message-id',
+      cleanMessageId,
+      '--reaction-id',
+      cleanReactionId,
+      '--json',
+    ];
+    return this.exec(args, { timeoutMs: 10000 });
+  }
+
   async patchInteractiveCard({ messageId, card }) {
     if (this.fastPatcher?.isEnabled?.()) {
       try {

@@ -329,7 +329,10 @@ export function isOnlyCommandDenials(deniedActions) {
   );
 }
 
-export function parseResultEnvelope(envelope, { allowRecoverableCommandDenial = false } = {}) {
+export function parseResultEnvelope(
+  envelope,
+  { allowRecoverableCommandDenial = false, allowPlainTextReply = false } = {}
+) {
   if (!envelope || typeof envelope !== 'object') {
     throw new Error('Invalid agy result envelope: expected non-null object');
   }
@@ -370,6 +373,15 @@ export function parseResultEnvelope(envelope, { allowRecoverableCommandDenial = 
     }
   }
 
+  if (
+    (!structured || !isNonEmptyObject(structured)) &&
+    allowPlainTextReply &&
+    typeof envelope.response === 'string' &&
+    envelope.response.trim()
+  ) {
+    structured = { reply: envelope.response.trim() };
+  }
+
   if (!structured || !isNonEmptyObject(structured)) {
     if (recoverableCommandDenial) {
       throw new DeniedActionsError(envelope.denied_actions);
@@ -392,10 +404,16 @@ export class AgyRunner {
       agyBin,
       spawnFn = spawn,
       triageSchemaPath = resolveProjectPath('schemas', 'triage.schema.json'),
+      directChatSchemaPath = resolveProjectPath('schemas', 'direct-chat.schema.json'),
       demandWindowSchemaPath = resolveProjectPath('schemas', 'demand-window.schema.json'),
       codeQaSchemaPath = resolveProjectPath('schemas', 'code-qa.schema.json'),
       triageCwd,
       triageModel = 'gemini-4-hydrogen-low',
+      directChatMode = 'stream',
+      directChatModel = 'gemini-4-hydrogen-low',
+      directChatTimeoutMs = 60000,
+      directChatMaxTurns = 10,
+      directChatIdleTimeoutMs = 1800000,
       demandWindowMode = 'stream',
       demandWindowModel,
       demandWindowTimeoutMs,
@@ -413,6 +431,8 @@ export class AgyRunner {
     this.agyBin = agyBin || process.env.AGY_BIN || DEFAULT_AGY_BIN;
     this.spawnFn = spawnFn;
     this.triageSchemaPath = triageSchemaPath;
+    this.directChatSchemaPath =
+      directChatSchemaPath || resolveProjectPath('schemas', 'direct-chat.schema.json');
     this.demandWindowSchemaPath =
       demandWindowSchemaPath || resolveProjectPath('schemas', 'demand-window.schema.json');
     this.codeQaSchemaPath = codeQaSchemaPath;
@@ -422,6 +442,24 @@ export class AgyRunner {
       typeof options.triageModel === 'string' && options.triageModel.trim() !== '';
     this.triageModel = explicitTriageModel ? options.triageModel.trim() : triageModel;
     this.triageTimeoutMs = triageTimeoutMs;
+    this.directChatMode = normalizeStreamMode(directChatMode, 'stream');
+    this.directChatModel =
+      typeof directChatModel === 'string' && directChatModel.trim() !== ''
+        ? directChatModel.trim()
+        : 'gemini-4-hydrogen-low';
+    this.directChatTimeoutMs =
+      typeof directChatTimeoutMs === 'number' &&
+      Number.isFinite(directChatTimeoutMs) &&
+      directChatTimeoutMs > 0
+        ? directChatTimeoutMs
+        : 60000;
+    this.directChatMaxTurns = normalizePositiveInt(directChatMaxTurns, 10);
+    this.directChatIdleTimeoutMs =
+      typeof directChatIdleTimeoutMs === 'number' &&
+      Number.isFinite(directChatIdleTimeoutMs) &&
+      directChatIdleTimeoutMs > 0
+        ? directChatIdleTimeoutMs
+        : 1800000;
     this.demandWindowMode = normalizeStreamMode(demandWindowMode, 'stream');
     this.demandWindowModel =
       demandWindowModel || (explicitTriageModel ? this.triageModel : 'gemini-4-hydrogen-medium');
@@ -456,6 +494,16 @@ export class AgyRunner {
       getTimeoutMs: () => this.demandWindowTimeoutMs,
       getRecycleAfterTurns: () => this.demandWindowRecycleAfterTurns,
     });
+    this._chatSlot = this._createStreamSlot({
+      name: 'directChat',
+      getModel: () => this.directChatModel,
+      getSchemaPath: () => this.directChatSchemaPath,
+      getTimeoutMs: () => this.directChatTimeoutMs,
+      getRecycleAfterTurns: () => this.directChatMaxTurns,
+      allowPlainTextReply: true,
+    });
+    this._chatLastActiveAt = 0;
+    this._chatSessionTurns = 0;
     this._activeOneShots = new Set();
     this._activeRetryTimers = new Set();
     this._activeByKey = new Map();
@@ -482,13 +530,25 @@ export class AgyRunner {
     return this._demandWindowSlot.worker;
   }
 
-  _createStreamSlot({ name, getModel, getSchemaPath, getTimeoutMs, getRecycleAfterTurns }) {
+  get _chatWorker() {
+    return this._chatSlot.worker;
+  }
+
+  _createStreamSlot({
+    name,
+    getModel,
+    getSchemaPath,
+    getTimeoutMs,
+    getRecycleAfterTurns,
+    allowPlainTextReply = false,
+  }) {
     return {
       name,
       getModel,
       getSchemaPath,
       getTimeoutMs,
       getRecycleAfterTurns,
+      allowPlainTextReply: Boolean(allowPlainTextReply),
       worker: null,
       queue: Promise.resolve(),
       queuedTurns: new Set(),
@@ -622,6 +682,115 @@ export class AgyRunner {
     );
   }
 
+  async directChat(promptOrBuilder, { cancelKey, nowMs = () => Date.now() } = {}) {
+    if (this._disposed) {
+      throw new Error('AgyRunner has been disposed');
+    }
+
+    const resolvePrompt = (isFirstTurn) =>
+      typeof promptOrBuilder === 'function'
+        ? String(promptOrBuilder({ isFirstTurn }) ?? '')
+        : String(promptOrBuilder ?? '');
+
+    const finalize = (res, usedStream) => {
+      const now = nowMs();
+      this._chatLastActiveAt = now;
+      if (usedStream) {
+        this._chatSessionTurns =
+          this._chatSlot.worker && !this._chatSlot.worker.closed ? this._chatSlot.worker.turns : 0;
+      } else {
+        this._chatSessionTurns = 0;
+      }
+      const rawReply = res?.structured?.reply ?? '';
+      const reply = sanitizeExternalDraft(rawReply);
+      return {
+        ...res,
+        reply,
+        turns: this._chatSessionTurns,
+        maxTurns: this.directChatMaxTurns,
+      };
+    };
+
+    const oneShotOptions = {
+      model: this.directChatModel,
+      schemaPath: this.directChatSchemaPath,
+      cwd: this.triageCwd,
+      sandbox: true,
+      timeoutMs: this.directChatTimeoutMs,
+      allowPlainTextReply: true,
+    };
+
+    if (this.directChatMode === 'stream') {
+      try {
+        const res = await this._enqueueStreamSlotTurn(this._chatSlot, resolvePrompt, {
+          cancelKey,
+          beforeTurn: () => {
+            if (
+              this._chatSlot.worker &&
+              !this._chatSlot.worker.closed &&
+              this._chatLastActiveAt > 0 &&
+              nowMs() - this._chatLastActiveAt >= this.directChatIdleTimeoutMs
+            ) {
+              this._closeStreamSlot(this._chatSlot);
+              this._chatSessionTurns = 0;
+            }
+          },
+        });
+        return finalize(res, true);
+      } catch (err) {
+        if (
+          this._disposed ||
+          err instanceof DeniedActionsError ||
+          err instanceof AgyTimeoutError ||
+          err instanceof AgyCancelledError ||
+          err?.isTimeout ||
+          err?.isCancelled
+        ) {
+          throw err;
+        }
+        const fallbackRes = await this.runOneShot({
+          prompt: resolvePrompt(true),
+          ...oneShotOptions,
+          cancelKey,
+        });
+        return finalize(fallbackRes, false);
+      }
+    }
+
+    const res = await this.runOneShot({
+      prompt: resolvePrompt(true),
+      ...oneShotOptions,
+      cancelKey,
+    });
+    return finalize(res, false);
+  }
+
+  resetDirectChat() {
+    this._closeStreamSlot(this._chatSlot, { killIfPending: true, forceKill: true });
+    for (const entry of [...this._chatSlot.queuedTurns]) {
+      entry.abort(new AgyCancelledError('Direct chat session reset'));
+    }
+    this._chatLastActiveAt = 0;
+    this._chatSessionTurns = 0;
+  }
+
+  getDirectChatStatus({ nowMs = () => Date.now() } = {}) {
+    const workerAlive = Boolean(this._chatSlot.worker && !this._chatSlot.worker.closed);
+    const expired =
+      workerAlive &&
+      this._chatLastActiveAt > 0 &&
+      nowMs() - this._chatLastActiveAt >= this.directChatIdleTimeoutMs;
+    const active = workerAlive && !expired;
+    return {
+      active,
+      turns: active ? this._chatSessionTurns : 0,
+      maxTurns: this.directChatMaxTurns,
+      lastActiveAt: this._chatLastActiveAt,
+      idleTimeoutMs: this.directChatIdleTimeoutMs,
+      model: this.directChatModel,
+    };
+  }
+
   _ensureStreamWorker() {
     return this._ensureStreamSlotWorker(this._triageSlot);
   }
@@ -699,7 +868,9 @@ export class AgyRunner {
           worker.pendingTurn = null;
           clearTimeout(pending.timer);
           try {
-            const parsed = parseResultEnvelope(obj.result);
+            const parsed = parseResultEnvelope(obj.result, {
+              allowPlainTextReply: Boolean(slot.allowPlainTextReply),
+            });
             pending.resolve(parsed);
           } catch (err) {
             pending.reject(err);
@@ -808,7 +979,7 @@ export class AgyRunner {
     }
   }
 
-  _enqueueStreamSlotTurn(slot, prompt, { cancelKey } = {}) {
+  _enqueueStreamSlotTurn(slot, promptOrBuilder, { cancelKey, beforeTurn } = {}) {
     if (this._disposed) {
       return Promise.reject(new Error('AgyRunner has been disposed'));
     }
@@ -861,6 +1032,10 @@ export class AgyRunner {
 
         isActive = true;
         try {
+          beforeTurn?.();
+          const isFirstTurn = !slot.worker || slot.worker.closed || slot.worker.turns === 0;
+          const prompt =
+            typeof promptOrBuilder === 'function' ? promptOrBuilder(isFirstTurn) : promptOrBuilder;
           const res = await this._runStreamSlotTurn(slot, prompt, cancelKey);
           settleResolve(res);
         } catch (err) {
@@ -1025,6 +1200,7 @@ export class AgyRunner {
     settingsJson = '',
     timeoutMs,
     allowRecoverableCommandDenial = false,
+    allowPlainTextReply = false,
     cancelKey,
     onProgress,
   } = {}) {
@@ -1129,7 +1305,10 @@ export class AgyRunner {
         }
         if (obj.event === 'result') {
           try {
-            const parsed = parseResultEnvelope(obj.result, { allowRecoverableCommandDenial });
+            const parsed = parseResultEnvelope(obj.result, {
+              allowRecoverableCommandDenial,
+              allowPlainTextReply,
+            });
             finishOk(parsed);
           } catch (err) {
             finishErr(err);
@@ -1242,7 +1421,10 @@ export class AgyRunner {
         try {
           const obj = JSON.parse(trimmed);
           const envelope = obj && typeof obj === 'object' && obj.event === 'result' ? obj.result : obj;
-          const parsed = parseResultEnvelope(envelope, { allowRecoverableCommandDenial });
+          const parsed = parseResultEnvelope(envelope, {
+            allowRecoverableCommandDenial,
+            allowPlainTextReply,
+          });
           finishOk(parsed);
         } catch (err) {
           finishErr(err);
@@ -1302,7 +1484,8 @@ export class AgyRunner {
     this._disposed = true;
     this._closeStreamSlot(this._triageSlot, { killIfPending: true, forceKill: true });
     this._closeStreamSlot(this._demandWindowSlot, { killIfPending: true, forceKill: true });
-    for (const slot of [this._triageSlot, this._demandWindowSlot]) {
+    this._closeStreamSlot(this._chatSlot, { killIfPending: true, forceKill: true });
+    for (const slot of [this._triageSlot, this._demandWindowSlot, this._chatSlot]) {
       for (const entry of [...slot.queuedTurns]) {
         entry.abort(new Error('AgyRunner has been disposed'));
       }

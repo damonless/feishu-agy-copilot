@@ -189,6 +189,26 @@ export class CopilotDb {
         PRAGMA user_version = 2;
       `);
     }
+
+    if (userVersion < 3) {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS recent_contacts (
+          target_key TEXT PRIMARY KEY,
+          kind TEXT NOT NULL,
+          chat_id TEXT,
+          user_id TEXT,
+          label TEXT NOT NULL,
+          department TEXT,
+          hit_count INTEGER NOT NULL DEFAULT 1,
+          last_used_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_recent_contacts_rank
+          ON recent_contacts (last_used_at DESC, hit_count DESC);
+
+        PRAGMA user_version = 3;
+      `);
+    }
   }
 
   markMessageSeen(messageId, chatId = '', senderId = '') {
@@ -507,6 +527,113 @@ export class CopilotDb {
         VALUES (?, ?, ?, ?)
       `)
       .run(caseId ?? null, eventType ?? '', serializedDetail, Date.now());
+  }
+
+  recordRecentContact({ kind = 'p2p', chatId = '', userId = '', label = '', department = '' } = {}) {
+    const cleanKind = kind === 'group' ? 'group' : 'p2p';
+    const cleanChatId = typeof chatId === 'string' ? chatId.trim() : String(chatId ?? '').trim();
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : String(userId ?? '').trim();
+    const cleanDept =
+      typeof department === 'string' ? department.trim() : String(department ?? '').trim();
+
+    let targetKey = '';
+    if (cleanKind === 'group' && cleanChatId) {
+      targetKey = `group:${cleanChatId}`;
+    } else if (cleanUserId) {
+      targetKey = `p2p:${cleanUserId}`;
+    } else if (cleanChatId) {
+      targetKey = `p2p:${cleanChatId}`;
+    } else {
+      return null;
+    }
+
+    const rawLabel = typeof label === 'string' ? label.trim() : String(label ?? '').trim();
+    const cleanLabel = rawLabel || cleanChatId || cleanUserId;
+    const now = Date.now();
+
+    this.db
+      .prepare(`
+        INSERT INTO recent_contacts (
+          target_key,
+          kind,
+          chat_id,
+          user_id,
+          label,
+          department,
+          hit_count,
+          last_used_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+        ON CONFLICT(target_key) DO UPDATE SET
+          kind = excluded.kind,
+          chat_id = CASE WHEN excluded.chat_id != '' THEN excluded.chat_id ELSE recent_contacts.chat_id END,
+          user_id = CASE WHEN excluded.user_id != '' THEN excluded.user_id ELSE recent_contacts.user_id END,
+          label = excluded.label,
+          department = CASE WHEN excluded.department != '' THEN excluded.department ELSE recent_contacts.department END,
+          hit_count = recent_contacts.hit_count + 1,
+          last_used_at = excluded.last_used_at
+      `)
+      .run(targetKey, cleanKind, cleanChatId, cleanUserId, cleanLabel, cleanDept, now);
+
+    const row = this.db
+      .prepare('SELECT * FROM recent_contacts WHERE target_key = ? LIMIT 1')
+      .get(targetKey);
+    if (!row) return null;
+    return {
+      targetKey: row.target_key,
+      kind: row.kind,
+      chatId: row.chat_id || '',
+      userId: row.user_id || '',
+      label: row.label,
+      department: row.department || '',
+      hitCount: Number(row.hit_count || 1),
+      lastUsedAt: Number(row.last_used_at || now),
+    };
+  }
+
+  listRecentContacts(limit = 6) {
+    if (typeof limit !== 'number' || !Number.isFinite(limit)) {
+      throw new RangeError('listRecentContacts limit must be a finite number');
+    }
+    const safeLimit = Math.min(20, Math.floor(limit));
+    if (safeLimit <= 0) {
+      return [];
+    }
+
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM recent_contacts
+        ORDER BY last_used_at DESC, hit_count DESC
+        LIMIT 50
+      `)
+      .all();
+
+    const now = Date.now();
+    const scored = rows.map((row) => {
+      const hitCount = Math.max(1, Number(row.hit_count || 1));
+      const lastUsedAt = Number(row.last_used_at || 0);
+      const ageMs = Math.max(0, now - lastUsedAt);
+      const recencyWeight = Math.exp(-ageMs / (7 * DAY_MS));
+      const score = (1 + Math.log1p(hitCount)) * (0.35 + 0.65 * recencyWeight);
+      return {
+        targetKey: row.target_key,
+        kind: row.kind === 'group' ? 'group' : 'p2p',
+        chatId: row.chat_id || '',
+        userId: row.user_id || '',
+        label: row.label || '',
+        department: row.department || '',
+        hitCount,
+        lastUsedAt,
+        _score: score,
+      };
+    });
+
+    scored.sort((a, b) => {
+      if (b._score !== a._score) return b._score - a._score;
+      if (b.lastUsedAt !== a.lastUsedAt) return b.lastUsedAt - a.lastUsedAt;
+      return b.hitCount - a.hitCount;
+    });
+
+    return scored.slice(0, safeLimit).map(({ _score, ...rest }) => rest);
   }
 
   close() {

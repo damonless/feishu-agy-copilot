@@ -538,7 +538,7 @@ describe('CopilotDb', () => {
       const modeRow = fileDb.db.prepare('PRAGMA journal_mode').get();
       assert.equal(modeRow.journal_mode, 'wal');
       const versionRow = fileDb.db.prepare('PRAGMA user_version').get();
-      assert.equal(versionRow.user_version, 2);
+      assert.equal(versionRow.user_version, 3);
 
       const indexes = fileDb.db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
@@ -548,6 +548,7 @@ describe('CopilotDb', () => {
       assert.ok(indexes.includes('idx_cases_source_msg'));
       assert.ok(indexes.includes('idx_seen_received_at'));
       assert.ok(indexes.includes('idx_cases_state_updated'));
+      assert.ok(indexes.includes('idx_recent_contacts_rank'));
 
       fileDb.setKv('k', 'v');
       assert.equal(fileDb.getKv('k'), 'v');
@@ -672,6 +673,80 @@ describe('CopilotDb', () => {
       assert.equal(db.getCase('c_old_error'), null);
       assert.ok(db.getCase('c_old_active') !== null);
       assert.ok(db.getCase('c_recent_completed') !== null);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('records and ranks recent/frequent contacts in SQLite without storing repo preferences', () => {
+    const dir = makeTempDir();
+    const cfgPath = path.join(dir, 'cfg.json');
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        ownerOpenId: 'ou_owner',
+        appId: 'cli_app',
+        directChat: {
+          mode: 'invalid',
+          model: 'custom-low',
+          timeoutMs: -1,
+          maxTurns: 12,
+          idleTimeoutMs: 600000,
+          thinkingEmoji: '',
+        },
+        repos: [],
+      }),
+      'utf8'
+    );
+    const loaded = loadConfig(cfgPath);
+    assert.equal(loaded.directChat.mode, 'stream');
+    assert.equal(loaded.directChat.model, 'custom-low');
+    assert.equal(loaded.directChat.timeoutMs, 60000);
+    assert.equal(loaded.directChat.maxTurns, 12);
+    assert.equal(loaded.directChat.idleTimeoutMs, 600000);
+    assert.equal(loaded.directChat.thinkingEmoji, '');
+
+    const db = new CopilotDb(':memory:');
+    try {
+      assert.equal(db.recordRecentContact({}), null);
+      assert.deepEqual(db.listRecentContacts(6), []);
+      assert.throws(() => db.listRecentContacts(Number.NaN), RangeError);
+
+      const c1 = db.recordRecentContact({
+        kind: 'p2p',
+        chatId: 'oc_p2p_1',
+        userId: 'ou_u1',
+        label: '张三',
+        department: '固件组',
+      });
+      assert.equal(c1.targetKey, 'p2p:ou_u1');
+      assert.equal(c1.hitCount, 1);
+
+      // Repeated lookups increment hitCount and preserve department if omitted
+      db.recordRecentContact({ kind: 'p2p', chatId: 'oc_p2p_1', userId: 'ou_u1', label: '张三' });
+      const c1Again = db.recordRecentContact({
+        kind: 'p2p',
+        chatId: 'oc_p2p_1',
+        userId: 'ou_u1',
+        label: '张三',
+      });
+      assert.equal(c1Again.hitCount, 3);
+      assert.equal(c1Again.department, '固件组');
+
+      db.recordRecentContact({
+        kind: 'group',
+        chatId: 'oc_grp_1',
+        label: '技术支持群',
+      });
+
+      const list = db.listRecentContacts(6);
+      assert.equal(list.length, 2);
+      assert.equal(list[0].targetKey, 'p2p:ou_u1');
+      assert.equal(list[0].hitCount, 3);
+      assert.equal(list[1].targetKey, 'group:oc_grp_1');
+      assert.equal(list[1].kind, 'group');
+      assert.equal('repoId' in list[0], false);
+      assert.equal('preferredRepoId' in list[0], false);
     } finally {
       db.close();
     }

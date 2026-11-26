@@ -19,6 +19,7 @@ import {
   parseNdjsonLine,
   normalizeSdkMessageEvent,
   normalizeSdkCardActionEvent,
+  normalizeSdkBotMenuEvent,
 } from '../src/lark/event-bus.mjs';
 import {
   extractFeishuDocUrls,
@@ -3582,4 +3583,183 @@ test('FeishuFastPatcher.mgetMessages strips trailing dots in NTFS paths and chun
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('FeishuFastPatcher and LarkCli addMessageReaction/deleteMessageReaction handle fast_http, 401 retry, secret redaction, and CLI fallback', async () => {
+  const secret = 'sec_react_secret_123';
+  let tokenCount = 0;
+  let addAttempts = 0;
+  const requests = [];
+
+  const patcher = new FeishuFastPatcher({
+    appId: 'cli_react',
+    appSecret: secret,
+    fetchFn: async (url, init) => {
+      requests.push({ url, init });
+      if (url.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
+        tokenCount += 1;
+        return new Response(
+          JSON.stringify({ code: 0, tenant_access_token: `tok-react-${tokenCount}`, expire: 7200 }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/open-apis/im/v1/messages/om_msg_1/reactions') && init.method === 'POST') {
+        addAttempts += 1;
+        if (addAttempts === 1) {
+          return new Response(JSON.stringify({ code: 99991663, msg: `expired ${secret}` }), {
+            status: 401,
+          });
+        }
+        const parsed = JSON.parse(init.body);
+        assert.equal(parsed.reaction_type.emoji_type, 'THINKING');
+        return new Response(
+          JSON.stringify({ code: 0, data: { reaction_id: 'react_001' } }),
+          { status: 200 }
+        );
+      }
+      if (
+        url.endsWith('/open-apis/im/v1/messages/om_msg_1/reactions/react_001') &&
+        init.method === 'DELETE'
+      ) {
+        return new Response(JSON.stringify({ code: 0, data: { reaction_id: 'react_001' } }), {
+          status: 200,
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  const badAdd = await patcher.addMessageReaction({ messageId: '', emojiType: 'THINKING' });
+  assert.equal(badAdd.ok, false);
+  const badDel = await patcher.deleteMessageReaction({ messageId: 'om_1', reactionId: '' });
+  assert.equal(badDel.ok, false);
+
+  const addRes = await patcher.addMessageReaction({ messageId: 'om_msg_1', emojiType: 'THINKING' });
+  assert.equal(addRes.ok, true);
+  assert.equal(addRes.reactionId, 'react_001');
+  assert.equal(tokenCount, 2);
+
+  const delRes = await patcher.deleteMessageReaction({
+    messageId: 'om_msg_1',
+    reactionId: 'react_001',
+  });
+  assert.equal(delRes.ok, true);
+
+  // LarkCli fallback to lark-cli when fastPatcher fails
+  const spawned = [];
+  const warns = [];
+  const cli = new LarkCli({
+    binPath: 'lark-cli.exe',
+    logger: { warn: (m) => warns.push(m) },
+    fastPatcher: {
+      isEnabled: () => true,
+      _sanitize: (m) => String(m).split(secret).join('[REDACTED]'),
+      async addMessageReaction() {
+        return { ok: false, error: { message: `http err ${secret}` } };
+      },
+      async deleteMessageReaction() {
+        throw new Error(`net err ${secret}`);
+      },
+    },
+    spawnFn: (_bin, args) => {
+      const child = createFakeChild();
+      spawned.push({ args, child });
+      queueMicrotask(() => {
+        child.stdout.write(JSON.stringify({ ok: true, data: { reaction_id: 'react_cli_2' } }));
+        child.emit('close', 0, null);
+      });
+      return child;
+    },
+  });
+
+  const cliAdd = await cli.addMessageReaction({ messageId: 'om_msg_2', emojiType: 'OnIt' });
+  assert.equal(cliAdd.ok, true);
+  assert.equal(cliAdd.reactionId, 'react_cli_2');
+  assert.deepEqual(spawned[0].args.slice(0, 7), [
+    'im',
+    'reactions',
+    'create',
+    '--as',
+    'bot',
+    '--message-id',
+    'om_msg_2',
+  ]);
+  assert.equal(warns[0].includes(secret), false);
+  assert.ok(warns[0].includes('[REDACTED]'));
+
+  const cliDel = await cli.deleteMessageReaction({
+    messageId: 'om_msg_2',
+    reactionId: 'react_cli_2',
+  });
+  assert.equal(cliDel.ok, true);
+  assert.deepEqual(spawned[1].args.slice(0, 9), [
+    'im',
+    'reactions',
+    'delete',
+    '--as',
+    'bot',
+    '--message-id',
+    'om_msg_2',
+    '--reaction-id',
+    'react_cli_2',
+  ]);
+  assert.equal(warns[1].includes(secret), false);
+});
+
+test('normalizeSdkBotMenuEvent and LarkEventBus native WS dispatch application.bot.menu_v6 as bot_menu', async () => {
+  const norm = normalizeSdkBotMenuEvent({
+    event_id: 'ev_menu_1',
+    event_key: ' menu_lookup_colleague ',
+    timestamp: 1732500000,
+    operator: {
+      operator_name: 'Joey',
+      operator_id: { open_id: 'ou_owner_1' },
+    },
+  });
+  assert.equal(norm.type, 'application.bot.menu_v6');
+  assert.equal(norm.event_id, 'ev_menu_1');
+  assert.equal(norm.event_key, 'menu_lookup_colleague');
+  assert.equal(norm.operator_id, 'ou_owner_1');
+  assert.equal(norm.operator_name, 'Joey');
+
+  let registeredHandlers = null;
+  const mockSdk = {
+    Domain: { Feishu: 0 },
+    LoggerLevel: { warn: 2 },
+    EventDispatcher: class {
+      register(map) {
+        registeredHandlers = map;
+        return this;
+      }
+    },
+    WSClient: class {
+      async start() {}
+      close() {}
+    },
+  };
+
+  const bus = new LarkEventBus({
+    appId: 'cli_ws_menu',
+    appSecret: 'sec_ws_menu',
+    sdkModule: mockSdk,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  const menuEvents = [];
+  bus.on('bot_menu', (ev) => menuEvents.push(ev));
+  bus.start();
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(typeof registeredHandlers['application.bot.menu_v6'], 'function');
+  await registeredHandlers['application.bot.menu_v6']({
+    event_id: 'ev_ws_menu_1',
+    event_key: 'menu_code_qa',
+    operator: { operator_id: { open_id: 'ou_owner_ws' }, operator_name: 'Owner' },
+    timestamp: 1732500123,
+  });
+
+  assert.equal(menuEvents.length, 1);
+  assert.equal(menuEvents[0].event_key, 'menu_code_qa');
+  assert.equal(menuEvents[0].operator_id, 'ou_owner_ws');
+  await bus.stop();
 });

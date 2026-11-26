@@ -606,6 +606,111 @@ export class FeishuFastPatcher {
     return this._sendMessage({ userId, msgType: 'text', content, idempotencyKey });
   }
 
+  async addMessageReaction({ messageId, emojiType = 'THINKING' } = {}) {
+    const cleanMessageId =
+      typeof messageId === 'string' ? messageId.trim() : String(messageId ?? '').trim();
+    const cleanEmoji =
+      typeof emojiType === 'string' ? emojiType.trim() : String(emojiType ?? '').trim();
+    if (!cleanMessageId) {
+      return {
+        ok: false,
+        status: 0,
+        exitCode: 1,
+        data: null,
+        reactionId: '',
+        error: { type: 'validation_error', message: 'messageId is required' },
+        transport: 'fast_http',
+      };
+    }
+    if (!cleanEmoji) {
+      return {
+        ok: false,
+        status: 0,
+        exitCode: 1,
+        data: null,
+        reactionId: '',
+        error: { type: 'validation_error', message: 'emojiType is required' },
+        transport: 'fast_http',
+      };
+    }
+    if (!this.isEnabled()) {
+      return {
+        ok: false,
+        status: 0,
+        exitCode: 1,
+        data: null,
+        reactionId: '',
+        error: { type: 'not_configured', message: 'FeishuFastPatcher is not enabled' },
+        transport: 'fast_http',
+      };
+    }
+
+    const url = `${this.baseUrl}/open-apis/im/v1/messages/${encodeURIComponent(cleanMessageId)}/reactions`;
+    const body = JSON.stringify({ reaction_type: { emoji_type: cleanEmoji } });
+    const res = await this._executeWithTokenRetry(async (token) => {
+      const httpRes = await this.fetchFn(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json; charset=utf-8',
+        },
+        body,
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+      const data = await readJsonSafe(httpRes);
+      return { res: httpRes, data };
+    });
+
+    const reactionId =
+      res?.data?.data?.reaction_id ||
+      res?.data?.reaction_id ||
+      '';
+    return {
+      ...res,
+      reactionId: typeof reactionId === 'string' ? reactionId.trim() : '',
+    };
+  }
+
+  async deleteMessageReaction({ messageId, reactionId } = {}) {
+    const cleanMessageId =
+      typeof messageId === 'string' ? messageId.trim() : String(messageId ?? '').trim();
+    const cleanReactionId =
+      typeof reactionId === 'string' ? reactionId.trim() : String(reactionId ?? '').trim();
+    if (!cleanMessageId || !cleanReactionId) {
+      return {
+        ok: false,
+        status: 0,
+        exitCode: 1,
+        data: null,
+        error: { type: 'validation_error', message: 'messageId and reactionId are required' },
+        transport: 'fast_http',
+      };
+    }
+    if (!this.isEnabled()) {
+      return {
+        ok: false,
+        status: 0,
+        exitCode: 1,
+        data: null,
+        error: { type: 'not_configured', message: 'FeishuFastPatcher is not enabled' },
+        transport: 'fast_http',
+      };
+    }
+
+    const url = `${this.baseUrl}/open-apis/im/v1/messages/${encodeURIComponent(cleanMessageId)}/reactions/${encodeURIComponent(cleanReactionId)}`;
+    return this._executeWithTokenRetry(async (token) => {
+      const httpRes = await this.fetchFn(url, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+      const data = await readJsonSafe(httpRes);
+      return { res: httpRes, data };
+    });
+  }
+
   async patchInteractiveCard({ messageId, card } = {}) {
     const cleanMessageId = typeof messageId === 'string' ? messageId.trim() : String(messageId ?? '').trim();
     if (!cleanMessageId) {
