@@ -672,13 +672,18 @@ test('parseDmCommand guards Markdown headings and repeated pure-symbol strings i
     { id: 'UPS1-3K', label: 'UPS1-3K' },
     { id: 'UPS6-10K', label: 'UPS6-10K' },
     { id: 'INV3KU', label: 'INV3KU' },
+    { id: 'INVBOOT', label: 'INVBOOT' },
   ];
 
-  // Multi-line Markdown # headings (no leading repo match) -> direct_chat
+  // Multi-line Markdown # headings (including ATX H1 headings whose first word matches a repo token) -> direct_chat
   for (const mdText of [
     '# 今日评审记录\n1. 确认并机方案\n2. 安排测试',
     '# 会议纪要\r\n- 事项A\r\n- 事项B',
     '＃ 周报汇总\n第一点完成',
+    '# INV3KU 架构评审\n1. 确认并机方案\n2. 核对下周测试',
+    '# boot 升级计划\n1. 完成校验\n2. 安排回归',
+    '# INV3KU\n1. 事项A\n2. 事项B',
+    '#今日评审\n1. 事项A',
     '#\n正文内容',
     '#   \nINV3KU',
   ]) {
@@ -708,6 +713,7 @@ test('parseDmCommand guards Markdown headings and repeated pure-symbol strings i
   // Markdown headings containing Feishu cloud links still honor media_triage boundary
   for (const mdWithLink of [
     '# 今日评审记录\n详见 https://corp.feishu.cn/docx/Abc123',
+    '# INV3KU 评审记录\n详见 https://corp.feishu.cn/docx/Abc456',
     '## 评审文档\nhttps://corp.feishu.cn/wiki/Wiki99',
   ]) {
     assert.equal(

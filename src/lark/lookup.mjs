@@ -226,13 +226,15 @@ export function parseDmCommand(rawText, repos = []) {
     }
 
     // 3. # / ＃ Code QA shortcut
-    // Anti-false-trigger guard: Markdown level-2+ headings (## / ### / ＃＃) and
-    // multi-line headings without a leading repo match (e.g. "# 今日评审记录\n1. ...")
-    // fall through to media_triage / direct_chat instead of triggering code_qa_auto.
+    // Anti-false-trigger guard: Markdown level-2+ headings (## / ### / ＃＃),
+    // multi-line ATX H1 headings ("# Title\n..." with whitespace right after #),
+    // and multi-line # notes without a leading repo match fall through to
+    // media_triage / direct_chat instead of triggering code_qa_auto / code_qa_direct.
+    const isMultiline = /[\r\n]/.test(trimmed);
     if (
       (firstChar === '#' || firstChar === '＃') &&
       !/^[#＃]{2,}/.test(trimmed) &&
-      !/^[#＃][ \t]*[\r\n]/.test(trimmed)
+      !(isMultiline && /^[#＃][ \t\r\n]/.test(trimmed))
     ) {
       const body = trimmed.slice(1).trim();
       if (!body) {
@@ -245,7 +247,7 @@ export function parseDmCommand(rawText, repos = []) {
       if (matchedRepo && !rest) {
         return { kind: 'code_qa_panel', preselectedRepoId: matchedRepo.id };
       }
-      if (!/[\r\n]/.test(trimmed)) {
+      if (!isMultiline) {
         return { kind: 'code_qa_auto', question: body };
       }
     }

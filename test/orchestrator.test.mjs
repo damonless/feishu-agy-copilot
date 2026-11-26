@@ -6646,6 +6646,7 @@ test('DM anti-false-trigger E2E: Markdown headings and repeated punctuation rout
 
     const falseTriggerSamples = [
       '# 今日评审记录\n1. 确认并机方案\n2. 核对测试清单',
+      '# repo-ups 架构评审\n1. 确认过压阈值\n2. 核对保护滤波',
       '## 二级标题',
       '### 三级标题',
       '## repo-ups 架构评审',
@@ -6748,6 +6749,30 @@ test('DM anti-false-trigger E2E: Markdown headings and repeated punctuation rout
       content: '#repo-ups：软启时间是多少？',
     });
     assert.equal(h.analyzeCalls.length, analyzeBeforeDirectQa + 1);
+
+    // Quoting an active Case card with repeated punctuation or multi-line Markdown heading still binds to the Case card
+    const pendingCase = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_case_aft_src',
+      inbox_card_msg_id: 'om_card_aft_quote',
+      repo_id: 'repo-ups',
+      triage_json: { intent: INTENTS.READY_CODE_QA, summary: '排查告警' },
+      payload: { trigger: 'dm', ownerNotes: '' },
+    });
+    const chatBeforeQuotedMd = h.directChatCalls.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_aft_quote_md',
+      parent_id: pendingCase.inbox_card_msg_id,
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '# 补充说明\n1. 客户反馈满载复现',
+    });
+    assert.equal(h.directChatCalls.length, chatBeforeQuotedMd);
+    assert.ok(h.db.getCase(pendingCase.case_id).payload.ownerNotes.includes('客户反馈满载复现'));
   } finally {
     await h.cleanup();
   }
