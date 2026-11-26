@@ -6638,3 +6638,117 @@ test('Adversarial regression suite: quoted error recovery, quick-panel async dou
     await h.cleanup();
   }
 });
+
+test('DM anti-false-trigger E2E: Markdown headings and repeated punctuation route to directChat while bare symbols & valid # Code QA still trigger panels/analysis', async () => {
+  const h = createHarness();
+  try {
+    h.orchestrator.start();
+
+    const falseTriggerSamples = [
+      '# 今日评审记录\n1. 确认并机方案\n2. 核对测试清单',
+      '## 二级标题',
+      '### 三级标题',
+      '## repo-ups 架构评审',
+      '!!!',
+      '！！',
+      '~~~',
+      '～～',
+      '###',
+      '@@@',
+    ];
+
+    const cardsBefore = h.sentCards.length;
+    const triageBefore = h.triageCalls.length;
+    const analyzeBefore = h.analyzeCalls.length;
+
+    for (let i = 0; i < falseTriggerSamples.length; i += 1) {
+      const sample = falseTriggerSamples[i];
+      const chatBefore = h.directChatCalls.length;
+      await h.orchestrator.handleMessage({
+        message_id: `om_aft_${i}`,
+        chat_id: 'oc_dm_owner',
+        chat_type: 'p2p',
+        sender_id: OWNER_ID,
+        sender_type: 'user',
+        message_type: 'text',
+        content: sample,
+      });
+      assert.equal(
+        h.directChatCalls.length,
+        chatBefore + 1,
+        `Expected directChat for sample: ${JSON.stringify(sample)}`
+      );
+    }
+
+    assert.equal(h.sentCards.length, cardsBefore, 'Anti-false-trigger samples must not open any card');
+    assert.equal(h.triageCalls.length, triageBefore, 'Anti-false-trigger samples must not trigger triage');
+    assert.equal(h.analyzeCalls.length, analyzeBefore, 'Anti-false-trigger samples must not trigger Code QA');
+
+    // Multi-line Markdown heading containing a Feishu doc link still enters triage (NOT directChat)
+    const chatBeforeDocMd = h.directChatCalls.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_aft_md_doc',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '# 今日评审记录\n详见 https://corp.feishu.cn/docx/DocMd1',
+      create_time: '8000',
+    });
+    await sleep(60);
+    assert.equal(h.directChatCalls.length, chatBeforeDocMd);
+    assert.equal(h.triageCalls.length, triageBefore + 1);
+
+    // Single bare symbols still open their quick panels
+    for (const [idx, sym, expectedTitle] of [
+      [0, '@', '找同事 / 查群'],
+      [1, '#', '快速查代码'],
+      [2, '!', '待办任务预览'],
+      [3, '~', '转交本机 IDE 深度排查'],
+    ]) {
+      const prevCards = h.sentCards.length;
+      await h.orchestrator.handleMessage({
+        message_id: `om_bare_sym_${idx}`,
+        chat_id: 'oc_dm_owner',
+        chat_type: 'p2p',
+        sender_id: OWNER_ID,
+        sender_type: 'user',
+        message_type: 'text',
+        content: sym,
+      });
+      assert.equal(h.sentCards.length, prevCards + 1);
+      assert.ok(
+        h.sentCards.at(-1).card.header.title.content.includes(expectedTitle),
+        `Expected panel "${expectedTitle}" for bare symbol "${sym}"`
+      );
+    }
+
+    // Single-line #question still triggers auto Code QA (triage -> approval) and #repo question triggers direct Code QA
+    const triageBeforeAutoQa = h.triageCalls.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_valid_hash_auto',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '#E03 告警触发阈值是多少？',
+    });
+    assert.equal(h.triageCalls.length, triageBeforeAutoQa + 1);
+
+    const analyzeBeforeDirectQa = h.analyzeCalls.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_valid_hash_direct',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '#repo-ups：软启时间是多少？',
+    });
+    assert.equal(h.analyzeCalls.length, analyzeBeforeDirectQa + 1);
+  } finally {
+    await h.cleanup();
+  }
+});

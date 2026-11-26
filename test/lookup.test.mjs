@@ -666,3 +666,107 @@ test('parseDmCommand routes halfwidth/fullwidth symbols (@/#/!/~), slash command
     assert.equal(parseDmCommand(url, repos).kind, 'media_triage', `Expected media_triage for: ${url}`);
   }
 });
+
+test('parseDmCommand guards Markdown headings and repeated pure-symbol strings into direct_chat while preserving valid shortcuts', () => {
+  const repos = [
+    { id: 'UPS1-3K', label: 'UPS1-3K' },
+    { id: 'UPS6-10K', label: 'UPS6-10K' },
+    { id: 'INV3KU', label: 'INV3KU' },
+  ];
+
+  // Multi-line Markdown # headings (no leading repo match) -> direct_chat
+  for (const mdText of [
+    '# 今日评审记录\n1. 确认并机方案\n2. 安排测试',
+    '# 会议纪要\r\n- 事项A\r\n- 事项B',
+    '＃ 周报汇总\n第一点完成',
+    '#\n正文内容',
+    '#   \nINV3KU',
+  ]) {
+    assert.deepEqual(
+      parseDmCommand(mdText, repos),
+      { kind: 'direct_chat', text: mdText.trim() },
+      `Expected direct_chat for multiline heading: ${JSON.stringify(mdText)}`
+    );
+  }
+
+  // Level 2+ Markdown headings (## / ### / ＃＃, even if mentioning a repo name) -> direct_chat
+  for (const heading of [
+    '## 标题',
+    '### 三级标题',
+    '#### 四级标题',
+    '＃＃ 全角二级标题',
+    '## INV3KU 架构评审',
+    '### 问题排查\n1. 先看母线电压',
+  ]) {
+    assert.deepEqual(
+      parseDmCommand(heading, repos),
+      { kind: 'direct_chat', text: heading.trim() },
+      `Expected direct_chat for Markdown subheading: ${JSON.stringify(heading)}`
+    );
+  }
+
+  // Markdown headings containing Feishu cloud links still honor media_triage boundary
+  for (const mdWithLink of [
+    '# 今日评审记录\n详见 https://corp.feishu.cn/docx/Abc123',
+    '## 评审文档\nhttps://corp.feishu.cn/wiki/Wiki99',
+  ]) {
+    assert.equal(
+      parseDmCommand(mdWithLink, repos).kind,
+      'media_triage',
+      `Expected media_triage for heading with Feishu link: ${JSON.stringify(mdWithLink)}`
+    );
+  }
+
+  // Repeated pure punctuation / symbol strings (length >= 2, no letters/digits) -> direct_chat
+  for (const punct of [
+    '!!!',
+    '！！',
+    '!！',
+    '!?',
+    '！？',
+    '~~~',
+    '～～',
+    '~_~',
+    '###',
+    '##',
+    '＃＃',
+    '@@@',
+    '＠＠',
+    '@_@',
+    '! ! !',
+    '!!!👍',
+  ]) {
+    assert.deepEqual(
+      parseDmCommand(punct, repos),
+      { kind: 'direct_chat', text: punct.trim() },
+      `Expected direct_chat for pure punctuation: ${JSON.stringify(punct)}`
+    );
+  }
+
+  // Single bare symbols still open their corresponding quick panels
+  assert.deepEqual(parseDmCommand('@', repos), { kind: 'lookup_panel' });
+  assert.deepEqual(parseDmCommand('＠', repos), { kind: 'lookup_panel' });
+  assert.deepEqual(parseDmCommand('  #  ', repos), { kind: 'code_qa_panel' });
+  assert.deepEqual(parseDmCommand('＃', repos), { kind: 'code_qa_panel' });
+  assert.deepEqual(parseDmCommand('!', repos), { kind: 'task_panel' });
+  assert.deepEqual(parseDmCommand('！', repos), { kind: 'task_panel' });
+  assert.deepEqual(parseDmCommand('~', repos), { kind: 'handoff_panel' });
+  assert.deepEqual(parseDmCommand('～', repos), { kind: 'handoff_panel' });
+
+  // Valid # Code QA shortcuts remain intact
+  assert.deepEqual(parseDmCommand('#INV3KU', repos), {
+    kind: 'code_qa_panel',
+    preselectedRepoId: 'INV3KU',
+  });
+  assert.equal(parseDmCommand('#INV3KU 软启时间是多少？', repos).kind, 'code_qa_direct');
+  assert.equal(parseDmCommand('#INV3KU：软启时间是多少？', repos).kind, 'code_qa_direct');
+  assert.equal(parseDmCommand('＃3ku 母线过压\n第二行补充', repos).kind, 'code_qa_direct');
+  assert.deepEqual(parseDmCommand('#E03 告警原因', repos), {
+    kind: 'code_qa_auto',
+    question: 'E03 告警原因',
+  });
+  assert.deepEqual(parseDmCommand('# 软启时间是多少？', repos), {
+    kind: 'code_qa_auto',
+    question: '软启时间是多少？',
+  });
+});

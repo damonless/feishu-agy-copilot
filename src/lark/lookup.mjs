@@ -185,6 +185,10 @@ function splitLeadingRepoAndRest(body, repos) {
   return { repo: null, rest: '' };
 }
 
+function isPureSymbolOrPunctuation(text) {
+  return typeof text === 'string' && text.length >= 2 && !/[\p{L}\p{N}]/u.test(text);
+}
+
 export function parseDmCommand(rawText, repos = []) {
   if (typeof rawText !== 'string') {
     return { kind: 'empty' };
@@ -200,63 +204,76 @@ export function parseDmCommand(rawText, repos = []) {
     return { kind: 'slash', command: `/${slashMatch[1].toLowerCase()}` };
   }
 
+  // Anti-false-trigger guard: pure symbol/punctuation strings of length >= 2
+  // (e.g. "!!!", "！！", "~~~", "～～", "###", "@@@", "!?") fall through to direct_chat;
+  // only a single bare symbol (@/＠/#/＃/!/！/~/～) opens a quick-action panel.
   const firstChar = trimmed[0];
+  if (!isPureSymbolOrPunctuation(trimmed)) {
+    // 2. @ / ＠ colleague or group lookup
+    if (firstChar === '@' || firstChar === '＠') {
+      const body = trimmed.slice(1).trim();
+      if (!body) {
+        return { kind: 'lookup_panel' };
+      }
+      const parsed = parseLookupBody(body);
+      if (!parsed.isLookup) {
+        return {
+          kind: 'lookup_panel',
+          notice: '⚠️ 未能解析查找对象，请在下方输入同事姓名或群名称（如 `张三` 或 `群:技术支持群`）。',
+        };
+      }
+      return { kind: 'lookup', query: parsed, rawBody: body };
+    }
 
-  // 2. @ / ＠ colleague or group lookup
-  if (firstChar === '@' || firstChar === '＠') {
-    const body = trimmed.slice(1).trim();
-    if (!body) {
-      return { kind: 'lookup_panel' };
+    // 3. # / ＃ Code QA shortcut
+    // Anti-false-trigger guard: Markdown level-2+ headings (## / ### / ＃＃) and
+    // multi-line headings without a leading repo match (e.g. "# 今日评审记录\n1. ...")
+    // fall through to media_triage / direct_chat instead of triggering code_qa_auto.
+    if (
+      (firstChar === '#' || firstChar === '＃') &&
+      !/^[#＃]{2,}/.test(trimmed) &&
+      !/^[#＃][ \t]*[\r\n]/.test(trimmed)
+    ) {
+      const body = trimmed.slice(1).trim();
+      if (!body) {
+        return { kind: 'code_qa_panel' };
+      }
+      const { repo: matchedRepo, rest } = splitLeadingRepoAndRest(body, repos);
+      if (matchedRepo && rest) {
+        return { kind: 'code_qa_direct', repo: matchedRepo, question: rest };
+      }
+      if (matchedRepo && !rest) {
+        return { kind: 'code_qa_panel', preselectedRepoId: matchedRepo.id };
+      }
+      if (!/[\r\n]/.test(trimmed)) {
+        return { kind: 'code_qa_auto', question: body };
+      }
     }
-    const parsed = parseLookupBody(body);
-    if (!parsed.isLookup) {
-      return {
-        kind: 'lookup_panel',
-        notice: '⚠️ 未能解析查找对象，请在下方输入同事姓名或群名称（如 `张三` 或 `群:技术支持群`）。',
-      };
-    }
-    return { kind: 'lookup', query: parsed, rawBody: body };
-  }
 
-  // 3. # / ＃ Code QA shortcut
-  if (firstChar === '#' || firstChar === '＃') {
-    const body = trimmed.slice(1).trim();
-    if (!body) {
-      return { kind: 'code_qa_panel' };
+    // 4. ! / ！ One-line task creation
+    if (firstChar === '!' || firstChar === '！') {
+      const body = trimmed.slice(1).trim();
+      if (!body) {
+        return { kind: 'task_panel' };
+      }
+      return { kind: 'task_quick', text: body };
     }
-    const { repo: matchedRepo, rest } = splitLeadingRepoAndRest(body, repos);
-    if (matchedRepo && rest) {
-      return { kind: 'code_qa_direct', repo: matchedRepo, question: rest };
-    }
-    if (matchedRepo && !rest) {
-      return { kind: 'code_qa_panel', preselectedRepoId: matchedRepo.id };
-    }
-    return { kind: 'code_qa_auto', question: body };
-  }
 
-  // 4. ! / ！ One-line task creation
-  if (firstChar === '!' || firstChar === '！') {
-    const body = trimmed.slice(1).trim();
-    if (!body) {
-      return { kind: 'task_panel' };
+    // 5. ~ / ～ Direct IDE Deep Handoff
+    if (firstChar === '~' || firstChar === '～') {
+      const body = trimmed.slice(1).trim();
+      if (!body) {
+        return { kind: 'handoff_panel' };
+      }
+      const { repo: matchedRepo, rest } = splitLeadingRepoAndRest(body, repos);
+      if (matchedRepo && rest) {
+        return { kind: 'handoff_direct', repo: matchedRepo, question: rest };
+      }
+      if (matchedRepo && !rest) {
+        return { kind: 'handoff_panel', preselectedRepoId: matchedRepo.id };
+      }
+      return { kind: 'handoff_panel', prefilledQuestion: body };
     }
-    return { kind: 'task_quick', text: body };
-  }
-
-  // 5. ~ / ～ Direct IDE Deep Handoff
-  if (firstChar === '~' || firstChar === '～') {
-    const body = trimmed.slice(1).trim();
-    if (!body) {
-      return { kind: 'handoff_panel' };
-    }
-    const { repo: matchedRepo, rest } = splitLeadingRepoAndRest(body, repos);
-    if (matchedRepo && rest) {
-      return { kind: 'handoff_direct', repo: matchedRepo, question: rest };
-    }
-    if (matchedRepo && !rest) {
-      return { kind: 'handoff_panel', preselectedRepoId: matchedRepo.id };
-    }
-    return { kind: 'handoff_panel', prefilledQuestion: body };
   }
 
   // 6. Media/Link Boundary: unprefixed text containing Feishu cloud doc/wiki/sheet/base/slides/drive links -> triage pipeline
