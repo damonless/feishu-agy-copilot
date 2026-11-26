@@ -40,6 +40,9 @@ import {
   buildCompletedCard,
   buildErrorCard,
   buildAuthAlertCard,
+  buildColleagueQuickPickerCard,
+  buildQuickCodeQaCard,
+  buildQuickHandoffCard,
   validateCard2Schema,
   ensureCardWithinSizeLimit,
 } from '../src/lark/cards.mjs';
@@ -3762,4 +3765,73 @@ test('normalizeSdkBotMenuEvent and LarkEventBus native WS dispatch application.b
   assert.equal(menuEvents[0].event_key, 'menu_code_qa');
   assert.equal(menuEvents[0].operator_id, 'ou_owner_ws');
   await bus.stop();
+});
+
+test('Quick-action Card 2.0 builders (@, #, ~) pass validateCard2Schema across empty, populated, dedup, and >900-char overflow states', () => {
+  const sampleRepos = [
+    { id: 'UPS1-3K', label: 'UPS1-3K', hint: 'UPS 1-3K 低压单相平台' },
+    { id: 'INV3KU', label: 'INV3KU', hint: '离网逆变器 3KU 平台' },
+    { id: 'INV3KU', label: 'INV3KU-dup', hint: 'duplicate id must be deduped' },
+  ];
+  const sampleContacts = Array.from({ length: 8 }, (_, idx) => ({
+    kind: idx === 1 ? 'group' : 'p2p',
+    chatId: `oc_${idx}`,
+    userId: idx === 1 ? '' : `ou_${idx}`,
+    label: idx === 1 ? '技术支持群' : `同事${idx}`,
+    department: idx === 1 ? '' : '研发部',
+  }));
+  const longQuestion = '母线过压保护触发条件与滤波计数请核对。'.repeat(60);
+  assert.ok(longQuestion.length > 900);
+
+  const cards = [
+    buildColleagueQuickPickerCard({ recentContacts: [] }),
+    buildColleagueQuickPickerCard({ recentContacts: sampleContacts, notice: '提示：未找到上次输入' }),
+    buildQuickCodeQaCard({ repos: [] }),
+    buildQuickCodeQaCard({ repos: sampleRepos, preselectedRepoId: 'INV3KU', prefilledQuestion: 'E03 阈值' }),
+    buildQuickCodeQaCard({ repos: sampleRepos, prefilledQuestion: longQuestion }),
+    buildQuickHandoffCard({ repos: [] }),
+    buildQuickHandoffCard({ repos: [sampleRepos[0]], prefilledQuestion: '深查母线采样' }),
+    buildQuickHandoffCard({ repos: sampleRepos, preselectedRepoId: 'UPS1-3K', prefilledQuestion: longQuestion }),
+  ];
+
+  for (const card of cards) {
+    assert.equal(validateCard2Schema(card), true, `Card failed schema: ${card.header?.title?.content}`);
+    const bounded = ensureCardWithinSizeLimit(card);
+    assert.equal(validateCard2Schema(bounded), true);
+  }
+
+  // Recent contacts capped at 6 buttons
+  const pickerPopulated = cards[1];
+  const colSet = pickerPopulated.body.elements.find((el) => el.tag === 'column_set');
+  assert.ok(colSet);
+  assert.equal(colSet.columns.length, 6);
+  assert.ok(colSet.columns[1].elements[0].text.content.startsWith('[群] 技术支持群'));
+
+  // Quick Code QA form has select_static with __auto__ + deduped repos and preselected initial_option
+  const codeQaForm = cards[3].body.elements.find((el) => el.tag === 'form');
+  const codeQaSelect = codeQaForm.elements.find((el) => el.tag === 'select_static');
+  assert.equal(codeQaSelect.options.length, 3); // __auto__ + 2 unique repos
+  assert.equal(codeQaSelect.initial_option, 'INV3KU');
+
+  // Overflow prefilled question moves full text above form and sets required=false on input
+  const codeQaOverflow = cards[4];
+  const overflowFormIdx = codeQaOverflow.body.elements.findIndex((el) => el.tag === 'form');
+  const mdAbove = codeQaOverflow.body.elements
+    .slice(0, overflowFormIdx)
+    .find((el) => el.tag === 'markdown' && el.content.includes(longQuestion));
+  assert.ok(mdAbove);
+  const overflowInput = codeQaOverflow.body.elements[overflowFormIdx].elements.find(
+    (el) => el.name === 'question'
+  );
+  assert.equal(overflowInput.default_value, '');
+  assert.equal(overflowInput.required, false);
+
+  // Quick Handoff with 0 repos renders friendly notice without broken empty select
+  assert.equal(cards[5].body.elements.some((el) => el.tag === 'form'), false);
+  // Single repo auto-preselected
+  const singleHandoffForm = cards[6].body.elements.find((el) => el.tag === 'form');
+  assert.equal(
+    singleHandoffForm.elements.find((el) => el.tag === 'select_static').initial_option,
+    'UPS1-3K'
+  );
 });

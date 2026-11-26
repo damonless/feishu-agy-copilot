@@ -14,6 +14,11 @@ const ACTION_LOAD_MORE_HISTORY = CARD_ACTIONS.LOAD_MORE_HISTORY || 'load_more_hi
 const ACTION_CONVERT_TO_TASK = CARD_ACTIONS.CONVERT_TO_TASK || 'convert_to_task';
 const ACTION_CONVERT_TO_CODE_QA = CARD_ACTIONS.CONVERT_TO_CODE_QA || 'convert_to_code_qa';
 const ACTION_RECHECK_AUTH = CARD_ACTIONS.RECHECK_AUTH || 'recheck_auth';
+const ACTION_QUICK_PICK_RECENT_CONTACT =
+  CARD_ACTIONS.QUICK_PICK_RECENT_CONTACT || 'quick_pick_recent_contact';
+const ACTION_SUBMIT_QUICK_LOOKUP = CARD_ACTIONS.SUBMIT_QUICK_LOOKUP || 'submit_quick_lookup';
+const ACTION_SUBMIT_QUICK_CODE_QA = CARD_ACTIONS.SUBMIT_QUICK_CODE_QA || 'submit_quick_code_qa';
+const ACTION_SUBMIT_QUICK_HANDOFF = CARD_ACTIONS.SUBMIT_QUICK_HANDOFF || 'submit_quick_handoff';
 
 function baseCard({ title, subtitle, template = 'blue', tagText, elements = [] }) {
   const header = {
@@ -1033,6 +1038,310 @@ export function buildAuthAlertCard({ message } = {}) {
     title: '飞书授权告警',
     template: 'red',
     tagText: '需重新授权',
+    elements,
+  });
+}
+
+export function buildColleagueQuickPickerCard({ recentContacts = [], notice = '' } = {}) {
+  const elements = [];
+  const cleanNotice = typeof notice === 'string' ? notice.trim() : String(notice ?? '').trim();
+  if (cleanNotice) {
+    elements.push({
+      tag: 'markdown',
+      content: cleanNotice,
+    });
+  }
+
+  const contacts = (Array.isArray(recentContacts) ? recentContacts : [])
+    .filter((c) => c && (c.chatId || c.userId))
+    .slice(0, 6);
+
+  if (contacts.length > 0) {
+    elements.push({
+      tag: 'markdown',
+      content: '**最近 / 高频同事与群（点击直接拉取近期诉求）**',
+    });
+    const quickButtons = contacts.map((c, idx) => {
+      const prefix = c.kind === 'group' ? '[群] ' : '';
+      const dept = c.department ? ` · ${c.department}` : '';
+      const btnText = `${prefix}${c.label || c.chatId || c.userId}${dept}`.slice(0, 48);
+      return callbackButton({
+        text: btnText,
+        type: idx === 0 ? 'primary_filled' : 'default',
+        value: {
+          action: ACTION_QUICK_PICK_RECENT_CONTACT,
+          kind: c.kind === 'group' ? 'group' : 'p2p',
+          chatId: c.chatId || '',
+          userId: c.userId || '',
+          label: c.label || '',
+          department: c.department || '',
+        },
+      });
+    });
+    const row = buttonRow(quickButtons);
+    if (row) elements.push(row);
+  } else {
+    elements.push({
+      tag: 'markdown',
+      content: '暂无最近常查对象，直接在下方输入同事姓名或群名搜索即可（查群可输入 `群:群名`）。',
+    });
+  }
+
+  elements.push({ tag: 'hr' });
+
+  elements.push({
+    tag: 'form',
+    name: 'form_quick_lookup',
+    elements: [
+      {
+        tag: 'input',
+        name: 'lookup_query',
+        required: true,
+        input_type: 'text',
+        width: 'fill',
+        max_length: 100,
+        label: { tag: 'plain_text', content: '搜索同事姓名或群名称（可附关键词）' },
+        placeholder: {
+          tag: 'plain_text',
+          content: '例如：张三、张三 E03报错，或 群:技术支持群',
+        },
+        default_value: '',
+      },
+      {
+        tag: 'button',
+        name: ACTION_SUBMIT_QUICK_LOOKUP,
+        text: { tag: 'plain_text', content: '🔍 搜索并拉取近期诉求' },
+        type: 'primary_filled',
+        width: 'fill',
+        form_action_type: 'submit',
+      },
+    ],
+  });
+
+  return baseCard({
+    title: '🔍 找同事 / 查群',
+    template: 'blue',
+    tagText: '@查找',
+    elements,
+  });
+}
+
+export function buildQuickCodeQaCard({
+  repos = [],
+  preselectedRepoId = '',
+  prefilledQuestion = '',
+  notice = '',
+} = {}) {
+  const elements = [];
+  const cleanNotice = typeof notice === 'string' ? notice.trim() : String(notice ?? '').trim();
+  if (cleanNotice) {
+    elements.push({
+      tag: 'markdown',
+      content: cleanNotice,
+    });
+  }
+
+  const repoList = Array.isArray(repos) ? repos : [];
+  const opts = [
+    {
+      text: { tag: 'plain_text', content: '✨ 自动推荐最匹配仓库（先看审批卡再查）' },
+      value: '__auto__',
+    },
+  ];
+  const seen = new Set(['__auto__']);
+  for (const r of repoList) {
+    if (opts.length >= 20) break;
+    const id = typeof r?.id === 'string' ? r.id.trim() : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const labelBase = r.label || id;
+    const hintPart = r.hint ? ` — ${String(r.hint).slice(0, 26)}` : '';
+    opts.push({
+      text: { tag: 'plain_text', content: `${labelBase}${hintPart}`.slice(0, 64) },
+      value: id,
+    });
+  }
+
+  const initialOption =
+    typeof preselectedRepoId === 'string' && seen.has(preselectedRepoId.trim())
+      ? preselectedRepoId.trim()
+      : '__auto__';
+
+  const { aboveElements, inputElement: questionInput, isOverflow } = buildMultilineInputWithOverflow({
+    name: 'question',
+    label: '想查的代码问题 / 故障现象',
+    draft: prefilledQuestion,
+    overflowHeading: '问题描述正文',
+    placeholder: '例如：E03 母线过压保护阈值与消抖计数是多少？',
+    rows: 4,
+    required: false,
+  });
+  questionInput.required = !isOverflow;
+
+  elements.push({
+    tag: 'markdown',
+    content: '选定具体仓库后将**免审批直接排查源码**；选「自动推荐」将先生成仓库与分支确认卡。',
+  });
+  elements.push(...aboveElements);
+
+  elements.push({
+    tag: 'form',
+    name: 'form_quick_code_qa',
+    elements: [
+      {
+        tag: 'select_static',
+        name: 'repo_id',
+        required: false,
+        width: 'fill',
+        placeholder: { tag: 'plain_text', content: '选择代码仓库或自动推荐' },
+        options: opts,
+        initial_option: initialOption,
+      },
+      {
+        tag: 'input',
+        name: 'branch_hint',
+        required: false,
+        input_type: 'text',
+        width: 'fill',
+        max_length: 120,
+        label: { tag: 'plain_text', content: '指定分支关键词（可选）' },
+        placeholder: {
+          tag: 'plain_text',
+          content: '留空默认用仓库当前分支；可填客户名或分支关键词',
+        },
+        default_value: '',
+      },
+      questionInput,
+      {
+        tag: 'button',
+        name: ACTION_SUBMIT_QUICK_CODE_QA,
+        text: { tag: 'plain_text', content: '⚡ 开始查代码' },
+        type: 'primary_filled',
+        width: 'fill',
+        form_action_type: 'submit',
+      },
+    ],
+  });
+
+  return baseCard({
+    title: '💻 快速查代码',
+    template: 'blue',
+    tagText: '#查代码',
+    elements,
+  });
+}
+
+export function buildQuickHandoffCard({
+  repos = [],
+  preselectedRepoId = '',
+  prefilledQuestion = '',
+  notice = '',
+} = {}) {
+  const elements = [];
+  const cleanNotice = typeof notice === 'string' ? notice.trim() : String(notice ?? '').trim();
+  if (cleanNotice) {
+    elements.push({
+      tag: 'markdown',
+      content: cleanNotice,
+    });
+  }
+
+  const repoList = Array.isArray(repos) ? repos : [];
+  const opts = [];
+  const seen = new Set();
+  for (const r of repoList) {
+    if (opts.length >= 20) break;
+    const id = typeof r?.id === 'string' ? r.id.trim() : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const labelBase = r.label || id;
+    const hintPart = r.hint ? ` — ${String(r.hint).slice(0, 26)}` : '';
+    opts.push({
+      text: { tag: 'plain_text', content: `${labelBase}${hintPart}`.slice(0, 64) },
+      value: id,
+    });
+  }
+
+  if (opts.length === 0) {
+    elements.push({
+      tag: 'markdown',
+      content: '暂未配置任何代码仓库，请先在 `config/repos.json` 中添加仓库后再使用 IDE 深查交接。',
+    });
+    return baseCard({
+      title: '🚀 转交本机 IDE 深度排查',
+      template: 'purple',
+      tagText: '~IDE深查',
+      elements,
+    });
+  }
+
+  const selectEl = {
+    tag: 'select_static',
+    name: 'repo_id',
+    required: true,
+    width: 'fill',
+    placeholder: { tag: 'plain_text', content: '请选择目标代码仓库' },
+    options: opts,
+  };
+  const trimmedPreselect = typeof preselectedRepoId === 'string' ? preselectedRepoId.trim() : '';
+  if (trimmedPreselect && seen.has(trimmedPreselect)) {
+    selectEl.initial_option = trimmedPreselect;
+  } else if (opts.length === 1) {
+    selectEl.initial_option = opts[0].value;
+  }
+
+  const { aboveElements, inputElement: questionInput, isOverflow } = buildMultilineInputWithOverflow({
+    name: 'question',
+    label: '深度排查问题描述',
+    draft: prefilledQuestion,
+    overflowHeading: '问题描述正文',
+    placeholder: '描述需要在本机 IDE 深度追踪的模块、现象或怀疑点',
+    rows: 4,
+    required: false,
+  });
+  questionInput.required = !isOverflow;
+
+  elements.push({
+    tag: 'markdown',
+    content: '选择仓库并填写问题后，将自动生成交接文件并写入剪贴板，一键切回本机 Antigravity IDE 深查。',
+  });
+  elements.push(...aboveElements);
+
+  elements.push({
+    tag: 'form',
+    name: 'form_quick_handoff',
+    elements: [
+      selectEl,
+      {
+        tag: 'input',
+        name: 'branch_hint',
+        required: false,
+        input_type: 'text',
+        width: 'fill',
+        max_length: 120,
+        label: { tag: 'plain_text', content: '目标分支关键词（可选）' },
+        placeholder: {
+          tag: 'plain_text',
+          content: '留空默认使用仓库当前工作区分支',
+        },
+        default_value: '',
+      },
+      questionInput,
+      {
+        tag: 'button',
+        name: ACTION_SUBMIT_QUICK_HANDOFF,
+        text: { tag: 'plain_text', content: '🚀 生成 IDE 深查交接' },
+        type: 'primary_filled',
+        width: 'fill',
+        form_action_type: 'submit',
+      },
+    ],
+  });
+
+  return baseCard({
+    title: '🚀 转交本机 IDE 深度排查',
+    template: 'purple',
+    tagText: '~IDE深查',
     elements,
   });
 }
