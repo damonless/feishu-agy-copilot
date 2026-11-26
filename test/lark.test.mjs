@@ -1960,6 +1960,16 @@ test('buildDemandApprovalCard supports unified platform switcher, branch select/
   const unselSelect = unselected.body.elements.find((el) => el.tag === 'select_static');
   assert.equal(unselSelect.options.length, 20);
   assert.equal(unselSelect.initial_option, undefined);
+  assert.equal(unselSelect.required, undefined);
+  assert.equal(
+    validateCard2Schema({
+      schema: '2.0',
+      body: {
+        elements: [{ ...unselSelect, required: false }],
+      },
+    }),
+    false
+  );
   const unselInput = unselForm.elements.find((el) => el.name === 'branch_input');
   assert.equal(unselInput.default_value, '天科纳能');
 

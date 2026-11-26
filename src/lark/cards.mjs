@@ -366,7 +366,6 @@ export function buildDemandApprovalCard({
         const selectEl = {
           tag: 'select_static',
           name: 'branch_select',
-          required: false,
           width: 'fill',
           placeholder: { tag: 'plain_text', content: '选择工作区/常用分支（其他分支请在下方输入搜索）' },
           options: opts,
@@ -1074,6 +1073,14 @@ export function validateCard2Schema(card) {
       insideForm &&
       Object.prototype.hasOwnProperty.call(node, 'behaviors') &&
       node.behaviors !== undefined
+    ) {
+      return false;
+    }
+
+    if (
+      !insideForm &&
+      Object.prototype.hasOwnProperty.call(node, 'required') &&
+      node.required !== undefined
     ) {
       return false;
     }
