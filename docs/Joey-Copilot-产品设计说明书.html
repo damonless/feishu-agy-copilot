@@ -110,7 +110,7 @@
 
     .search-box input {
       width: 100%;
-      padding: 9px 12px 9px 34px;
+      padding: 9px 30px 9px 34px;
       border: 1px solid var(--border);
       border-radius: 10px;
       background: var(--surface-soft);
@@ -118,6 +118,30 @@
       color: var(--text);
       outline: none;
       transition: border-color .15s, box-shadow .15s;
+    }
+
+    .search-clear {
+      position: absolute;
+      right: 8px;
+      top: 50%;
+      transform: translateY(-50%);
+      border: none;
+      background: #e2e8f0;
+      color: #475569;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      font-size: 12px;
+      line-height: 18px;
+      text-align: center;
+      padding: 0;
+      cursor: pointer;
+      display: none;
+    }
+
+    .search-clear:hover {
+      background: #cbd5e1;
+      color: #0f172a;
     }
 
     .search-box input:focus {
@@ -743,18 +767,34 @@
       .app-shell { flex-direction: column; }
       .main { margin-left: 0; padding: 20px 18px 48px; }
       .hero-pillars, .cheat-grid, .mockup-grid, .menu-columns { grid-template-columns: 1fr; }
-      .flow-step { grid-template-columns: 36px 1fr; }
-      .flow-dest { justify-self: start; }
+      .flow-step { grid-template-columns: 36px 1fr; gap: 8px 12px; }
+      .flow-cond { grid-column: 1 / -1; }
+      .flow-dest { grid-column: 1 / -1; justify-self: start; }
+    }
+
+    #levers td:first-child {
+      white-space: nowrap;
     }
 
     /* Print to PDF */
     @media print {
-      .sidebar, .btn-print, .search-box { display: none !important; }
-      body { background: #fff; font-size: 12.5px; }
+      .sidebar, .btn-print, .search-box, .search-empty { display: none !important; }
+      body { background: #fff; font-size: 12px; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
       .main { margin-left: 0; padding: 0; max-width: 100%; }
-      .hero { box-shadow: none; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-      section.card-section { break-inside: avoid-page; box-shadow: none; border: 1px solid #cbd5e1; page-break-inside: avoid; }
-      .cheat-item, .mock-card, .flow-step { break-inside: avoid; }
+      .hidden-by-search { display: block !important; }
+      .hero { padding: 24px 26px; margin-bottom: 16px; box-shadow: none; break-inside: avoid; page-break-inside: avoid; }
+      .hero-pillars { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 16px; }
+      .pillar { padding: 10px 11px; }
+      .cheat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+      .mockup-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+      .menu-columns { grid-template-columns: repeat(3, 1fr); }
+      .flow-step { grid-template-columns: 32px 136px 1fr 160px; gap: 10px; padding: 10px 12px; }
+      .flow-cond { grid-column: auto; }
+      .flow-dest { grid-column: auto; justify-self: end; }
+      section.card-section { box-shadow: none; border: 1px solid #cbd5e1; padding: 18px 20px; margin-bottom: 14px; }
+      th, td { padding: 7px 10px; font-size: 12px; }
+      .sec-head, h2, h3 { break-after: avoid; page-break-after: avoid; }
+      .cheat-item, .mock-card, .flow-step, .callout, .feishu-frame, .menu-bar-demo, tr { break-inside: avoid; page-break-inside: avoid; }
     }
   </style>
 </head>
@@ -772,6 +812,7 @@
     <div class="search-box">
       <span class="search-icon">🔍</span>
       <input id="searchInput" type="text" placeholder="搜索功能、符号、场景或可调项..." />
+      <button id="searchClear" class="search-clear" type="button" title="清空搜索">×</button>
     </div>
 
     <div class="nav-group-title">产品全景</div>
@@ -917,7 +958,7 @@
         <div class="flow-step">
           <div class="flow-num">5</div>
           <div class="flow-rule">最后看有无飞书文档链接</div>
-          <div class="flow-cond">无前缀纯文本包含飞书云文档 / 知识库 / 表格 / 多维表格链接 → 进分拣；<strong>其余所有纯文本（无论长短）</strong> → 直聊</div>
+          <div class="flow-cond">无前缀纯文本包含飞书云文档 / 知识库 / 表格 / 多维表格 / 幻灯片 / 云盘文件链接 → 进分拣；<strong>其余所有纯文本（无论长短）</strong> → 直聊</div>
           <div class="flow-dest sym-blue">极速直聊 Joey（纯文本）</div>
         </div>
       </div>
@@ -940,13 +981,13 @@
             </tr>
             <tr>
               <td>合并转发聊天记录 / 发截图 / 发 Excel 或日志附件</td>
-              <td>自动聚合连续消息 → <strong>进入原分拣流</strong>（提炼诉求/选仓/建任务）</td>
-              <td>处理同事丢来的问题现场时，零前缀、顺手一转就办</td>
+              <td>自动聚合连续消息 → <strong>进入原分拣流</strong>（提炼诉求/选仓/建任务）；发完图片或附件后几秒内紧跟补发一句文字说明，会自动合并进同一件事</td>
+              <td>处理同事丢来的问题现场时，零前缀、顺手一转加一句说明就能办</td>
             </tr>
             <tr>
-              <td>纯文字里带了飞书文档 / 知识库 / 表格 / 多维表格链接</td>
+              <td>纯文字里带了飞书云文档 / 知识库 / 表格 / 多维表格 / 幻灯片 / 云盘文件链接</td>
               <td>自动拉取文档摘要 → <strong>进入原分拣流</strong></td>
-              <td>把需求文档丢给 Joey 时自动读文档并准备排查或建待办</td>
+              <td>把需求文档或资料链接丢给 Joey 时自动读文档并准备排查或建待办</td>
             </tr>
             <tr>
               <td>只发单个符号（<span class="kbd">@</span> / <span class="kbd">#</span> / <span class="kbd">!</span> / <span class="kbd">~</span>）</td>
@@ -1088,8 +1129,8 @@
           </thead>
           <tbody>
             <tr>
-              <td><span class="kbd">#仓名 问题</span><br/><small>例：<span class="kbd">#INV3KU 软启时间</span>、<span class="kbd">#3ku 过压保护</span></small></td>
-              <td>大小写不敏感，支持精准名、简写前缀或唯一包含匹配（如 <span class="kbd">3ku</span> 唯一命中 <span class="kbd">INV3KU</span>）</td>
+              <td><span class="kbd">#仓名 问题</span> 或 <span class="kbd">#仓名：问题</span><br/><small>例：<span class="kbd">#INV3KU 软启时间</span>、<span class="kbd">#3ku：过压保护</span></small></td>
+              <td>大小写不敏感，支持精准名、简写前缀或唯一包含匹配（如 <span class="kbd">3ku</span> 唯一命中 <span class="kbd">INV3KU</span>），空格或冒号分隔均可</td>
               <td><strong>免审批直查代码！</strong>直接跳过确认卡，默认在匹配分支或当前工作区分支开查，查完直接给你「内部分析 + 可复制回复草稿」审阅卡。</td>
             </tr>
             <tr>
@@ -1153,7 +1194,7 @@
         </table>
       </div>
 
-      <!-- Visual mockups for @ and # -->
+      <!-- Visual mockups for @, #, !, and ~ -->
       <div class="mockup-grid">
         <div class="feishu-frame">
           <div class="feishu-frame-title">面板预览 · 单发 @ 弹出的「找同事 / 查群」卡</div>
@@ -1183,6 +1224,32 @@
               <div class="mock-input">指定分支关键词（可选，留空用当前分支）</div>
               <div class="mock-input" style="min-height:48px;">想查的代码问题 / 故障现象...</div>
               <div class="mock-submit">⚡ 开始查代码</div>
+            </div>
+          </div>
+        </div>
+        <div class="feishu-frame">
+          <div class="feishu-frame-title">面板预览 · 单发 ! 弹出的「快速记待办」卡</div>
+          <div class="mock-card">
+            <div class="mock-card-hdr blue"><span>待办任务预览</span><span style="font-size:11px;font-weight:600;">待创建</span></div>
+            <div class="mock-card-body">
+              <div style="font-size:12.5px;margin-bottom:8px;">直接填写任务标题与详情、可选点选截止日期，一键写入你的飞书待办。</div>
+              <div class="mock-input">任务标题（必填）</div>
+              <div class="mock-input" style="min-height:44px;">补充或修改任务详情...</div>
+              <div class="mock-input">📅 选择截止日期（可选）</div>
+              <div class="mock-submit">确认创建任务</div>
+            </div>
+          </div>
+        </div>
+        <div class="feishu-frame">
+          <div class="feishu-frame-title">面板预览 · 单发 ~ 弹出的「转交本机 IDE 深度排查」卡</div>
+          <div class="mock-card">
+            <div class="mock-card-hdr purple"><span>🚀 转交本机 IDE 深度排查</span><span style="font-size:11px;font-weight:600;">~IDE深查</span></div>
+            <div class="mock-card-body">
+              <div style="font-size:12.5px;margin-bottom:8px;">选好仓库与问题后自动生成交接文件并写入剪贴板，切回电脑无缝深查。</div>
+              <div class="mock-input">▾ 请选择目标代码仓库（必填）</div>
+              <div class="mock-input">目标分支关键词（可选，留空用当前分支）</div>
+              <div class="mock-input" style="min-height:44px;">深度排查问题描述...</div>
+              <div class="mock-submit purple">🚀 生成 IDE 深查交接</div>
             </div>
           </div>
         </div>
@@ -1246,11 +1313,11 @@
           <tbody>
             <tr>
               <td><strong>待澄清 / 需补充信息卡</strong>（或失败错误卡）</td>
-              <td>自动把你的回复追加为补充上下文（如果带了飞书文档链接还会一并读取），立即重新分拣分析</td>
+              <td>自动把你的回复追加为补充上下文（<strong>发文字、截图、日志文件或飞书文档链接均可自动归并</strong>），立即重新分拣分析</td>
             </tr>
             <tr>
               <td><strong>平台与分支确认卡</strong>（还没点开查）</td>
-              <td>自动把你的话追加为「额外分析提示」，并刷新卡片提醒已绑定，等你点开查时自动带上</td>
+              <td>自动把你的话或补充截图/文档追加为「额外分析提示」，并刷新卡片提醒已绑定，等你点开查时自动带上</td>
             </tr>
             <tr>
               <td><strong>代码分析审阅卡</strong>（刚出结果，还想深问）</td>
@@ -1263,6 +1330,14 @@
             <tr>
               <td><strong>待办任务预览卡</strong></td>
               <td>自动把你的回复追加进任务详情并刷新预览卡，方便继续完善后再提交</td>
+            </tr>
+            <tr>
+              <td><strong>任意业务卡片 + 带 <span class="kbd">#</span> / <span class="kbd">!</span> / <span class="kbd">~</span> 前缀</strong></td>
+              <td>自动提取原卡片的核心结论作为背景，直接带着这份背景去查其他仓库、建待办或转 IDE 深查</td>
+            </tr>
+            <tr>
+              <td><strong>正在处理中的进度卡</strong></td>
+              <td>温柔提醒「这条卡片正在处理中，请稍等出结果后再引用追问」，避免打断正在运行的排查</td>
             </tr>
             <tr>
               <td><strong>直聊中的任意普通消息</strong></td>
@@ -1469,8 +1544,8 @@
             <tr>
               <td><strong>P-03</strong></td>
               <td>直聊「正在思考」表情</td>
-              <td>默认贴 <strong>🤔（THINKING）</strong>，回复后自动撤回</td>
-              <td>「换成 OnIt / Typing 表情」或「关掉思考表情」</td>
+              <td>默认贴 <strong>🤔（思考中）</strong>，回复发出后自动撤回</td>
+              <td>「换成『处理中』或『正在输入』表情」或「关掉思考表情」</td>
             </tr>
             <tr>
               <td><strong>P-04</strong></td>
@@ -1620,29 +1695,55 @@
 <script>
   (function () {
     const searchInput = document.getElementById('searchInput');
+    const searchClear = document.getElementById('searchClear');
     const sections = Array.from(document.querySelectorAll('section.searchable'));
     const emptyHint = document.getElementById('searchEmpty');
     const navLinks = Array.from(document.querySelectorAll('.nav-list a'));
 
-    if (searchInput) {
-      searchInput.addEventListener('input', function () {
-        const q = searchInput.value.trim().toLowerCase();
-        let visibleCount = 0;
-        sections.forEach((sec) => {
-          if (!q) {
-            sec.classList.remove('hidden-by-search');
-            visibleCount += 1;
-            return;
-          }
-          const matched = sec.textContent.toLowerCase().includes(q);
-          sec.classList.toggle('hidden-by-search', !matched);
-          if (matched) visibleCount += 1;
-        });
-        if (emptyHint) {
-          emptyHint.style.display = q && visibleCount === 0 ? 'block' : 'none';
+    function applySearchFilter() {
+      const q = searchInput ? searchInput.value.trim().toLowerCase() : '';
+      if (searchClear) {
+        searchClear.style.display = q ? 'block' : 'none';
+      }
+      let visibleCount = 0;
+      sections.forEach((sec) => {
+        if (!q) {
+          sec.classList.remove('hidden-by-search');
+          visibleCount += 1;
+          return;
         }
+        const matched = sec.textContent.toLowerCase().includes(q);
+        sec.classList.toggle('hidden-by-search', !matched);
+        if (matched) visibleCount += 1;
+      });
+      if (emptyHint) {
+        emptyHint.style.display = q && visibleCount === 0 ? 'block' : 'none';
+      }
+    }
+
+    if (searchInput) {
+      searchInput.addEventListener('input', applySearchFilter);
+    }
+    if (searchClear) {
+      searchClear.addEventListener('click', function () {
+        if (searchInput) {
+          searchInput.value = '';
+          searchInput.focus();
+        }
+        applySearchFilter();
       });
     }
+
+    document.querySelectorAll('a[href^="#"]').forEach((link) => {
+      link.addEventListener('click', function () {
+        const targetId = link.getAttribute('href').slice(1);
+        const targetEl = targetId ? document.getElementById(targetId) : null;
+        if (targetEl && targetEl.closest('.hidden-by-search') && searchInput) {
+          searchInput.value = '';
+          applySearchFilter();
+        }
+      });
+    });
 
     const trackedIds = navLinks
       .map((a) => a.getAttribute('href'))
@@ -1654,7 +1755,7 @@
       const scrollY = window.scrollY + 120;
       let currentId = trackedIds[0]?.id || '';
       for (const el of trackedIds) {
-        if (el.offsetTop <= scrollY) {
+        if (el.offsetParent !== null && el.offsetTop <= scrollY) {
           currentId = el.id;
         }
       }
