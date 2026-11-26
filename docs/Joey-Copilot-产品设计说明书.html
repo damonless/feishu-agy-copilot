@@ -755,6 +755,8 @@
       border-radius: 999px;
       font-size: 11.5px;
       font-weight: 700;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
 
     .pill-yes { background: var(--emerald-soft); color: var(--emerald); }
@@ -772,7 +774,8 @@
       .flow-dest { grid-column: 1 / -1; justify-self: start; }
     }
 
-    #levers td:first-child {
+    #levers td:first-child,
+    #appendix-menu td:first-child {
       white-space: nowrap;
     }
 
@@ -1069,7 +1072,7 @@
     <!-- Chapter 3: Symbols -->
     <section class="card-section searchable" id="symbols">
       <div class="sec-head">
-        <h2>⚡ 3. 快捷符号指令家族（方案 A · 全半角通用）</h2>
+        <h2>⚡ 3. 快捷符号指令家族（全半角通用）</h2>
         <span class="sec-tag">效率核心</span>
       </div>
       <div class="callout green">
@@ -1186,7 +1189,7 @@
           </thead>
           <tbody>
             <tr>
-              <td><span class="kbd">~INV6KU 深查并机环流耦合逻辑</span></td>
+              <td><span class="kbd">~仓名 问题</span> 或 <span class="kbd">~仓名：问题</span><br/><small>例：<span class="kbd">~INV6KU 深查并机环流耦合逻辑</span></small></td>
               <td>唯一命中仓库时，直接生成完整的深度排查交接文档、自动写入本机剪贴板（配置直连时同步建好 IDE 会话），返回<strong>交接完成卡</strong>（附文件路径与打开指引）。</td>
             </tr>
             <tr>
@@ -1554,7 +1557,7 @@
             <tr>
               <td><strong>P-04</strong></td>
               <td><span class="kbd">#仓名 问题</span> 免审批策略</td>
-              <td>唯一命中单个仓库时，<strong>跳过审批卡</strong>直接查当前分支</td>
+              <td>唯一命中单个仓库时，<strong>跳过审批卡</strong>直接查匹配分支或当前分支</td>
               <td>「即使写对了仓名，也希望先弹分支确认卡再查」</td>
             </tr>
             <tr>
@@ -1723,10 +1726,17 @@
       if (emptyHint) {
         emptyHint.style.display = q && visibleCount === 0 ? 'block' : 'none';
       }
+      updateActiveNav();
     }
 
     if (searchInput) {
       searchInput.addEventListener('input', applySearchFilter);
+      searchInput.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Escape' && searchInput.value) {
+          searchInput.value = '';
+          applySearchFilter();
+        }
+      });
     }
     if (searchClear) {
       searchClear.addEventListener('click', function () {
@@ -1742,7 +1752,11 @@
       link.addEventListener('click', function () {
         const targetId = link.getAttribute('href').slice(1);
         const targetEl = targetId ? document.getElementById(targetId) : null;
-        if (targetEl && targetEl.closest('.hidden-by-search') && searchInput) {
+        if (
+          searchInput &&
+          searchInput.value.trim() &&
+          (targetId === 'overview' || (targetEl && targetEl.closest('.hidden-by-search')))
+        ) {
           searchInput.value = '';
           applySearchFilter();
         }
