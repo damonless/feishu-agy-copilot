@@ -643,4 +643,26 @@ test('parseDmCommand routes halfwidth/fullwidth symbols (@/#/!/~), slash command
     'direct_chat'
   );
   assert.equal(parseLookupBody('@张三 E03').targetQuery, '张三');
+
+  // Colon-separated repo shortcuts (#repo：question / ~repo:question) & fullwidth ／slash
+  assert.deepEqual(parseDmCommand('／new', repos), { kind: 'slash', command: '/new' });
+  const colonQa = parseDmCommand('#INV3KU：软启时间是多少？', repos);
+  assert.equal(colonQa.kind, 'code_qa_direct');
+  assert.equal(colonQa.repo.id, 'INV3KU');
+  assert.equal(colonQa.question, '软启时间是多少？');
+
+  const colonHandoff = parseDmCommand('~3ku:排查过压保护逻辑', repos);
+  assert.equal(colonHandoff.kind, 'handoff_direct');
+  assert.equal(colonHandoff.repo.id, 'INV3KU');
+  assert.equal(colonHandoff.question, '排查过压保护逻辑');
+
+  // Legacy /docs/, /slides/, /mindnotes/, and /file/ Feishu links route to media_triage
+  for (const url of [
+    '看下旧文档 https://corp.feishu.cn/docs/doccnAbc123',
+    'PPT 在这里 https://corp.feishu.cn/slides/SlideTok1',
+    '脑图 https://corp.feishu.cn/mindnotes/MindTok2',
+    '云盘文件 https://corp.feishu.cn/file/FileTok3',
+  ]) {
+    assert.equal(parseDmCommand(url, repos).kind, 'media_triage', `Expected media_triage for: ${url}`);
+  }
 });

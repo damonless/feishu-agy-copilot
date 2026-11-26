@@ -359,6 +359,13 @@ test('sanitizeExternalDraft removes confidence tags, [HIGH]/[MID]/[LOW], Windows
   assert.equal(cleaned.startsWith('您好'), true);
   assert.equal(cleaned.endsWith('建议更新固件后复测。'), true);
   assert.equal(sanitizeExternalDraft(null), '');
+
+  // Preserves leading indentation for code snippets and indented bullet lists while collapsing mid-line extra spaces
+  const indented =
+    '示例：\n  • 第一项   详情\n    if (ovp) {\n        trip();\n    }';
+  const cleanedIndented = sanitizeExternalDraft(indented);
+  assert.ok(cleanedIndented.includes('\n  • 第一项 详情\n'));
+  assert.ok(cleanedIndented.includes('\n    if (ovp) {\n        trip();\n    }'));
 });
 
 test('parseResultEnvelope validates status, denied_actions, and output presence', () => {

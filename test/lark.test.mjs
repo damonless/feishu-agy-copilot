@@ -3834,4 +3834,48 @@ test('Quick-action Card 2.0 builders (@, #, ~) pass validateCard2Schema across e
     singleHandoffForm.elements.find((el) => el.tag === 'select_static').initial_option,
     'UPS1-3K'
   );
+
+  // prefilledBranchHint populates branch_hint default_value cleanly while passing Card 2.0 validation
+  const withBranchQa = buildQuickCodeQaCard({
+    repos: sampleRepos,
+    preselectedRepoId: 'INV3KU',
+    prefilledBranchHint: 'Dev_zy',
+  });
+  const withBranchHandoff = buildQuickHandoffCard({
+    repos: sampleRepos,
+    preselectedRepoId: 'UPS1-3K',
+    prefilledBranchHint: '天科纳能',
+  });
+  assert.equal(validateCard2Schema(withBranchQa), true);
+  assert.equal(validateCard2Schema(withBranchHandoff), true);
+  assert.equal(
+    withBranchQa.body.elements.find((e) => e.tag === 'form').elements.find((e) => e.name === 'branch_hint')
+      .default_value,
+    'Dev_zy'
+  );
+  assert.equal(
+    withBranchHandoff.body.elements
+      .find((e) => e.tag === 'form')
+      .elements.find((e) => e.name === 'branch_hint').default_value,
+    '天科纳能'
+  );
+
+  // normalizeSdkMessageEvent extracts attached files from Feishu post.files
+  const postWithFiles = normalizeSdkMessageEvent({
+    sender: { sender_id: { open_id: 'ou_u1' }, sender_type: 'user' },
+    message: {
+      message_id: 'om_post_files',
+      chat_id: 'oc_p2p',
+      chat_type: 'p2p',
+      message_type: 'post',
+      content: JSON.stringify({
+        zh_cn: {
+          title: '故障日志',
+          content: [[{ tag: 'text', text: '请排查附件' }]],
+          files: [{ file_key: 'fk_1', file_name: 'ovp.log' }],
+        },
+      }),
+    },
+  });
+  assert.ok(postWithFiles.content.includes('[file:ovp.log]'));
 });

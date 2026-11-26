@@ -496,9 +496,9 @@ export function sanitizeExternalDraft(text) {
   cleaned = cleaned.replace(/file:\/\/\/[^\s)>'"]+/gi, '');
   // Strip Windows absolute paths (e.g. C:\Users\...\file.c)
   cleaned = cleaned.replace(/[A-Za-z]:\\[^\s)>'"\]，。；：！？、]+/g, '');
-  // Clean up empty parentheses left behind if a link or path was wrapped in ()
-  cleaned = cleaned.replace(/\(\s*\)/g, '');
-  // Collapse multiple horizontal spaces inside lines and trim trailing whitespace
-  cleaned = cleaned.replace(/[ \t]{2,}/g, ' ').replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n');
+  // Clean up empty parentheses left behind if a link or path was wrapped in () (without breaking function calls like trip())
+  cleaned = cleaned.replace(/(?<![A-Za-z0-9_$])\(\s*\)/g, '');
+  // Collapse multiple mid-line horizontal spaces (preserving leading indentation for code/lists) and trim trailing whitespace
+  cleaned = cleaned.replace(/(?<=\S)[ \t]{2,}/g, ' ').replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n');
   return cleaned.trim();
 }

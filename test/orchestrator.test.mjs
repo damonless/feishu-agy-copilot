@@ -6231,3 +6231,410 @@ test('AC-16 & AC-17: Quoted reply continuation (case cards + direct chat cache/m
     await h.cleanup();
   }
 });
+
+test('Adversarial regression suite: quoted error recovery, quick-panel async double-click lock, >900-char handoff retry, media debounce merge, quoted media/card-summary, post.files, ~branch_hint fallback, and @群 hint', async () => {
+  let failTriage = false;
+  let failAnalyze = false;
+  let releaseSlowDoc;
+  let slowDocStarted;
+  let holdDocFetch = false;
+
+  const h = createHarness({
+    triageHandler: async (prompt) => {
+      if (failTriage) {
+        throw new Error('triage boom');
+      }
+      return {
+        conversationId: 'conv_adv_triage',
+        structured: {
+          intent: INTENTS.READY_CODE_QA,
+          summary: `分拣摘要:${prompt.slice(0, 40)}`,
+          recommended_repo_ids: ['repo-ups'],
+          recommendation_reason: '匹配',
+          branch_hints: [],
+          missing_info: [],
+          suggested_followup_reply: '',
+          task_draft: { summary: '整理待办', description: '详情', due_iso: '' },
+          confidence: 'HIGH',
+        },
+      };
+    },
+    analyzeHandler: async () => {
+      if (failAnalyze) {
+        const err = new Error('analyze timeout');
+        err.isTimeout = true;
+        throw err;
+      }
+      return {
+        conversationId: 'conv_adv_qa',
+        structured: {
+          internal_analysis: '排查根因：母线电压采样滤波过慢',
+          evidence_files: ['src/bus.c:10-40'],
+          external_reply_draft: '已定位为母线电压采样滤波偏慢导致。',
+          needs_more_info: false,
+          followup_questions: [],
+        },
+      };
+    },
+    mgetHandler: async ({ messageIds }) => ({
+      ok: true,
+      data: {
+        ok: true,
+        data: {
+          messages: messageIds.map((id) => ({
+            message_id: id,
+            msg_type: 'image',
+            content: '![Image](img_wave_1)',
+            resources: [
+              {
+                message_id: id,
+                key: 'img_wave_1',
+                type: 'image',
+                name: 'waveform.png',
+                local_path: 'waveform.png',
+                size_bytes: 512,
+              },
+            ],
+          })),
+        },
+      },
+    }),
+    searchUsersHandler: async () => ({
+      ok: true,
+      data: {
+        ok: true,
+        data: {
+          users: [{ open_id: 'ou_nop2p_hint', localized_name: '钱七' }],
+        },
+      },
+    }),
+  });
+
+  // Instrument fetchDoc to allow holding async I/O before createCase on SUBMIT_QUICK_CODE_QA
+  const origFetchDoc = h.orchestrator.larkCli.fetchDoc;
+  h.orchestrator.larkCli.fetchDoc = async (opts) => {
+    if (holdDocFetch) {
+      slowDocStarted?.();
+      await new Promise((r) => {
+        releaseSlowDoc = r;
+      });
+    }
+    return origFetchDoc(opts);
+  };
+
+  try {
+    h.orchestrator.start();
+
+    // Bug #1: Quoted reply failures on PENDING_CLARIFY, PENDING_REPLY_REVIEW, WAITING_MORE, COMPLETED transition to ERROR + ErrorCard (NEVER stuck in IN_FLIGHT)
+    failTriage = true;
+    const clarifyFailCase = h.db.createCase({
+      state: CASE_STATES.PENDING_CLARIFY,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_cf_src',
+      inbox_card_msg_id: 'om_card_cf',
+      payload: { trigger: 'message', ownerNotes: '', enriched: { combinedText: '原问题', attachments: [] } },
+    });
+    await h.orchestrator.handleMessage({
+      message_id: 'om_q_cf_fail',
+      parent_id: 'om_card_cf',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '补充型号 CT3K',
+    });
+    assert.equal(h.db.getCase(clarifyFailCase.case_id).state, CASE_STATES.ERROR);
+    assert.equal(h.patchedCards.at(-1).card.header.title.content, '引用补充重跑失败');
+
+    const waitingFailCase = h.db.createCase({
+      state: CASE_STATES.WAITING_MORE,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_wf_src',
+      inbox_card_msg_id: 'om_card_wf',
+      payload: { trigger: 'message', ownerNotes: '', enriched: { combinedText: '前半段', attachments: [] } },
+    });
+    await h.orchestrator.handleMessage({
+      message_id: 'om_q_wf_fail',
+      parent_id: 'om_card_wf',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '后半段补充',
+    });
+    assert.equal(h.db.getCase(waitingFailCase.case_id).state, CASE_STATES.ERROR);
+    failTriage = false;
+
+    failAnalyze = true;
+    const reviewFailCase = h.db.createCase({
+      state: CASE_STATES.PENDING_REPLY_REVIEW,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_rf_src',
+      inbox_card_msg_id: 'om_card_rf',
+      repo_id: 'repo-ups',
+      payload: {
+        trigger: 'message',
+        selectedRepoId: 'repo-ups',
+        selectedBranch: { ref: 'refs/heads/main', shortName: 'main', shortSha: '111aaaa' },
+        ownerNotes: '',
+        enriched: { combinedText: 'E03', attachments: [] },
+      },
+    });
+    await h.orchestrator.handleMessage({
+      message_id: 'om_q_rf_fail',
+      parent_id: 'om_card_rf',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '顺便看下恢复滞环',
+    });
+    assert.equal(h.db.getCase(reviewFailCase.case_id).state, CASE_STATES.ERROR);
+    assert.equal(h.patchedCards.at(-1).card.header.title.content, '引用追问分析失败');
+
+    const compFailCase = h.db.createCase({
+      state: CASE_STATES.COMPLETED,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_compf_src',
+      inbox_card_msg_id: 'om_card_compf',
+      repo_id: 'repo-ups',
+      analysis_json: { internal_analysis: '旧结论' },
+      payload: {
+        trigger: 'message',
+        selectedRepoId: 'repo-ups',
+        selectedBranch: { ref: 'refs/heads/main', shortName: 'main', shortSha: '111aaaa' },
+        enriched: { combinedText: '旧问题', attachments: [] },
+      },
+    });
+    await h.orchestrator.handleMessage({
+      message_id: 'om_q_compf_fail',
+      parent_id: 'om_card_compf',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '再查一下开机时序',
+    });
+    assert.equal(h.db.getCase(compFailCase.case_id).state, CASE_STATES.COMPLETED);
+    const spawnedErrCase = h.db.listRecentCases(10).find((c) => c.source_msg_id === 'om_q_compf_fail');
+    assert.equal(spawnedErrCase.state, CASE_STATES.ERROR);
+    failAnalyze = false;
+
+    // Bug #2: Concurrent double-click on SUBMIT_QUICK_CODE_QA while fetchDoc is in-flight deduplicates cleanly
+    const analyzeBeforeRace = h.analyzeCalls.length;
+    holdDocFetch = true;
+    const docStartedP = new Promise((r) => {
+      slowDocStarted = r;
+    });
+    const click1P = h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: 'om_quick_race_card_1',
+      chat_id: 'oc_dm_owner',
+      action_name: CARD_ACTIONS.SUBMIT_QUICK_CODE_QA,
+      form_value: JSON.stringify({
+        repo_id: 'repo-ups',
+        branch_hint: '',
+        question: '核对文档 https://corp.feishu.cn/docx/RaceDoc1',
+      }),
+    });
+    await docStartedP;
+    const click2Res = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: 'om_quick_race_card_1',
+      chat_id: 'oc_dm_owner',
+      action_name: CARD_ACTIONS.SUBMIT_QUICK_CODE_QA,
+      form_value: JSON.stringify({
+        repo_id: 'repo-ups',
+        branch_hint: '',
+        question: '核对文档 https://corp.feishu.cn/docx/RaceDoc1',
+      }),
+    });
+    assert.equal(click2Res?.toast?.content, '正在处理中，请稍候');
+    holdDocFetch = false;
+    releaseSlowDoc?.();
+    await click1P;
+    assert.equal(h.analyzeCalls.length, analyzeBeforeRace + 1, 'Double click must only trigger one Code QA');
+
+    // Bug #3: Typing >900-char question + branch_hint directly in ~ card survives validation retry
+    await h.orchestrator.handleMessage({
+      message_id: 'om_tilde_empty_for_950',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '~',
+    });
+    const emptyHandoffCard = h.sentCards.at(-1);
+    const typed950 = '深度排查母线过压保护和并机环流耦合问题。'.repeat(48);
+    assert.ok(typed950.length > 900 && typed950.length <= 1000);
+
+    const failVal = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: emptyHandoffCard.messageId,
+      chat_id: 'oc_dm_owner',
+      action_name: CARD_ACTIONS.SUBMIT_QUICK_HANDOFF,
+      form_value: JSON.stringify({ repo_id: '', branch_hint: 'Dev_zy', question: typed950 }),
+    });
+    assert.equal(failVal?.toast?.type, 'warning');
+    const retryBranchInput = failVal?.card?.body?.elements
+      ?.find((e) => e.tag === 'form')
+      ?.elements?.find((e) => e.name === 'branch_hint');
+    assert.equal(retryBranchInput?.default_value, 'Dev_zy');
+
+    const okRetry = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: emptyHandoffCard.messageId,
+      chat_id: 'oc_dm_owner',
+      action_name: CARD_ACTIONS.SUBMIT_QUICK_HANDOFF,
+      form_value: JSON.stringify({ repo_id: 'repo-ups', branch_hint: 'Dev_zy', question: '' }),
+    });
+    assert.equal(okRetry?.card?.header?.title?.content, '🚀 已转交 Antigravity 深度排查');
+    assert.ok(h.clipboardWrites.at(-1).includes(typed950));
+
+    // Bug #4a: Unprefixed plain text arriving right after an image in DM merges into active debounce bucket (NOT stolen by directChat)
+    const directBeforeMerge = h.directChatCalls.length;
+    const triageBeforeMerge = h.triageCalls.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_dm_img_first',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'image',
+      content: JSON.stringify({ image_key: 'img_merge_1' }),
+      create_time: '5000',
+    });
+    await h.orchestrator.handleMessage({
+      message_id: 'om_dm_txt_followup',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '这是张三发来的母线波形图，请帮忙排查',
+      create_time: '5100',
+    });
+    await sleep(60);
+    assert.equal(h.directChatCalls.length, directBeforeMerge, 'Follow-up text in active media window must not leak to directChat');
+    assert.equal(h.triageCalls.length, triageBeforeMerge + 1, 'Image + follow-up text must merge into single triage batch');
+    assert.ok(h.triageCalls.at(-1).includes('这是张三发来的母线波形图'));
+
+    // Bug #4b: Quoting PENDING_CLARIFY card with an image attachment enriches & attaches to the existing Case
+    const clarifyMediaCase = h.db.createCase({
+      state: CASE_STATES.PENDING_CLARIFY,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_cm_src',
+      inbox_card_msg_id: 'om_card_cm',
+      payload: { trigger: 'message', ownerNotes: '', enriched: { combinedText: '缺波形截图', attachments: [] } },
+    });
+    const triageBeforeQuotedImg = h.triageCalls.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_q_img_reply',
+      parent_id: 'om_card_cm',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'image',
+      content: JSON.stringify({ image_key: 'img_wave_1' }),
+      create_time: '6000',
+    });
+    const updatedCmCase = h.db.getCase(clarifyMediaCase.case_id);
+    assert.equal(h.triageCalls.length, triageBeforeQuotedImg + 1);
+    assert.equal(updatedCmCase.state, CASE_STATES.PENDING_APPROVAL);
+    assert.equal(updatedCmCase.payload.enriched.attachments.length, 1);
+    assert.equal(updatedCmCase.payload.enriched.attachments[0].name, 'waveform.png');
+
+    // Bug #5: post with raw_content files or markdown image tag goes to triage, NOT directChat
+    const directBeforePostFiles = h.directChatCalls.length;
+    const triageBeforePostFiles = h.triageCalls.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_post_raw_files',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'post',
+      content: '请帮我分析一下这个文件',
+      raw_content: JSON.stringify({
+        zh_cn: {
+          content: [[{ tag: 'text', text: '请帮我分析一下这个文件' }]],
+          files: [{ file_key: 'fk_post_1', file_name: 'can.log' }],
+        },
+      }),
+      create_time: '7000',
+    });
+    await sleep(60);
+    assert.equal(h.directChatCalls.length, directBeforePostFiles);
+    assert.equal(h.triageCalls.length, triageBeforePostFiles + 1);
+
+    // Bug #6: Quoting a Case Card with ! shortcut uses clean Case summary (NOT raw mget JSON)
+    const caseForBangQuote = h.db.createCase({
+      state: CASE_STATES.PENDING_REPLY_REVIEW,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_bq_src',
+      inbox_card_msg_id: 'om_card_for_bang',
+      repo_id: 'repo-ups',
+      analysis_json: { external_reply_draft: '已确认母线过压阈值为 450V，需要升级固件。' },
+      payload: { trigger: 'hash_qa' },
+    });
+    await h.orchestrator.handleMessage({
+      message_id: 'om_bang_quote_card',
+      parent_id: caseForBangQuote.inbox_card_msg_id,
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '!周五前安排固件升级',
+    });
+    assert.ok(h.triageCalls.at(-1).includes('已确认母线过压阈值为 450V'));
+
+    // Bug #7: ~ Quick Handoff Card with explicit nonexistent branch_hint falls back to branch approval card instead of silently using wrong branch
+    const clipBeforeBadBranch = h.clipboardWrites.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_tilde_bad_branch_panel',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '~',
+    });
+    const badBranchCard = h.sentCards.at(-1);
+    const badBranchRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: badBranchCard.messageId,
+      chat_id: 'oc_dm_owner',
+      action_name: CARD_ACTIONS.SUBMIT_QUICK_HANDOFF,
+      form_value: JSON.stringify({
+        repo_id: 'repo-ups',
+        branch_hint: 'nonexistent_branch_xyz',
+        question: '深查过压逻辑',
+      }),
+    });
+    assert.equal(h.clipboardWrites.length, clipBeforeBadBranch, 'Invalid explicit branch_hint must not silently handoff wrong branch');
+    assert.equal(badBranchRes?.toast?.type, 'warning');
+    assert.ok(JSON.stringify(badBranchRes?.card).includes('nonexistent_branch_xyz'));
+
+    // Bug #8a: lookup_no_p2p card instructs user to type @群:xxx (with leading @)
+    await h.orchestrator.handleMessage({
+      message_id: 'om_nop2p_hint_check',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '@钱七',
+    });
+    const noP2pJson = JSON.stringify(h.patchedCards.at(-1).card);
+    assert.ok(noP2pJson.includes('@群:钱七'), 'no_p2p hint must include leading @ prefix');
+  } finally {
+    await h.cleanup();
+  }
+});

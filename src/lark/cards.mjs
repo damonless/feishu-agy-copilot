@@ -1130,6 +1130,7 @@ export function buildQuickCodeQaCard({
   repos = [],
   preselectedRepoId = '',
   prefilledQuestion = '',
+  prefilledBranchHint = '',
   notice = '',
 } = {}) {
   const elements = [];
@@ -1209,7 +1210,7 @@ export function buildQuickCodeQaCard({
           tag: 'plain_text',
           content: '留空默认用仓库当前分支；可填客户名或分支关键词',
         },
-        default_value: '',
+        default_value: String(prefilledBranchHint || '').slice(0, 120),
       },
       questionInput,
       {
@@ -1235,6 +1236,7 @@ export function buildQuickHandoffCard({
   repos = [],
   preselectedRepoId = '',
   prefilledQuestion = '',
+  prefilledBranchHint = '',
   notice = '',
 } = {}) {
   const elements = [];
@@ -1324,7 +1326,7 @@ export function buildQuickHandoffCard({
           tag: 'plain_text',
           content: '留空默认使用仓库当前工作区分支',
         },
-        default_value: '',
+        default_value: String(prefilledBranchHint || '').slice(0, 120),
       },
       questionInput,
       {

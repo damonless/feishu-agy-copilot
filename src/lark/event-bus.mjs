@@ -28,6 +28,26 @@ function parseJsonObjectSafe(raw) {
   }
 }
 
+function resolvePostPayload(rawContent) {
+  const obj = parseJsonObjectSafe(rawContent);
+  if (!obj || typeof obj !== 'object') return null;
+  if (obj.zh_cn && typeof obj.zh_cn === 'object') return obj.zh_cn;
+  if (obj.en_us && typeof obj.en_us === 'object') return obj.en_us;
+  if (Array.isArray(obj.content) || typeof obj.title === 'string' || Array.isArray(obj.files)) {
+    return obj;
+  }
+  for (const val of Object.values(obj)) {
+    if (
+      val &&
+      typeof val === 'object' &&
+      (Array.isArray(val.content) || typeof val.title === 'string' || Array.isArray(val.files))
+    ) {
+      return val;
+    }
+  }
+  return null;
+}
+
 function formatPostParagraph(elements) {
   if (!Array.isArray(elements)) return '';
   return elements
@@ -64,8 +84,7 @@ export function normalizeSdkMessageEvent(data) {
     }
   } else if (messageType === 'post') {
     rawContent = msg.content;
-    const obj = parseJsonObjectSafe(msg.content);
-    const post = obj?.zh_cn || obj?.en_us || obj;
+    const post = resolvePostPayload(msg.content);
     if (post && typeof post === 'object') {
       const lines = [];
       if (typeof post.title === 'string' && post.title.trim()) {
@@ -74,6 +93,13 @@ export function normalizeSdkMessageEvent(data) {
       if (Array.isArray(post.content)) {
         for (const paragraph of post.content) {
           lines.push(formatPostParagraph(paragraph));
+        }
+      }
+      if (Array.isArray(post.files)) {
+        for (const f of post.files) {
+          if (!f || typeof f !== 'object') continue;
+          const name = f.file_name || f.name || '';
+          lines.push(name ? `[file:${name}]` : '[file]');
         }
       }
       content =

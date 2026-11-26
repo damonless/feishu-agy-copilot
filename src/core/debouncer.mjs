@@ -19,6 +19,10 @@ export class MessageDebouncer {
     this._disposed = false;
   }
 
+  hasPending(key) {
+    return this._buckets.has(key);
+  }
+
   push(key, msg, { hasMedia = false } = {}) {
     if (this._disposed) {
       return false;

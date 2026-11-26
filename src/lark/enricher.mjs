@@ -16,6 +16,11 @@ const FEISHU_SHEET_BASE_URL_RE = new RegExp(
   'gi'
 );
 
+const FEISHU_CLOUD_DOC_URL_RE = new RegExp(
+  `https?:\\/\\/${FEISHU_HOST_PATTERN}\\/(?:[^/\\s<>"'\`|()[\\]{}（）【】《》“”‘’，。；：！？、]+\\/)*(?:docx|docs|wiki|sheets|base|slides|mindnotes|file|drive\\/folder)\\/${URL_BOUNDARY}+`,
+  'gi'
+);
+
 function extractUrlsByRegex(text, regex) {
   if (typeof text !== 'string' || !text) return [];
   regex.lastIndex = 0;
@@ -38,6 +43,10 @@ export function extractFeishuDocUrls(text) {
 
 export function extractFeishuSheetOrBaseUrls(text) {
   return extractUrlsByRegex(text, FEISHU_SHEET_BASE_URL_RE);
+}
+
+export function hasFeishuCloudLink(text) {
+  return extractUrlsByRegex(text, FEISHU_CLOUD_DOC_URL_RE).length > 0;
 }
 
 export function buildSourceAppLink({ chatId, chatType, senderOpenId, messageAppLink } = {}) {

@@ -6,6 +6,7 @@ import {
   collectResourcesFromMessage,
   extractFeishuDocUrls,
   extractFeishuSheetOrBaseUrls,
+  hasFeishuCloudLink,
   getCreateTimeMs,
   getMessagePosition,
   getMsgId,
@@ -166,6 +167,24 @@ export function parseLookupQuery(rawText) {
   };
 }
 
+function splitLeadingRepoAndRest(body, repos) {
+  const m = body.match(/^(\S+)(?:\s+([\s\S]+))?$/);
+  const firstToken = m ? m[1] : body;
+  const rest = m ? (m[2] || '').trim() : '';
+  const directMatch = matchRepoToken(firstToken, repos);
+  if (directMatch) {
+    return { repo: directMatch, rest };
+  }
+  const colonMatch = body.match(/^([^\s:：]+)\s*[:：]\s*([\s\S]*)$/);
+  if (colonMatch) {
+    const colonRepo = matchRepoToken(colonMatch[1], repos);
+    if (colonRepo) {
+      return { repo: colonRepo, rest: (colonMatch[2] || '').trim() };
+    }
+  }
+  return { repo: null, rest: '' };
+}
+
 export function parseDmCommand(rawText, repos = []) {
   if (typeof rawText !== 'string') {
     return { kind: 'empty' };
@@ -175,10 +194,10 @@ export function parseDmCommand(rawText, repos = []) {
     return { kind: 'empty' };
   }
 
-  // 1. Slash commands: /status, /repos, /auth, /help, /new
-  if (/^\/(status|repos|auth|help|new)(?:\s|$)/i.test(trimmed)) {
-    const command = trimmed.split(/\s+/)[0].toLowerCase();
-    return { kind: 'slash', command };
+  // 1. Slash commands: /status, /repos, /auth, /help, /new (supports fullwidth ／)
+  const slashMatch = trimmed.match(/^[/／](status|repos|auth|help|new)(?:\s|$)/i);
+  if (slashMatch) {
+    return { kind: 'slash', command: `/${slashMatch[1].toLowerCase()}` };
   }
 
   const firstChar = trimmed[0];
@@ -205,10 +224,7 @@ export function parseDmCommand(rawText, repos = []) {
     if (!body) {
       return { kind: 'code_qa_panel' };
     }
-    const m = body.match(/^(\S+)(?:\s+([\s\S]+))?$/);
-    const firstToken = m ? m[1] : body;
-    const rest = m ? (m[2] || '').trim() : '';
-    const matchedRepo = matchRepoToken(firstToken, repos);
+    const { repo: matchedRepo, rest } = splitLeadingRepoAndRest(body, repos);
     if (matchedRepo && rest) {
       return { kind: 'code_qa_direct', repo: matchedRepo, question: rest };
     }
@@ -233,10 +249,7 @@ export function parseDmCommand(rawText, repos = []) {
     if (!body) {
       return { kind: 'handoff_panel' };
     }
-    const m = body.match(/^(\S+)(?:\s+([\s\S]+))?$/);
-    const firstToken = m ? m[1] : body;
-    const rest = m ? (m[2] || '').trim() : '';
-    const matchedRepo = matchRepoToken(firstToken, repos);
+    const { repo: matchedRepo, rest } = splitLeadingRepoAndRest(body, repos);
     if (matchedRepo && rest) {
       return { kind: 'handoff_direct', repo: matchedRepo, question: rest };
     }
@@ -246,8 +259,9 @@ export function parseDmCommand(rawText, repos = []) {
     return { kind: 'handoff_panel', prefilledQuestion: body };
   }
 
-  // 6. Media/Link Boundary: unprefixed text containing Feishu docx/wiki/sheets/base links -> triage pipeline
+  // 6. Media/Link Boundary: unprefixed text containing Feishu cloud doc/wiki/sheet/base/slides/drive links -> triage pipeline
   if (
+    hasFeishuCloudLink(trimmed) ||
     extractFeishuDocUrls(trimmed).length > 0 ||
     extractFeishuSheetOrBaseUrls(trimmed).length > 0
   ) {
