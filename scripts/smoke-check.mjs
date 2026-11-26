@@ -368,16 +368,17 @@ async function main() {
     });
   }
 
-  // 8. Verify 3-tier model config
+  // 8. Verify 4-tier model config (triage, directChat, demandWindow, codeQa)
   if (!loadedConfig) {
     results.push({
-      name: '3-tier model config',
+      name: '4-tier model config',
       ok: false,
       detail: configError?.message || 'config/repos.json not loaded',
     });
   } else {
     const tiers = [
       ['triage', loadedConfig.triage?.model],
+      ['directChat', loadedConfig.directChat?.model],
       ['demandWindow', loadedConfig.demandWindow?.model],
       ['codeQa', loadedConfig.codeQa?.model],
     ];
@@ -385,7 +386,7 @@ async function main() {
       .filter(([, m]) => typeof m !== 'string' || m.trim().length === 0)
       .map(([k]) => k);
     results.push({
-      name: '3-tier model config',
+      name: '4-tier model config',
       ok: missingTiers.length === 0,
       detail:
         missingTiers.length === 0

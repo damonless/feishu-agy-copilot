@@ -1,0 +1,1671 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Joey Copilot 产品设计说明书 · 高管与日常使用全手册</title>
+  <style>
+    :root {
+      --bg: #f6f8fb;
+      --surface: #ffffff;
+      --surface-soft: #f8fafc;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+      --primary: #2563eb;
+      --primary-soft: #eff6ff;
+      --primary-border: #bfdbfe;
+      --emerald: #059669;
+      --emerald-soft: #ecfdf5;
+      --amber: #d97706;
+      --amber-soft: #fffbeb;
+      --purple: #7c3aed;
+      --purple-soft: #f5f3ff;
+      --rose: #e11d48;
+      --rose-soft: #fff1f2;
+      --sidebar-w: 272px;
+      --radius: 14px;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 6px 24px rgba(15, 23, 42, 0.06);
+    }
+
+    * { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+      font-size: 15px;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+      color: var(--text);
+      background: var(--bg);
+      line-height: 1.7;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Layout */
+    .app-shell {
+      display: flex;
+      min-height: 100vh;
+    }
+
+    .sidebar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      bottom: 0;
+      width: var(--sidebar-w);
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      padding: 22px 18px;
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      z-index: 20;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      padding: 4px 6px 16px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 14px;
+    }
+
+    .brand-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 11px;
+      background: linear-gradient(135deg, #2563eb 0%, #4f46e5 100%);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 18px;
+      flex-shrink: 0;
+      box-shadow: 0 4px 12px rgba(37, 99, 235, 0.25);
+    }
+
+    .brand-title {
+      font-weight: 700;
+      font-size: 15px;
+      line-height: 1.25;
+    }
+
+    .brand-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    .search-box {
+      position: relative;
+      margin-bottom: 14px;
+    }
+
+    .search-box input {
+      width: 100%;
+      padding: 9px 12px 9px 34px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface-soft);
+      font-size: 13px;
+      color: var(--text);
+      outline: none;
+      transition: border-color .15s, box-shadow .15s;
+    }
+
+    .search-box input:focus {
+      border-color: var(--primary);
+      background: #fff;
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+    }
+
+    .search-icon {
+      position: absolute;
+      left: 11px;
+      top: 50%;
+      transform: translateY(-50%);
+      color: var(--text-muted);
+      font-size: 13px;
+      pointer-events: none;
+    }
+
+    .nav-group-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      padding: 10px 10px 4px;
+    }
+
+    .nav-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .nav-list a {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      color: var(--text-secondary);
+      text-decoration: none;
+      font-size: 13.5px;
+      font-weight: 500;
+      transition: background .15s, color .15s;
+    }
+
+    .nav-list a:hover {
+      background: var(--surface-soft);
+      color: var(--text);
+    }
+
+    .nav-list a.active {
+      background: var(--primary-soft);
+      color: var(--primary);
+      font-weight: 600;
+    }
+
+    .sidebar-footer {
+      margin-top: auto;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .btn-print {
+      width: 100%;
+      padding: 9px 12px;
+      border: 1px solid var(--primary-border);
+      background: var(--primary-soft);
+      color: var(--primary);
+      border-radius: 9px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background .15s;
+    }
+
+    .btn-print:hover {
+      background: #dbeafe;
+    }
+
+    .meta-note {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      text-align: center;
+    }
+
+    /* Main content */
+    .main {
+      margin-left: var(--sidebar-w);
+      flex: 1;
+      padding: 34px 44px 72px;
+      max-width: 1180px;
+    }
+
+    .hero {
+      background: linear-gradient(135deg, #0f172a 0%, #1e293b 52%, #1d4ed8 100%);
+      color: #fff;
+      border-radius: 20px;
+      padding: 36px 40px;
+      box-shadow: var(--shadow-md);
+      margin-bottom: 28px;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .hero::after {
+      content: "";
+      position: absolute;
+      right: -60px;
+      top: -60px;
+      width: 280px;
+      height: 280px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(96, 165, 250, 0.28), transparent 70%);
+      pointer-events: none;
+    }
+
+    .hero-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.14);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      margin-bottom: 14px;
+    }
+
+    .hero h1 {
+      margin: 0 0 10px;
+      font-size: 28px;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+    }
+
+    .hero p {
+      margin: 0;
+      color: rgba(255, 255, 255, 0.88);
+      max-width: 740px;
+      font-size: 15px;
+    }
+
+    .hero-pillars {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 24px;
+    }
+
+    .pillar {
+      background: rgba(255, 255, 255, 0.1);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 12px;
+      padding: 14px 15px;
+      backdrop-filter: blur(6px);
+    }
+
+    .pillar-label {
+      font-size: 12px;
+      color: rgba(255, 255, 255, 0.72);
+      margin-bottom: 4px;
+    }
+
+    .pillar-val {
+      font-size: 15px;
+      font-weight: 700;
+    }
+
+    section.card-section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 28px 32px;
+      margin-bottom: 22px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .sec-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 12px;
+      margin-bottom: 20px;
+    }
+
+    .sec-head h2 {
+      margin: 0;
+      font-size: 20px;
+      letter-spacing: -0.01em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .sec-tag {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: var(--primary-soft);
+      color: var(--primary);
+      white-space: nowrap;
+    }
+
+    h3 {
+      margin: 22px 0 10px;
+      font-size: 16px;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    p { margin: 8px 0 12px; color: var(--text-secondary); }
+
+    /* Cheat Sheet Grid */
+    .cheat-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .cheat-item {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      background: var(--surface-soft);
+      text-decoration: none;
+      color: inherit;
+      transition: transform .15s, border-color .15s, box-shadow .15s;
+      display: block;
+    }
+
+    .cheat-item:hover {
+      transform: translateY(-2px);
+      border-color: var(--primary-border);
+      background: #fff;
+      box-shadow: var(--shadow-md);
+    }
+
+    .cheat-sym {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 34px;
+      height: 30px;
+      padding: 0 10px;
+      border-radius: 8px;
+      font-weight: 800;
+      font-size: 14px;
+      margin-bottom: 10px;
+    }
+
+    .sym-blue { background: var(--primary-soft); color: var(--primary); }
+    .sym-green { background: var(--emerald-soft); color: var(--emerald); }
+    .sym-amber { background: var(--amber-soft); color: var(--amber); }
+    .sym-purple { background: var(--purple-soft); color: var(--purple); }
+    .sym-rose { background: var(--rose-soft); color: var(--rose); }
+    .sym-slate { background: #e2e8f0; color: #334155; }
+
+    .cheat-title { font-weight: 700; font-size: 15px; margin-bottom: 4px; color: var(--text); }
+    .cheat-desc { font-size: 13px; color: var(--text-secondary); margin: 0 0 8px; }
+    .cheat-eg {
+      font-size: 12px;
+      color: var(--text-muted);
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 5px 8px;
+      display: inline-block;
+    }
+
+    /* Callouts */
+    .callout {
+      border-radius: 11px;
+      padding: 14px 16px;
+      margin: 14px 0;
+      font-size: 13.5px;
+      border-left: 4px solid var(--primary);
+      background: var(--primary-soft);
+      color: #1e3a8a;
+    }
+
+    .callout.green {
+      border-left-color: var(--emerald);
+      background: var(--emerald-soft);
+      color: #065f46;
+    }
+
+    .callout.amber {
+      border-left-color: var(--amber);
+      background: var(--amber-soft);
+      color: #92400e;
+    }
+
+    .callout.rose {
+      border-left-color: var(--rose);
+      background: var(--rose-soft);
+      color: #9f1239;
+    }
+
+    .callout strong { color: inherit; }
+
+    /* Routing Flowchart */
+    .flow-steps {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin: 14px 0 18px;
+    }
+
+    .flow-step {
+      display: grid;
+      grid-template-columns: 44px 200px 1fr 220px;
+      align-items: center;
+      gap: 14px;
+      padding: 13px 16px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface-soft);
+    }
+
+    .flow-num {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      background: var(--text);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 13px;
+    }
+
+    .flow-rule { font-weight: 700; font-size: 14px; color: var(--text); }
+    .flow-cond { font-size: 13.5px; color: var(--text-secondary); }
+    .flow-dest {
+      justify-self: end;
+      font-size: 12.5px;
+      font-weight: 700;
+      padding: 5px 11px;
+      border-radius: 8px;
+      text-align: center;
+    }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      margin: 12px 0 16px;
+      border: 1px solid var(--border);
+      border-radius: 11px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+      background: #fff;
+    }
+
+    th {
+      background: var(--surface-soft);
+      color: var(--text);
+      font-weight: 700;
+      text-align: left;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    td {
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      color: var(--text-secondary);
+      vertical-align: top;
+    }
+
+    tr:last-child td { border-bottom: none; }
+
+    .kbd {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: #f1f5f9;
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+
+    /* Mockups */
+    .mockup-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+      margin: 16px 0;
+    }
+
+    .feishu-frame {
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      background: #f2f4f8;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .feishu-frame-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .bubble {
+      max-width: 88%;
+      padding: 10px 13px;
+      border-radius: 12px;
+      font-size: 13.5px;
+      line-height: 1.55;
+      position: relative;
+    }
+
+    .bubble.me {
+      align-self: flex-end;
+      background: #dbeafe;
+      color: #0f172a;
+      border-bottom-right-radius: 4px;
+    }
+
+    .bubble.bot {
+      align-self: flex-start;
+      background: #ffffff;
+      color: #0f172a;
+      border: 1px solid var(--border);
+      border-bottom-left-radius: 4px;
+    }
+
+    .reaction-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin-top: 6px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #fff;
+      border: 1px solid #cbd5e1;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      align-self: flex-end;
+    }
+
+    .mock-card {
+      background: #fff;
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .mock-card-hdr {
+      padding: 10px 14px;
+      font-weight: 700;
+      font-size: 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .mock-card-hdr.blue { background: #eff6ff; color: #1d4ed8; border-bottom: 1px solid #dbeafe; }
+    .mock-card-hdr.purple { background: #f5f3ff; color: #6d28d9; border-bottom: 1px solid #ede9fe; }
+    .mock-card-hdr.green { background: #ecfdf5; color: #047857; border-bottom: 1px solid #d1fae5; }
+
+    .mock-card-body {
+      padding: 12px 14px;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    .mock-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 8px 0 12px;
+    }
+
+    .mock-chip {
+      padding: 5px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: #fff;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .mock-chip.primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+
+    .mock-input {
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      padding: 7px 10px;
+      background: #f8fafc;
+      color: var(--text-muted);
+      font-size: 12.5px;
+      margin: 6px 0 10px;
+    }
+
+    .mock-submit {
+      text-align: center;
+      padding: 8px 12px;
+      border-radius: 7px;
+      background: var(--primary);
+      color: #fff;
+      font-weight: 700;
+      font-size: 13px;
+    }
+
+    .mock-submit.purple { background: var(--purple); }
+
+    /* Bottom Menu Preview */
+    .menu-bar-demo {
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      background: #fff;
+      overflow: hidden;
+      margin: 14px 0;
+    }
+
+    .menu-columns {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      border-top: 1px solid var(--border);
+    }
+
+    .menu-col {
+      padding: 14px 16px;
+      border-right: 1px solid var(--border);
+    }
+
+    .menu-col:last-child { border-right: none; }
+
+    .menu-col-title {
+      font-weight: 800;
+      font-size: 14.5px;
+      color: var(--text);
+      margin-bottom: 8px;
+      text-align: center;
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: var(--surface-soft);
+    }
+
+    .menu-sub-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .menu-sub-list li {
+      font-size: 13px;
+      color: var(--text-secondary);
+      padding: 6px 10px;
+      border: 1px dashed var(--border-strong);
+      border-radius: 7px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    /* Filter highlight */
+    .search-empty {
+      display: none;
+      text-align: center;
+      padding: 36px 20px;
+      color: var(--text-muted);
+      background: var(--surface);
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--radius);
+      margin-bottom: 20px;
+    }
+
+    .hidden-by-search {
+      display: none !important;
+    }
+
+    .pill-badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 700;
+    }
+
+    .pill-yes { background: var(--emerald-soft); color: var(--emerald); }
+    .pill-no { background: var(--rose-soft); color: var(--rose); }
+    .pill-opt { background: var(--amber-soft); color: var(--amber); }
+
+    /* Responsive */
+    @media (max-width: 1024px) {
+      .sidebar { position: static; width: 100%; border-right: none; border-bottom: 1px solid var(--border); }
+      .app-shell { flex-direction: column; }
+      .main { margin-left: 0; padding: 20px 18px 48px; }
+      .hero-pillars, .cheat-grid, .mockup-grid, .menu-columns { grid-template-columns: 1fr; }
+      .flow-step { grid-template-columns: 36px 1fr; }
+      .flow-dest { justify-self: start; }
+    }
+
+    /* Print to PDF */
+    @media print {
+      .sidebar, .btn-print, .search-box { display: none !important; }
+      body { background: #fff; font-size: 12.5px; }
+      .main { margin-left: 0; padding: 0; max-width: 100%; }
+      .hero { box-shadow: none; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+      section.card-section { break-inside: avoid-page; box-shadow: none; border: 1px solid #cbd5e1; page-break-inside: avoid; }
+      .cheat-item, .mock-card, .flow-step { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+<div class="app-shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-icon">J</div>
+      <div>
+        <div class="brand-title">Joey Copilot</div>
+        <div class="brand-sub">产品设计说明书 · 决策与使用手册</div>
+      </div>
+    </div>
+
+    <div class="search-box">
+      <span class="search-icon">🔍</span>
+      <input id="searchInput" type="text" placeholder="搜索功能、符号、场景或可调项..." />
+    </div>
+
+    <div class="nav-group-title">产品全景</div>
+    <ul class="nav-list">
+      <li><a href="#overview" class="active">📌 高管 3 分钟速览</a></li>
+      <li><a href="#routing">🧭 1. 私聊路由与介质分流</a></li>
+      <li><a href="#direct-chat">💬 2. 极速直聊与记忆规则</a></li>
+    </ul>
+
+    <div class="nav-group-title">快捷指令与顺滑体验</div>
+    <ul class="nav-list">
+      <li><a href="#symbols">⚡ 3. 符号指令家族 (@ # ! ~ /)</a></li>
+      <li><a href="#smooth">✨ 4. 引用回复与底部三栏菜单</a></li>
+      <li><a href="#inbox">📥 5. 四大自动收件与审阅流</a></li>
+    </ul>
+
+    <div class="nav-group-title">底线与调优</div>
+    <ul class="nav-list">
+      <li><a href="#safety">🛡️ 6. 隐私边界与安全红线</a></li>
+      <li><a href="#levers">🎛️ 7. 可随时调整的产品参数表</a></li>
+      <li><a href="#appendix-menu">📋 附录：飞书菜单配置清单</a></li>
+    </ul>
+
+    <div class="sidebar-footer">
+      <button class="btn-print" onclick="window.print()">🖨️ 打印 / 导出 PDF 快照</button>
+      <div class="meta-note">版本 v2.0 · 纯产品逻辑视图（零技术黑话）</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- Hero -->
+    <div class="hero" id="overview">
+      <div class="hero-badge">PRODUCT SPECIFICATION · 汇报给老板的全景产品手册</div>
+      <h1>Joey Copilot 产品设计说明书</h1>
+      <p>
+        Joey 是你的<strong>私人飞书 AI 助理 + 只读代码排查与待办收件箱</strong>。日常在飞书私聊里直接打字就能像同事一样极速对话；需要找同事聊天诉求、查源码、记待办或转回本机 IDE 深度排查时，只需一个顺手符号或点一下底部菜单即可直达。<strong>所有分析结论与卡片严格只私发给你本人，绝不越权在群里代发一句话。</strong>
+      </p>
+      <div class="hero-pillars">
+        <div class="pillar">
+          <div class="pillar-label">默认交互</div>
+          <div class="pillar-val">无前缀 = 极速直聊</div>
+        </div>
+        <div class="pillar">
+          <div class="pillar-label">符号捷径</div>
+          <div class="pillar-val">@ 找人 · # 查码 · ! 待办 · ~ 深查</div>
+        </div>
+        <div class="pillar">
+          <div class="pillar-label">零记忆负担</div>
+          <div class="pillar-val">空符号弹面板 + 底部三栏菜单</div>
+        </div>
+        <div class="pillar">
+          <div class="pillar-label">隐私底线</div>
+          <div class="pillar-val">仅你可见 · 只读查码 · 绝不代发</div>
+        </div>
+      </div>
+    </div>
+
+    <div id="searchEmpty" class="search-empty">
+      没有找到包含该关键词的章节，试试搜索 <strong>直聊</strong>、<strong>@</strong>、<strong>#</strong>、<strong>引用</strong>、<strong>菜单</strong> 或 <strong>可调整</strong>。
+    </div>
+
+    <!-- Quick Cheat Sheet -->
+    <section class="card-section searchable">
+      <div class="sec-head">
+        <h2>🚀 一图速查：现在能用 Joey 做什么？</h2>
+        <span class="sec-tag">点击卡片跳至详解</span>
+      </div>
+      <div class="cheat-grid">
+        <a class="cheat-item" href="#direct-chat">
+          <div class="cheat-sym sym-blue">直接发字</div>
+          <div class="cheat-title">跟 Joey 极速对话</div>
+          <div class="cheat-desc">问概念、理思路、问平台分工；纯文本秒回，记住最近约 10 轮对话。</div>
+          <div class="cheat-eg">例：帮我梳理下今天评审重点</div>
+        </a>
+        <a class="cheat-item" href="#sym-at">
+          <div class="cheat-sym sym-green">@ / ＠</div>
+          <div class="cheat-title">找同事 / 查群提取诉求</div>
+          <div class="cheat-desc">单发 @ 弹最近高频同事与搜索框；带名字直接倒序提炼对方近期问题。</div>
+          <div class="cheat-eg">例：@  或  @张三 E03报错</div>
+        </a>
+        <a class="cheat-item" href="#sym-hash">
+          <div class="cheat-sym sym-blue"># / ＃</div>
+          <div class="cheat-title">快速查代码仓库</div>
+          <div class="cheat-desc">写对仓名免审批直查源码；只写问题自动推荐仓库；单发 # 弹选仓卡。</div>
+          <div class="cheat-eg">例：#INV3KU 软启时间是多少？</div>
+        </a>
+        <a class="cheat-item" href="#sym-bang">
+          <div class="cheat-sym sym-amber">! / ！</div>
+          <div class="cheat-title">一句话记飞书待办</div>
+          <div class="cheat-desc">自动提取标题、详情和相对日期，弹出确认卡一键写入飞书任务。</div>
+          <div class="cheat-eg">例：!本周五前整理测试报告</div>
+        </a>
+        <a class="cheat-item" href="#sym-tilde">
+          <div class="cheat-sym sym-purple">~ / ～</div>
+          <div class="cheat-title">直转本机 IDE 深查</div>
+          <div class="cheat-desc">一键生成深度排查交接清单并写入剪贴板，无缝切回电脑深查复杂问题。</div>
+          <div class="cheat-eg">例：~INV6KU 并机环流异常</div>
+        </a>
+        <a class="cheat-item" href="#inbox">
+          <div class="cheat-sym sym-slate">转发/附件/@群/收藏</div>
+          <div class="cheat-title">四大自动收件分拣</div>
+          <div class="cheat-desc">合并转发、截图、表格附件、文档链接、群里 @Joey 或点收藏，全自动分拣。</div>
+          <div class="cheat-eg">无需背任何命令，直接转发即可</div>
+        </a>
+      </div>
+    </section>
+
+    <!-- Chapter 1: Routing -->
+    <section class="card-section searchable" id="routing">
+      <div class="sec-head">
+        <h2>🧭 1. 私聊路由总逻辑与介质分流边界</h2>
+        <span class="sec-tag">核心分流规则</span>
+      </div>
+      <p>
+        当你给 Joey 发送一条飞书私聊消息时，Joey 会严格按以下<strong>从上到下的 5 个优先级</strong>判断你的意图，确保日常聊天不被打断、转发资料不会误判成闲聊、符号指令永远第一时间响应：
+      </p>
+
+      <div class="flow-steps">
+        <div class="flow-step">
+          <div class="flow-num">1</div>
+          <div class="flow-rule">先看消息介质</div>
+          <div class="flow-cond">消息是<strong>合并转发</strong>、<strong>图片</strong>、<strong>文件/音视频附件</strong>，或富文本中夹带图片/文件</div>
+          <div class="flow-dest sym-slate">自动进入「收件箱分拣」</div>
+        </div>
+        <div class="flow-step">
+          <div class="flow-num">2</div>
+          <div class="flow-rule">再看系统指令 <span class="kbd">/</span></div>
+          <div class="flow-cond">以 <span class="kbd">/new</span> <span class="kbd">/status</span> <span class="kbd">/repos</span> <span class="kbd">/auth</span> <span class="kbd">/help</span> 开头</div>
+          <div class="flow-dest sym-blue">立即执行系统操作</div>
+        </div>
+        <div class="flow-step">
+          <div class="flow-num">3</div>
+          <div class="flow-rule">再看快捷符号</div>
+          <div class="flow-cond">以 <span class="kbd">@</span> <span class="kbd">#</span> <span class="kbd">!</span> <span class="kbd">~</span>（含中文全角 <span class="kbd">＠＃！～</span>）开头</div>
+          <div class="flow-dest sym-green">立即走对应专属通道</div>
+        </div>
+        <div class="flow-step">
+          <div class="flow-num">4</div>
+          <div class="flow-rule">再看是否「引用回复」</div>
+          <div class="flow-cond">在 Joey 之前发的某张<strong>业务处理卡片</strong>上点击了飞书原生「回复」</div>
+          <div class="flow-dest sym-purple">自动续接原事项上下文</div>
+        </div>
+        <div class="flow-step">
+          <div class="flow-num">5</div>
+          <div class="flow-rule">最后看有无飞书文档链接</div>
+          <div class="flow-cond">无前缀纯文本包含飞书云文档 / 知识库 / 表格 / 多维表格链接 → 进分拣；<strong>其余所有纯文本（无论长短）</strong> → 直聊</div>
+          <div class="flow-dest sym-blue">极速直聊 Joey（纯文本）</div>
+        </div>
+      </div>
+
+      <h3>📌 介质分流边界速查表（彻底消除误触发）</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>你在私聊里发了什么</th>
+              <th>Joey 会怎么处理？</th>
+              <th>设计目的</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>普通纯文字（无论 2 个字还是 500 字、单行还是多行）</td>
+              <td><strong>直接与 Joey 极速聊天</strong>，纯文本回复</td>
+              <td>让你彻底放心打长段落聊思路，不会被误判成找人或弹卡片</td>
+            </tr>
+            <tr>
+              <td>合并转发聊天记录 / 发截图 / 发 Excel 或日志附件</td>
+              <td>自动聚合连续消息 → <strong>进入原分拣流</strong>（提炼诉求/选仓/建任务）</td>
+              <td>处理同事丢来的问题现场时，零前缀、顺手一转就办</td>
+            </tr>
+            <tr>
+              <td>纯文字里带了飞书文档 / 知识库 / 表格 / 多维表格链接</td>
+              <td>自动拉取文档摘要 → <strong>进入原分拣流</strong></td>
+              <td>把需求文档丢给 Joey 时自动读文档并准备排查或建待办</td>
+            </tr>
+            <tr>
+              <td>只发单个符号（<span class="kbd">@</span> / <span class="kbd">#</span> / <span class="kbd">!</span> / <span class="kbd">~</span>）</td>
+              <td>立刻弹出对应的<strong>可视化引导面板</strong></td>
+              <td>手机端单手点选，无需背仓库名、同事全名或命令格式</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Chapter 2: Direct Chat -->
+    <section class="card-section searchable" id="direct-chat">
+      <div class="sec-head">
+        <h2>💬 2. 私聊极速直聊 Joey</h2>
+        <span class="sec-tag">无前缀默认模式</span>
+      </div>
+      <p>
+        日常想问技术概念、请 Joey 帮忙润色一句话、头脑风暴，或者随口问「我们现在有哪些逆变器平台？」，直接在私聊窗口像给同事发消息一样打字发送即可。
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>体验维度</th>
+              <th>当前产品设定</th>
+              <th>为什么这样设计</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>回复形态</strong></td>
+              <td>极简纯文本气泡（无卡片边框、无多余按钮）</td>
+              <td>对话节奏轻快自然，不把聊天窗口堆满沉重的大卡片</td>
+            </tr>
+            <tr>
+              <td><strong>等待反馈</strong></td>
+              <td>收到消息先贴一个轻量「思考中 🤔」表情；回复发出后自动撤回该表情</td>
+              <td>彻底消除 2~5 秒等待期间的静默焦虑，同时保持聊天记录零刷屏</td>
+            </tr>
+            <tr>
+              <td><strong>响应速度与独立通道</strong></td>
+              <td>走独立极速通道，不扫描电脑硬盘上的源码文件（通常 2~5 秒响应）</td>
+              <td>即使后台正在排查复杂代码，也绝不卡住你和 Joey 的日常聊天</td>
+            </tr>
+            <tr>
+              <td><strong>多轮对话记忆</strong></td>
+              <td>自动记住最近约 <strong>10 轮</strong>连续对话；空闲超过 <strong>30 分钟</strong>自动新开一轮；发 <span class="kbd">/new</span> 立刻清空</td>
+              <td>连续追问无需反复交代前情，换新话题也不会被旧上下文串台</td>
+            </tr>
+            <tr>
+              <td><strong>仓库清单预知</strong></td>
+              <td>每次新对话自动预载你的全部平台清单与定位说明（如 UPS1-3K、INV3KU 等）</td>
+              <td>随时可以问「哪个平台负责高压单相」，需要查真实源码时再加 <span class="kbd">#</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="mockup-grid">
+        <div class="feishu-frame">
+          <div class="feishu-frame-title">场景示意 A · 多轮直聊 + 轻量思考反馈</div>
+          <div class="bubble me">离网逆变器并机环流一般主要从哪几个方向排查？</div>
+          <div class="reaction-pill">🤔 思考中（回复发出后自动撤回）</div>
+          <div class="bubble bot">通常优先看四个方向：<br/>1. 同步信号与锁相相位偏差；<br/>2. 各机输出电压幅值校准误差；<br/>3. 均流采样与下垂系数一致性；<br/>4. 线缆阻抗差异。<br/><br/>如果需要直接核对具体平台源码里的下垂参数，发 <b>#INV6KU 并机均流系数</b> 我马上帮你查。</div>
+          <div class="bubble me">帮我把第 2 点改写成发给测试同事的两句温和提醒</div>
+          <div class="bubble bot">可以直接这样发：<br/>「麻烦顺便核对一下两台机器空载时的输出电压实测值，看看幅值校准偏差有没有超过允许范围，方便我们排除幅值差异引起的环流。」</div>
+        </div>
+        <div class="feishu-frame">
+          <div class="feishu-frame-title">场景示意 B · 引用直聊某一句聚焦追问</div>
+          <div class="bubble bot">已记录，你目前维护 5 个平台：UPS1-3K、UPS6-10K、INV3KU、INV6KU、INVBOOT。</div>
+          <div class="bubble me"><span style="display:block;font-size:11.5px;color:#475569;border-left:2px solid #60a5fa;padding-left:6px;margin-bottom:4px;">引用：已记录，你目前维护 5 个平台...</span>其中 INV3KU 和 INV6KU 的核心区别是什么？</div>
+          <div class="bubble bot">INV3KU 是 3KU 离网逆变器平台（中控与主控同库多分支）；INV6KU 是 6KU / 12KU 并机平台（VMH 6KU）。如需对比两者代码差异，发 <b>#INV3KU 问题</b> 或 <b>#INV6KU 问题</b> 即可。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Chapter 3: Symbols -->
+    <section class="card-section searchable" id="symbols">
+      <div class="sec-head">
+        <h2>⚡ 3. 快捷符号指令家族（方案 A · 全半角通用）</h2>
+        <span class="sec-tag">效率核心</span>
+      </div>
+      <div class="callout green">
+        <strong>输入法零摩擦：</strong>所有快捷符号均同时兼容英文半角和中文全角（<span class="kbd">@</span>/<span class="kbd">＠</span>、<span class="kbd">#</span>/<span class="kbd">＃</span>、<span class="kbd">!</span>/<span class="kbd">！</span>、<span class="kbd">~</span>/<span class="kbd">～</span>）。手机中文键盘下直接打「＃INV3KU 问题」或「！明天开会」一样精准生效。
+      </div>
+
+      <!-- 3.1 @ -->
+      <h3 id="sym-at">3.1 <span class="kbd">@</span> / <span class="kbd">＠</span> 找同事或查群（自动拉取近期诉求）</h3>
+      <p>
+        因为飞书机器人私聊里输入 <span class="kbd">@</span> 无法唤起原生通讯录弹窗，我们为你设计了<strong>「组合面板 + 直查指令 + 底部菜单」三重顺滑入口</strong>：
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>输入方式</th>
+              <th>触发效果与流转逻辑</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>单发 <span class="kbd">@</span> 或 <span class="kbd">＠</span>（或点底部菜单「🔍 找同事」）</td>
+              <td>秒弹<strong>「找同事 / 查群」快捷选择卡</strong>：上方展示你最近/高频查过的最多 6 位同事或群（点击一键拉取），下方带卡片内搜索框，输入姓名或群名立即开查。</td>
+            </tr>
+            <tr>
+              <td><span class="kbd">@张三</span> 或 <span class="kbd">@张三 E03报错</span></td>
+              <td>直接模糊搜索同事（优先查近期聊过的，再扩全员）；若搜不到同名同事，自动回退搜索群聊。附带的关键词会作为「重点关注提示」帮助精准定位对话段落。</td>
+            </tr>
+            <tr>
+              <td><span class="kbd">@群:技术支持群</span> 或 <span class="kbd">@群：售后群 电压</span></td>
+              <td>明确跳过搜人，直接搜群聊名称并倒序拉取该群近期讨论诉求。</td>
+            </tr>
+            <tr>
+              <td>搜到多位重名同事 / 多个相似群</td>
+              <td>弹出<strong>候选对象点选卡</strong>（附部门信息，最多 8 个），点一下你想要的即可继续。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout amber">
+        <strong>刻意克制的边界：</strong>系统仅记住你「最近/高频查过哪些同事与群」方便下次一键点选；<strong>绝不记录</strong>「某同事常问哪个仓库」，防止同事跨项目提问时误推荐旧仓库。
+      </div>
+
+      <!-- 3.2 # -->
+      <h3 id="sym-hash">3.2 <span class="kbd">#</span> / <span class="kbd">＃</span> 快速查代码仓库</h3>
+      <p>
+        遇到需要查真实源码、保护阈值、条件编译开关的问题时，用 <span class="kbd">#</span> 直接切入只读代码排查通道（自动跳过等待聚合，即发即跑）：
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>输入方式</th>
+              <th>仓名识别规则</th>
+              <th>触发效果</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="kbd">#仓名 问题</span><br/><small>例：<span class="kbd">#INV3KU 软启时间</span>、<span class="kbd">#3ku 过压保护</span></small></td>
+              <td>大小写不敏感，支持精准名、简写前缀或唯一包含匹配（如 <span class="kbd">3ku</span> 唯一命中 <span class="kbd">INV3KU</span>）</td>
+              <td><strong>免审批直查代码！</strong>直接跳过确认卡，默认在匹配分支或当前工作区分支开查，查完直接给你「内部分析 + 可复制回复草稿」审阅卡。</td>
+            </tr>
+            <tr>
+              <td><span class="kbd">#问题</span> 或 仓名有歧义<br/><small>例：<span class="kbd">#E03怎么触发</span>、<span class="kbd">#UPS 过压保护</span>（同时匹配两个 UPS 仓）</small></td>
+              <td>首个词未唯一命中单个仓库（绝不瞎猜）</td>
+              <td>立刻自动识别并推荐最匹配仓库与候选分支，弹出<strong>「平台与分支确认卡」</strong>，你点一下确认即开始排查。</td>
+            </tr>
+            <tr>
+              <td>单发 <span class="kbd">#</span> 或 只发 <span class="kbd">#仓名</span></td>
+              <td>未输入问题正文</td>
+              <td>弹出<strong>「快速查代码」引导卡</strong>（若写了仓名会自动预选中该仓），下拉选仓库 + 可选填分支关键词 + 写问题，一键开查。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 3.3 ! -->
+      <h3 id="sym-bang">3.3 <span class="kbd">!</span> / <span class="kbd">！</span> 一句话快速建飞书待办</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>输入方式</th>
+              <th>触发效果</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="kbd">!本周五前整理 CT3K 过压测试报告</span></td>
+              <td>立刻提取清晰任务标题、详情描述，并自动把「明天 / 本周五 / 下周一」换算为具体日期，弹出<strong>「待办任务预览卡」</strong>；你核对或微调后点「确认创建任务」即写入你的飞书任务。</td>
+            </tr>
+            <tr>
+              <td>单发 <span class="kbd">!</span> 或 <span class="kbd">！</span>（或点底部菜单「记待办」）</td>
+              <td>直接弹出空白<strong>「待办任务预览卡」</strong>，填标题、描述、选截止日期一键建待办。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 3.4 ~ -->
+      <h3 id="sym-tilde">3.4 <span class="kbd">~</span> / <span class="kbd">～</span> 直转本机 IDE 深度排查</h3>
+      <p>遇到跨多模块、需要你在电脑 IDE 里亲自深度跟踪的疑难问题，直接用 <span class="kbd">~</span> 跳过手机端快速查码，一步交接给电脑：</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>输入方式</th>
+              <th>触发效果</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="kbd">~INV6KU 深查并机环流耦合逻辑</span></td>
+              <td>唯一命中仓库时，直接生成完整的深度排查交接文档、自动写入本机剪贴板（配置直连时同步建好 IDE 会话），返回<strong>交接完成卡</strong>（附文件路径与打开指引）。</td>
+            </tr>
+            <tr>
+              <td>单发 <span class="kbd">~</span> / <span class="kbd">~问题描述</span> / <span class="kbd">~仓名</span></td>
+              <td>弹出<strong>「转交本机 IDE 深度排查」面板卡</strong>（自动预填你已经写过的问题或仓名），选好仓库点一下立即生成交接。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Visual mockups for @ and # -->
+      <div class="mockup-grid">
+        <div class="feishu-frame">
+          <div class="feishu-frame-title">面板预览 · 单发 @ 弹出的「找同事 / 查群」卡</div>
+          <div class="mock-card">
+            <div class="mock-card-hdr blue"><span>🔍 找同事 / 查群</span><span style="font-size:11px;font-weight:600;">@查找</span></div>
+            <div class="mock-card-body">
+              <div style="font-weight:700;color:#0f172a;margin-bottom:4px;">最近 / 高频同事与群（点击直接拉取近期诉求）</div>
+              <div class="mock-chips">
+                <span class="mock-chip primary">张三 · 硬件部</span>
+                <span class="mock-chip">陈工 · 测试部</span>
+                <span class="mock-chip">[群] 售后技术支持群</span>
+              </div>
+              <hr style="border:none;border-top:1px solid #e2e8f0;margin:10px 0;" />
+              <div style="font-weight:600;color:#0f172a;">搜索同事姓名或群名称（可附关键词）</div>
+              <div class="mock-input">例如：张三、张三 E03报错，或 群:技术支持群</div>
+              <div class="mock-submit">🔍 搜索并拉取近期诉求</div>
+            </div>
+          </div>
+        </div>
+        <div class="feishu-frame">
+          <div class="feishu-frame-title">面板预览 · 单发 # 弹出的「快速查代码」卡</div>
+          <div class="mock-card">
+            <div class="mock-card-hdr blue"><span>💻 快速查代码</span><span style="font-size:11px;font-weight:600;">#查代码</span></div>
+            <div class="mock-card-body">
+              <div style="font-size:12.5px;margin-bottom:8px;">选定具体仓库后将<strong>免审批直接排查源码</strong>；选「自动推荐」将先生成确认卡。</div>
+              <div class="mock-input">▾ ✨ 自动推荐最匹配仓库 / UPS1-3K / INV3KU / INV6KU ...</div>
+              <div class="mock-input">指定分支关键词（可选，留空用当前分支）</div>
+              <div class="mock-input" style="min-height:48px;">想查的代码问题 / 故障现象...</div>
+              <div class="mock-submit">⚡ 开始查代码</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3.5 / -->
+      <h3 id="sym-slash">3.5 <span class="kbd">/</span> 系统与对话管理指令</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>指令</th>
+              <th>作用说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="kbd">/new</span></td>
+              <td>立即清空直聊上下文记忆，开启全新话题（纯文本确认，不影响正在进行的代码排查任务）</td>
+            </tr>
+            <tr>
+              <td><span class="kbd">/status</span></td>
+              <td>查看服务在线状态、当前直聊记忆轮数、进行中任务数、近期事项列表，同时刷新最新仓库清单</td>
+            </tr>
+            <tr>
+              <td><span class="kbd">/repos</span></td>
+              <td>热加载并列出所有已配置的业务平台/代码仓库及说明（无需重启服务）</td>
+            </tr>
+            <tr>
+              <td><span class="kbd">/auth</span></td>
+              <td>实时检查飞书机器人与个人授权是否正常、令牌何时过期（过期前主动提醒）</td>
+            </tr>
+            <tr>
+              <td><span class="kbd">/help</span></td>
+              <td>随时弹出一份精简版全交互速查帮助卡片</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Chapter 4: Smooth UX -->
+    <section class="card-section searchable" id="smooth">
+      <div class="sec-head">
+        <h2>✨ 4. 顺滑交互增强：引用回复与底部三栏菜单</h2>
+        <span class="sec-tag">零摩擦体验</span>
+      </div>
+
+      <h3>4.1 飞书原生「引用回复」自动延续上下文</h3>
+      <p>
+        在飞书手机端或电脑端，对着 Joey 之前发出的任意消息或卡片点击「回复」，发一句话，Joey 会自动识别你在延续哪件事：
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>你引用了哪条消息 / 卡片</th>
+              <th>Joey 自动做什么</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>待澄清 / 需补充信息卡</strong>（或失败错误卡）</td>
+              <td>自动把你的回复追加为补充上下文（如果带了飞书文档链接还会一并读取），立即重新分拣分析</td>
+            </tr>
+            <tr>
+              <td><strong>平台与分支确认卡</strong>（还没点开查）</td>
+              <td>自动把你的话追加为「额外分析提示」，并刷新卡片提醒已绑定，等你点开查时自动带上</td>
+            </tr>
+            <tr>
+              <td><strong>代码分析审阅卡</strong>（刚出结果，还想深问）</td>
+              <td>直接锁定<strong>同一个仓库与同一个分支</strong>，带着你的追问立刻重查并更新分析结论</td>
+            </tr>
+            <tr>
+              <td><strong>已完成的历史代码分析卡</strong></td>
+              <td><strong>绝不篡改已完结的历史记录</strong>，而是自动带上上一轮结论与同仓同分支，新开一轮追问排查</td>
+            </tr>
+            <tr>
+              <td><strong>待办任务预览卡</strong></td>
+              <td>自动把你的回复追加进任务详情并刷新预览卡，方便继续完善后再提交</td>
+            </tr>
+            <tr>
+              <td><strong>直聊中的任意普通消息</strong></td>
+              <td>精准锁定被引用那句话的内容，围绕它展开回答</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>4.2 飞书底部自定义三栏菜单（手机端免打字）</h3>
+      <p>
+        在飞书开放平台开启机器人自定义菜单后，私聊输入框下方会常驻三栏快捷入口，点一下即可秒出对应面板或执行指令：
+      </p>
+      <div class="menu-bar-demo">
+        <div style="padding:10px 16px;background:var(--surface-soft);font-size:12.5px;color:var(--text-muted);font-weight:600;">
+          📱 飞书私聊底部常驻菜单布局（三栏结构）
+        </div>
+        <div class="menu-columns">
+          <div class="menu-col">
+            <div class="menu-col-title">🔍 找同事</div>
+            <ul class="menu-sub-list">
+              <li><span>一级直达（无二级菜单）</span><span class="pill-badge pill-yes">一键弹选人卡</span></li>
+            </ul>
+          </div>
+          <div class="menu-col">
+            <div class="menu-col-title">⚡ 快捷指令 ▴</div>
+            <ul class="menu-sub-list">
+              <li><span>💻 查代码</span><span>弹选仓提问卡</span></li>
+              <li><span>📝 记待办</span><span>弹快速待办卡</span></li>
+              <li><span>🚀 IDE深查</span><span>弹选仓深查卡</span></li>
+              <li><span>✨ 新对话</span><span>清空直聊记忆</span></li>
+            </ul>
+          </div>
+          <div class="menu-col">
+            <div class="menu-col-title">⚙️ 系统 ▴</div>
+            <ul class="menu-sub-list">
+              <li><span>📊 运行状态</span><span>执行 /status</span></li>
+              <li><span>📦 仓库列表</span><span>执行 /repos</span></li>
+              <li><span>🔑 鉴权检查</span><span>执行 /auth</span></li>
+              <li><span>❓ 使用帮助</span><span>执行 /help</span></li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <p style="font-size:13px;color:var(--text-muted);">
+        → 具体在飞书开放平台后台如何一分钟照抄配好，请见文末 <a href="#appendix-menu" style="color:var(--primary);font-weight:600;">附录：飞书菜单配置清单</a>。
+      </p>
+    </section>
+
+    <!-- Chapter 5: 4 Auto Inbox Triggers & Card Lifecycle -->
+    <section class="card-section searchable" id="inbox">
+      <div class="sec-head">
+        <h2>📥 5. 四大自动收件分拣入口与审核卡全流程</h2>
+        <span class="sec-tag">完整闭环</span>
+      </div>
+      <p>
+        除了主动直聊和符号快捷操作，Joey 完整保留并打磨了四个「收件箱式」工作流，专门帮你消化来自同事和群聊的复杂现场问题：
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>收件入口</th>
+              <th>你怎么触发</th>
+              <th>Joey 自动帮你做的前置整理</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1. 私聊 @ 查人/查群</strong></td>
+              <td>发 <span class="kbd">@同事名</span> / <span class="kbd">@群:群名</span> 或点「🔍 找同事」</td>
+              <td>倒序翻查近期聊天记录（必要时自动多翻几页，最长回溯 7 天），精准截出最新未解决的完整诉求段落、下载该段落内的附件并读取关联飞书文档</td>
+            </tr>
+            <tr>
+              <td><strong>2. 私聊转发与附件</strong></td>
+              <td>直接合并转发聊天记录、发截图、发 Excel/文本日志，或发含飞书文档链接的消息</td>
+              <td>短暂等待几秒自动把你连续发的多条文字和截图合并成同一件事，自动展开合并转发、提取表格/日志预览与文档要点</td>
+            </tr>
+            <tr>
+              <td><strong>3. 群聊 @Joey</strong></td>
+              <td>在任意工作群中 @Joey 提问</td>
+              <td>自动补齐该消息前后几条相关上下文并聚合发言；<strong>所有分析卡片严格只私信发给你本人，群里零打扰</strong></td>
+            </tr>
+            <tr>
+              <td><strong>4. 消息打收藏 / Flag</strong></td>
+              <td>在任意聊天里顺手给某条重要消息点「收藏 / Flag」</td>
+              <td>后台每分钟自动收取新收藏的消息（同群同人相邻收藏自动合并）进入分拣；首次启动不翻历史旧收藏</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>🔄 审核卡核心阶段与按钮操作说明</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>卡片阶段</th>
+              <th>卡片上有什么</th>
+              <th>你可以怎么操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>处理中进度卡</strong></td>
+              <td>实时显示来源、当前排查步骤与耗时</td>
+              <td>随时点<strong>「忽略 / 取消」</strong>可立刻中止正在运行的代码排查，不会继续占资源</td>
+            </tr>
+            <tr>
+              <td><strong>平台与分支确认卡</strong></td>
+              <td>问题背景、核心诉求、附件摘要、自动推荐的平台与候选分支</td>
+              <td>
+                • 点平台按钮秒切平台并刷新分支下拉<br/>
+                • 下拉选常用分支，或在输入框填关键词模糊搜任意分支（优先于下拉）<br/>
+                • 可补写分析重点 → 点<strong>「⚡ 快速查代码（~1-3分钟）」</strong>或<strong>「🚀 转交 Antigravity 深度排查」</strong><br/>
+                • 也可点「往前加载更多聊天」「转为飞书任务」「打开原会话」「忽略」
+              </td>
+            </tr>
+            <tr>
+              <td><strong>代码分析审阅卡</strong></td>
+              <td>
+                • <strong>内部分析（仅你可见）</strong>：源码位置、根因逻辑、已核对编译宏、置信度<br/>
+                • <strong>拟对外回复草稿（可编辑）</strong>：干干净净可直接发同事的中文答复
+              </td>
+              <td>
+                • 直接在输入框修改草稿后点<strong>「确认并生成可复制回复」</strong>：电脑自动写入剪贴板，同时额外发你一条<strong>纯文本私信</strong>方便手机端长按复制（超过 900 字时正文展示在上方，输入框写补充备注自动拼接）<br/>
+                • 也可「重新分析」「切换平台/分支」「打开原会话」「忽略」
+              </td>
+            </tr>
+            <tr>
+              <td><strong>待澄清卡</strong></td>
+              <td>已识别摘要、缺失的关键信息清单、礼貌的建议追问话术</td>
+              <td>点<strong>「生成可复制追问」</strong>一键复制到剪贴板并私发纯文本；或直接填补充信息点「带上下文重跑」（也可直接引用回复该卡片！）</td>
+            </tr>
+            <tr>
+              <td><strong>待办任务预览卡</strong></td>
+              <td>可编辑的任务标题、详情描述与截止日期选择器</td>
+              <td>点<strong>「确认创建任务」</strong>自动在你的飞书任务中建立待办（带原会话跳转链接，防重复创建）；也可一键「改为代码排查」</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Chapter 6: Safety -->
+    <section class="card-section searchable" id="safety">
+      <div class="sec-head">
+        <h2>🛡️ 6. 隐私边界与安全红线</h2>
+        <span class="sec-tag">不可突破的底线</span>
+      </div>
+      <div class="cheat-grid" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
+        <div class="callout green" style="margin:0;">
+          <strong>1. 老板专属私密收件箱</strong><br/>
+          只有你本人能私聊 Joey、点卡片按钮、点底部菜单。公司其他任何同事私聊机器人或尝试触发菜单，均会被静默拦截。
+        </div>
+        <div class="callout green" style="margin:0;">
+          <strong>2. 绝不越权自动代发对外回复</strong><br/>
+          无论你在群里 @Joey 还是查同事聊天，所有结果一律只发到你的私人窗口；所有对外草稿都由你把关后自行复制发出，并自动过滤掉内部置信度标记与电脑本机路径。
+        </div>
+        <div class="callout" style="margin:0;">
+          <strong>3. 代码排查 100% 只读无污染</strong><br/>
+          查当前分支时严格只读，不修改任何源码文件；查其他历史/客户定制分支时在独立隔离快照中查阅，查完即刻清理，绝不影响你电脑上正在改一半的未提交代码。
+        </div>
+        <div class="callout" style="margin:0;">
+          <strong>4. 桌面零打扰隐形联动</strong><br/>
+          日常无需手动开关：电脑打开飞书即自动在后台待命（无黑框弹窗），退出飞书超过 2 分钟后自动优雅休眠释放资源，日志自动按日清理。
+        </div>
+      </div>
+    </section>
+
+    <!-- Chapter 7: Configurable Product Levers -->
+    <section class="card-section searchable" id="levers">
+      <div class="sec-head">
+        <h2>🎛️ 7. 产品规则与可随时调整清单（老板调优指南）</h2>
+        <span class="sec-tag">想改哪里直接点名</span>
+      </div>
+      <p>
+        如果你日后使用过程中觉得某项节奏太快/太慢、某条规则想改得更顺手，对照下表直接告诉我对应编号或一句话即可精准调整，不用从头解释：
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>编号</th>
+              <th>产品体验项</th>
+              <th>当前默认设定</th>
+              <th>你可以怎么要求调整（示例）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>P-01</strong></td>
+              <td>直聊多轮记忆轮数</td>
+              <td>自动记住最近 <strong>10 轮</strong>对话，满轮自动新开</td>
+              <td>「把直聊记忆调长到 20 轮」或「缩短到 5 轮更省时间」</td>
+            </tr>
+            <tr>
+              <td><strong>P-02</strong></td>
+              <td>直聊空闲自动重置时长</td>
+              <td>超过 <strong>30 分钟</strong>没发直聊消息，下次自动开新话题</td>
+              <td>「改成 2 小时才重置」或「改成 10 分钟就重置」</td>
+            </tr>
+            <tr>
+              <td><strong>P-03</strong></td>
+              <td>直聊「正在思考」表情</td>
+              <td>默认贴 <strong>🤔（THINKING）</strong>，回复后自动撤回</td>
+              <td>「换成 OnIt / Typing 表情」或「关掉思考表情」</td>
+            </tr>
+            <tr>
+              <td><strong>P-04</strong></td>
+              <td><span class="kbd">#仓名 问题</span> 免审批策略</td>
+              <td>唯一命中单个仓库时，<strong>跳过审批卡</strong>直接查当前分支</td>
+              <td>「即使写对了仓名，也希望先弹分支确认卡再查」</td>
+            </tr>
+            <tr>
+              <td><strong>P-05</strong></td>
+              <td><span class="kbd">@</span> 面板展示的快捷同事数量</td>
+              <td>最多展示 <strong>6 位</strong>最近/高频同事或群</td>
+              <td>「改成展示 8 个」或「只展示同事不展示群」</td>
+            </tr>
+            <tr>
+              <td><strong>P-06</strong></td>
+              <td>转发/图片消息聚合等待时间</td>
+              <td>纯文字转发等 <strong>8 秒</strong>、带图片/附件等 <strong>15 秒</strong>（最长 45 秒）合并成同一件事</td>
+              <td>「转发多图时等 20 秒再分拣」或「改成 5 秒更快响应」</td>
+            </tr>
+            <tr>
+              <td><strong>P-07</strong></td>
+              <td>查同事/查群的历史回溯上限</td>
+              <td>默认一次最多翻 <strong>60 条</strong>、最远回溯 <strong>7 天</strong>（点「往前加载更多」每次多看 20 条）</td>
+              <td>「把回溯上限放宽到 14 天」或「默认只看最近 30 条」</td>
+            </tr>
+            <tr>
+              <td><strong>P-08</strong></td>
+              <td>消息收藏（Flag）检查频率</td>
+              <td>每 <strong>60 秒</strong>自动收取一次新收藏消息</td>
+              <td>「改成每 30 秒查一次」或「暂时关掉收藏自动分拣」</td>
+            </tr>
+            <tr>
+              <td><strong>P-09</strong></td>
+              <td>新增 / 修改业务代码仓库</td>
+              <td>当前维护 5 个平台（UPS1-3K、UPS6-10K、INV3KU、INV6KU、INVBOOT），修改后发 <span class="kbd">/repos</span> 热生效</td>
+              <td>「帮我新增一个 XXX 平台，主要负责……」</td>
+            </tr>
+            <tr>
+              <td><strong>P-10</strong></td>
+              <td>默认飞书任务清单</td>
+              <td>写入默认个人任务（可绑定指定任务清单）</td>
+              <td>「以后用 ! 建的待办全部归到『固件跟进』清单里」</td>
+            </tr>
+            <tr>
+              <td><strong>P-11</strong></td>
+              <td>无前缀带飞书链接的分流规则</td>
+              <td>含飞书文档/知识库/表格/多维表格链接 → 自动进分拣；普通网页链接 → 走直聊</td>
+              <td>「发飞书文档链接时我也想先直聊，不想进分拣」</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Appendix: Feishu Open Platform Menu Setup -->
+    <section class="card-section searchable" id="appendix-menu">
+      <div class="sec-head">
+        <h2>📋 附录：飞书开放平台「底部自定义菜单」配置清单</h2>
+        <span class="sec-tag">一次性后台照抄</span>
+      </div>
+      <p>
+        Joey 服务端已经内置好以下全部菜单的响应逻辑。只需在<strong>飞书开放平台 → 你的 Joey 应用后台</strong>做一次 2 分钟配置，手机端与电脑端即可立刻出现三栏底部菜单：
+      </p>
+      <ol style="color:var(--text-secondary);padding-left:20px;margin:10px 0 18px;">
+        <li>进入应用后台 → 左侧<strong>「应用能力 → 机器人」</strong> → 开启<strong>「自定义菜单」</strong>。</li>
+        <li>按下方清单依次添加 3 个一级菜单及子菜单，动作类型统一选择<strong>「推送事件」</strong>，填入对应的<strong>「菜单标识」</strong>并保存。</li>
+        <li>进入左侧<strong>「事件与回调 → 事件配置」</strong> → 点击「添加事件」 → 搜索并勾选<strong>「机器人自定义菜单事件（application.bot.menu_v6）」</strong>（使用已开启的长连接接收方式，无需额外服务器）。</li>
+        <li>最后点击<strong>「版本管理与发布」</strong>发布一个新版本，重新打开与 Joey 的私聊窗口即可看到底部菜单生效。</li>
+      </ol>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>一级菜单（栏位）</th>
+              <th>二级菜单名称</th>
+              <th>动作类型</th>
+              <th>菜单标识（原样复制填入）</th>
+              <th>点击后效果</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>第 1 栏：🔍 找同事</strong></td>
+              <td><em>（无需二级菜单，一级直点）</em></td>
+              <td>推送事件</td>
+              <td><span class="kbd">menu_lookup_colleague</span></td>
+              <td>秒弹最近/高频同事与群快捷选择卡（带搜索框）</td>
+            </tr>
+            <tr>
+              <td rowspan="4"><strong>第 2 栏：⚡ 快捷指令</strong></td>
+              <td>💻 查代码</td>
+              <td>推送事件</td>
+              <td><span class="kbd">menu_code_qa</span></td>
+              <td>弹「快速查代码」选仓提问卡</td>
+            </tr>
+            <tr>
+              <td>📝 记待办</td>
+              <td>推送事件</td>
+              <td><span class="kbd">menu_create_task</span></td>
+              <td>弹「待办任务预览」快速填写卡</td>
+            </tr>
+            <tr>
+              <td>🚀 IDE深查</td>
+              <td>推送事件</td>
+              <td><span class="kbd">menu_ide_handoff</span></td>
+              <td>弹「转交本机 IDE 深查」选仓卡</td>
+            </tr>
+            <tr>
+              <td>✨ 新对话</td>
+              <td>推送事件</td>
+              <td><span class="kbd">menu_new_chat</span></td>
+              <td>清空直聊记忆，开启新话题</td>
+            </tr>
+            <tr>
+              <td rowspan="4"><strong>第 3 栏：⚙️ 系统</strong></td>
+              <td>📊 运行状态</td>
+              <td>推送事件</td>
+              <td><span class="kbd">menu_status</span></td>
+              <td>发送当前在线状态、直聊轮数与近期记录卡</td>
+            </tr>
+            <tr>
+              <td>📦 仓库列表</td>
+              <td>推送事件</td>
+              <td><span class="kbd">menu_repos</span></td>
+              <td>热加载并列出全部业务代码仓库</td>
+            </tr>
+            <tr>
+              <td>🔑 鉴权检查</td>
+              <td>推送事件</td>
+              <td><span class="kbd">menu_auth</span></td>
+              <td>检查机器人与个人飞书授权有效性</td>
+            </tr>
+            <tr>
+              <td>❓ 使用帮助</td>
+              <td>推送事件</td>
+              <td><span class="kbd">menu_help</span></td>
+              <td>发送全功能速查帮助卡片</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+  (function () {
+    const searchInput = document.getElementById('searchInput');
+    const sections = Array.from(document.querySelectorAll('section.searchable'));
+    const emptyHint = document.getElementById('searchEmpty');
+    const navLinks = Array.from(document.querySelectorAll('.nav-list a'));
+
+    if (searchInput) {
+      searchInput.addEventListener('input', function () {
+        const q = searchInput.value.trim().toLowerCase();
+        let visibleCount = 0;
+        sections.forEach((sec) => {
+          if (!q) {
+            sec.classList.remove('hidden-by-search');
+            visibleCount += 1;
+            return;
+          }
+          const matched = sec.textContent.toLowerCase().includes(q);
+          sec.classList.toggle('hidden-by-search', !matched);
+          if (matched) visibleCount += 1;
+        });
+        if (emptyHint) {
+          emptyHint.style.display = q && visibleCount === 0 ? 'block' : 'none';
+        }
+      });
+    }
+
+    const trackedIds = navLinks
+      .map((a) => a.getAttribute('href'))
+      .filter((h) => h && h.startsWith('#'))
+      .map((h) => document.getElementById(h.slice(1)))
+      .filter(Boolean);
+
+    function updateActiveNav() {
+      const scrollY = window.scrollY + 120;
+      let currentId = trackedIds[0]?.id || '';
+      for (const el of trackedIds) {
+        if (el.offsetTop <= scrollY) {
+          currentId = el.id;
+        }
+      }
+      navLinks.forEach((a) => {
+        a.classList.toggle('active', a.getAttribute('href') === '#' + currentId);
+      });
+    }
+
+    window.addEventListener('scroll', updateActiveNav, { passive: true });
+    updateActiveNav();
+  })();
+</script>
+</body>
+</html>
