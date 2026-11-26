@@ -60,6 +60,22 @@ export const CARD_ACTIONS = Object.freeze({
   COPY_FOLLOWUP: 'copy_followup',
   RERUN_WITH_CONTEXT: 'rerun_with_context',
   IGNORE: 'ignore',
+  QUICK_PICK_RECENT_CONTACT: 'quick_pick_recent_contact',
+  SUBMIT_QUICK_LOOKUP: 'submit_quick_lookup',
+  SUBMIT_QUICK_CODE_QA: 'submit_quick_code_qa',
+  SUBMIT_QUICK_HANDOFF: 'submit_quick_handoff',
+});
+
+export const BOT_MENU_KEYS = Object.freeze({
+  LOOKUP_COLLEAGUE: 'menu_lookup_colleague',
+  CODE_QA: 'menu_code_qa',
+  CREATE_TASK: 'menu_create_task',
+  IDE_HANDOFF: 'menu_ide_handoff',
+  NEW_CHAT: 'menu_new_chat',
+  STATUS: 'menu_status',
+  REPOS: 'menu_repos',
+  AUTH: 'menu_auth',
+  HELP: 'menu_help',
 });
 
 export function resolveProjectPath(...segments) {

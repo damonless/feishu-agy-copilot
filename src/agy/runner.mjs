@@ -766,9 +766,14 @@ export class AgyRunner {
   }
 
   resetDirectChat() {
-    this._closeStreamSlot(this._chatSlot, { killIfPending: true, forceKill: true });
+    const resetErr = new AgyCancelledError('Direct chat session reset');
+    this._closeStreamSlot(this._chatSlot, {
+      killIfPending: true,
+      forceKill: true,
+      closeError: resetErr,
+    });
     for (const entry of [...this._chatSlot.queuedTurns]) {
-      entry.abort(new AgyCancelledError('Direct chat session reset'));
+      entry.abort(resetErr);
     }
     this._chatLastActiveAt = 0;
     this._chatSessionTurns = 0;
@@ -953,7 +958,7 @@ export class AgyRunner {
     return worker;
   }
 
-  _closeStreamSlot(slot, { killIfPending = false, forceKill = false } = {}) {
+  _closeStreamSlot(slot, { killIfPending = false, forceKill = false, closeError = null } = {}) {
     const worker = slot?.worker;
     if (!worker) {
       return;
@@ -965,7 +970,7 @@ export class AgyRunner {
       const pending = worker.pendingTurn;
       worker.pendingTurn = null;
       clearTimeout(pending.timer);
-      pending.reject(new Error('agy stream worker closed'));
+      pending.reject(closeError || new Error('agy stream worker closed'));
     }
     try {
       if (worker.child?.stdin && !worker.child.stdin.destroyed && !worker.child.stdin.writableEnded) {

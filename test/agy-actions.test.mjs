@@ -2567,6 +2567,24 @@ test('AgyRunner directChat uses isolated _chatSlot with multi-turn memory, idle 
     assert.equal(runner._chatWorker, null);
     assert.equal(spawns[2].child.killed, true);
     assert.equal(runner.getDirectChatStatus({ nowMs: () => fakeNow }).turns, 0);
+
+    // Calling resetDirectChat() while a turn is in-flight must reject with AgyCancelledError (NO one-shot fallback!)
+    const hangingRunner = new AgyRunner({
+      directChatMode: 'stream',
+      directChatSchemaPath: 'C:\\schemas\\direct-chat.schema.json',
+      spawnFn: () => {
+        const c = createMockChild();
+        spawns.push({ args: ['hanging'], child: c });
+        return c;
+      },
+    });
+    const spawnsBeforeHang = spawns.length;
+    const inFlightP = hangingRunner.directChat('still thinking...');
+    await new Promise((r) => setTimeout(r, 15));
+    hangingRunner.resetDirectChat();
+    await assert.rejects(inFlightP, (err) => err instanceof AgyCancelledError && err.isCancelled === true);
+    assert.equal(spawns.length, spawnsBeforeHang + 1, 'resetDirectChat must NOT trigger one-shot fallback');
+    hangingRunner.dispose();
   } finally {
     runner.dispose();
   }

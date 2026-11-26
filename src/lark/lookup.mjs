@@ -31,10 +31,106 @@ function makeRunUat(uatQueue) {
   return (fn) => (uatQueue && typeof uatQueue.run === 'function' ? uatQueue.run(fn) : fn());
 }
 
+function normalizeRepoMatchKey(str) {
+  return String(str ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fa5]/g, '');
+}
+
+export function matchRepoToken(token, repos = []) {
+  const q = typeof token === 'string' ? token.trim().toLowerCase() : '';
+  if (!q || !Array.isArray(repos) || repos.length === 0) {
+    return null;
+  }
+
+  // 1. Exact case-insensitive match on id or label
+  const exact = repos.filter((r) => {
+    const id = String(r?.id ?? '').trim().toLowerCase();
+    const label = String(r?.label ?? '').trim().toLowerCase();
+    return id === q || label === q;
+  });
+  if (exact.length === 1) return exact[0];
+
+  // 2. Normalized alphanumeric exact match (e.g. "ups13k" -> "UPS1-3K")
+  const normQ = normalizeRepoMatchKey(q);
+  if (normQ.length >= 2) {
+    const normExact = repos.filter((r) => {
+      const id = normalizeRepoMatchKey(r?.id);
+      const label = normalizeRepoMatchKey(r?.label);
+      return id === normQ || label === normQ;
+    });
+    if (normExact.length === 1) return normExact[0];
+  }
+
+  // 3. Unique prefix match (token >= 2 chars)
+  if (q.length >= 2) {
+    const prefix = repos.filter((r) => {
+      const id = String(r?.id ?? '').trim().toLowerCase();
+      const label = String(r?.label ?? '').trim().toLowerCase();
+      return id.startsWith(q) || label.startsWith(q);
+    });
+    if (prefix.length === 1) return prefix[0];
+  }
+
+  // 4. Unique substring match (token >= 3 chars, e.g. "3ku" -> "INV3KU")
+  if (q.length >= 3) {
+    const sub = repos.filter((r) => {
+      const id = String(r?.id ?? '').trim().toLowerCase();
+      const label = String(r?.label ?? '').trim().toLowerCase();
+      return id.includes(q) || label.includes(q);
+    });
+    if (sub.length === 1) return sub[0];
+  }
+
+  return null;
+}
+
+export function parseLookupBody(rawBody) {
+  const empty = { isLookup: false, targetQuery: '', focusHint: '', explicitGroup: false };
+  if (typeof rawBody !== 'string') return empty;
+  let body = rawBody.trim();
+  if (body.startsWith('@') || body.startsWith('＠')) {
+    body = body.slice(1).trim();
+  }
+  if (!body) return empty;
+
+  let explicitGroup = false;
+  if (body.startsWith('群:') || body.startsWith('群：')) {
+    explicitGroup = true;
+    body = body.slice(2).trim();
+  }
+  if (!body) return empty;
+
+  const match = body.match(/^(\S+)(?:\s+([\s\S]+))?$/);
+  if (!match) return empty;
+
+  const targetQuery = match[1];
+  const focusHint = (match[2] || '').trim();
+  if (
+    targetQuery.length < 1 ||
+    targetQuery.length > 25 ||
+    /https?:\/\//i.test(targetQuery) ||
+    /[\r\n]/.test(targetQuery)
+  ) {
+    return empty;
+  }
+
+  return {
+    isLookup: true,
+    targetQuery,
+    focusHint,
+    explicitGroup,
+  };
+}
+
 export function parseLookupQuery(rawText) {
   const empty = { isLookup: false, targetQuery: '', focusHint: '', explicitGroup: false };
   if (typeof rawText !== 'string') return empty;
-  const trimmed = rawText.trim();
+  let trimmed = rawText.trim();
+  if (trimmed.startsWith('@') || trimmed.startsWith('＠')) {
+    trimmed = trimmed.slice(1).trim();
+  }
   if (
     !trimmed ||
     trimmed.startsWith('/') ||
@@ -68,6 +164,98 @@ export function parseLookupQuery(rawText) {
     focusHint,
     explicitGroup,
   };
+}
+
+export function parseDmCommand(rawText, repos = []) {
+  if (typeof rawText !== 'string') {
+    return { kind: 'empty' };
+  }
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { kind: 'empty' };
+  }
+
+  // 1. Slash commands: /status, /repos, /auth, /help, /new
+  if (/^\/(status|repos|auth|help|new)(?:\s|$)/i.test(trimmed)) {
+    const command = trimmed.split(/\s+/)[0].toLowerCase();
+    return { kind: 'slash', command };
+  }
+
+  const firstChar = trimmed[0];
+
+  // 2. @ / ＠ colleague or group lookup
+  if (firstChar === '@' || firstChar === '＠') {
+    const body = trimmed.slice(1).trim();
+    if (!body) {
+      return { kind: 'lookup_panel' };
+    }
+    const parsed = parseLookupBody(body);
+    if (!parsed.isLookup) {
+      return {
+        kind: 'lookup_panel',
+        notice: '⚠️ 未能解析查找对象，请在下方输入同事姓名或群名称（如 `张三` 或 `群:技术支持群`）。',
+      };
+    }
+    return { kind: 'lookup', query: parsed, rawBody: body };
+  }
+
+  // 3. # / ＃ Code QA shortcut
+  if (firstChar === '#' || firstChar === '＃') {
+    const body = trimmed.slice(1).trim();
+    if (!body) {
+      return { kind: 'code_qa_panel' };
+    }
+    const m = body.match(/^(\S+)(?:\s+([\s\S]+))?$/);
+    const firstToken = m ? m[1] : body;
+    const rest = m ? (m[2] || '').trim() : '';
+    const matchedRepo = matchRepoToken(firstToken, repos);
+    if (matchedRepo && rest) {
+      return { kind: 'code_qa_direct', repo: matchedRepo, question: rest };
+    }
+    if (matchedRepo && !rest) {
+      return { kind: 'code_qa_panel', preselectedRepoId: matchedRepo.id };
+    }
+    return { kind: 'code_qa_auto', question: body };
+  }
+
+  // 4. ! / ！ One-line task creation
+  if (firstChar === '!' || firstChar === '！') {
+    const body = trimmed.slice(1).trim();
+    if (!body) {
+      return { kind: 'task_panel' };
+    }
+    return { kind: 'task_quick', text: body };
+  }
+
+  // 5. ~ / ～ Direct IDE Deep Handoff
+  if (firstChar === '~' || firstChar === '～') {
+    const body = trimmed.slice(1).trim();
+    if (!body) {
+      return { kind: 'handoff_panel' };
+    }
+    const m = body.match(/^(\S+)(?:\s+([\s\S]+))?$/);
+    const firstToken = m ? m[1] : body;
+    const rest = m ? (m[2] || '').trim() : '';
+    const matchedRepo = matchRepoToken(firstToken, repos);
+    if (matchedRepo && rest) {
+      return { kind: 'handoff_direct', repo: matchedRepo, question: rest };
+    }
+    if (matchedRepo && !rest) {
+      return { kind: 'handoff_panel', preselectedRepoId: matchedRepo.id };
+    }
+    return { kind: 'handoff_panel', prefilledQuestion: body };
+  }
+
+  // 6. Media/Link Boundary: unprefixed text containing Feishu docx/wiki/sheets/base links -> triage pipeline
+  if (
+    extractFeishuDocUrls(trimmed).length > 0 ||
+    extractFeishuSheetOrBaseUrls(trimmed).length > 0
+  ) {
+    return { kind: 'media_triage', text: trimmed };
+  }
+
+  // 7. Default: Direct chat with Joey
+  return { kind: 'direct_chat', text: trimmed };
 }
 
 function unwrapUsers(res) {

@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { CASE_STATES, CARD_ACTIONS, INTENTS } from '../src/types.mjs';
+import { BOT_MENU_KEYS, CASE_STATES, CARD_ACTIONS, INTENTS } from '../src/types.mjs';
 import { CopilotDb } from '../src/store/db.mjs';
 import { SingleFlightQueue } from '../src/core/locks.mjs';
 import { FlagPoller } from '../src/lark/flag-poller.mjs';
@@ -35,6 +35,15 @@ function createTempConfigFile(repos, extraConfig = {}) {
     flagPoller: { enabled: true, intervalMs: 60000, ...(extraConfig.flagPoller || {}) },
     debounce: { textMs: 15, mediaMs: 25, maxWaitMs: 60, ...(extraConfig.debounce || {}) },
     triage: { mode: 'stream', model: 'gemini-3.8-flash-low', timeoutMs: 5000, recycleAfterTurns: 10 },
+    directChat: {
+      mode: 'stream',
+      model: 'gemini-4-hydrogen-low',
+      timeoutMs: 5000,
+      maxTurns: 10,
+      idleTimeoutMs: 1800000,
+      thinkingEmoji: 'THINKING',
+      ...(extraConfig.directChat || {}),
+    },
     codeQa: { model: 'claude-sonnet-5-5-medium', timeoutMs: 5000 },
     ideHandoff: {
       handoffDir: path.join(dir, 'handoffs'),
@@ -61,6 +70,7 @@ function createTempConfigFile(repos, extraConfig = {}) {
 
 function createHarness({
   triageHandler,
+  directChatHandler,
   extractDemandWindowHandler,
   analyzeHandler,
   mgetHandler,
@@ -69,6 +79,8 @@ function createHarness({
   searchUsersHandler,
   searchChatsHandler,
   sendPlainTextHandler,
+  addReactionHandler,
+  deleteReactionHandler,
   authStatusHandler,
   createTaskHandler,
   gitManager,
@@ -86,9 +98,14 @@ function createHarness({
   const sentCards = [];
   const patchedCards = [];
   const sentPlainTexts = [];
+  const reactionsAdded = [];
+  const reactionsDeleted = [];
   const createdTasks = [];
   const clipboardWrites = [];
   const triageCalls = [];
+  const directChatCalls = [];
+  let directChatResets = 0;
+  let directChatTurns = 0;
   const demandWindowCalls = [];
   const analyzeCalls = [];
   const cancelCalls = [];
@@ -230,6 +247,20 @@ function createHarness({
       if (sendPlainTextHandler) return sendPlainTextHandler(opts);
       return { ok: true, data: { ok: true, data: { message_id: `om_txt_${sentPlainTexts.length}` } } };
     },
+    async addMessageReaction(opts) {
+      reactionsAdded.push(opts);
+      if (addReactionHandler) return addReactionHandler(opts);
+      return {
+        ok: true,
+        reactionId: `react_${reactionsAdded.length}`,
+        data: { data: { reaction_id: `react_${reactionsAdded.length}` } },
+      };
+    },
+    async deleteMessageReaction(opts) {
+      reactionsDeleted.push(opts);
+      if (deleteReactionHandler) return deleteReactionHandler(opts);
+      return { ok: true, data: { code: 0 } };
+    },
     async mgetMessages(opts) {
       if (mgetHandler) return mgetHandler(opts);
       return { ok: true, data: { ok: true, data: { messages: [] } } };
@@ -318,6 +349,36 @@ function createHarness({
         },
       };
     },
+    async directChat(promptOrBuilder, opts = {}) {
+      const isFirstTurn = directChatTurns === 0;
+      const prompt =
+        typeof promptOrBuilder === 'function'
+          ? promptOrBuilder({ isFirstTurn })
+          : String(promptOrBuilder ?? '');
+      directChatCalls.push({ prompt, isFirstTurn, opts });
+      directChatTurns += 1;
+      if (directChatHandler) {
+        return directChatHandler(prompt, { isFirstTurn, turn: directChatTurns, opts });
+      }
+      return {
+        conversationId: 'conv_chat_mock',
+        reply: `直聊回复 #${directChatTurns}`,
+        turns: directChatTurns,
+        maxTurns: config.directChat?.maxTurns ?? 10,
+      };
+    },
+    resetDirectChat() {
+      directChatResets += 1;
+      directChatTurns = 0;
+    },
+    getDirectChatStatus() {
+      return {
+        active: directChatTurns > 0,
+        turns: directChatTurns,
+        maxTurns: config.directChat?.maxTurns ?? 10,
+        model: config.directChat?.model || 'gemini-4-hydrogen-low',
+      };
+    },
     async extractDemandWindow(prompt) {
       demandWindowCalls.push(prompt);
       if (extractDemandWindowHandler) {
@@ -395,9 +456,15 @@ function createHarness({
     sentCards,
     patchedCards,
     sentPlainTexts,
+    reactionsAdded,
+    reactionsDeleted,
     createdTasks,
     clipboardWrites,
     triageCalls,
+    directChatCalls,
+    get directChatResets() {
+      return directChatResets;
+    },
     demandWindowCalls,
     analyzeCalls,
     cancelCalls,
@@ -1025,7 +1092,7 @@ test('REANALYZE (with & without repo_id), SWITCH_REPO, IGNORE, and >900-char rep
       sender_id: OWNER_ID,
       sender_type: 'user',
       message_type: 'text',
-      content: '帮我排查下 E03 母线过压故障',
+      content: '帮我排查下 E03 母线过压故障 https://corp.feishu.cn/docx/FaultDoc1',
       create_time: '1000',
     });
     await sleep(60);
@@ -1127,8 +1194,8 @@ test('REANALYZE (with & without repo_id), SWITCH_REPO, IGNORE, and >900-char rep
       chat_type: 'p2p',
       sender_id: OWNER_ID,
       sender_type: 'user',
-      message_type: 'text',
-      content: '收到谢谢',
+      message_type: 'post',
+      content: '收到谢谢 [image]',
       create_time: '2000',
     });
     await sleep(60);
@@ -1734,7 +1801,7 @@ test('DM Lookup Main Flow: elastic NEED_MORE_HISTORY -> PENDING_APPROVAL -> APPR
       sender_id: OWNER_ID,
       sender_type: 'user',
       message_type: 'text',
-      content: '张三 E03报错',
+      content: '@张三 E03报错',
       create_time: String(nowMs),
     });
 
@@ -1889,7 +1956,7 @@ test('DM Lookup Ambiguous -> PICK_LOOKUP_TARGET -> CONVERT_TO_CODE_QA / CONVERT_
       sender_id: OWNER_ID,
       sender_type: 'user',
       message_type: 'text',
-      content: '王',
+      content: '@王',
     });
 
     const ambigCase = h.db.listRecentCases(5)[0];
@@ -1946,7 +2013,7 @@ test('DM Lookup Ambiguous -> PICK_LOOKUP_TARGET -> CONVERT_TO_CODE_QA / CONVERT_
       sender_id: OWNER_ID,
       sender_type: 'user',
       message_type: 'text',
-      content: '无私聊',
+      content: '@无私聊',
     });
     await h.orchestrator.handleMessage({
       message_id: 'om_notfound_1',
@@ -1955,7 +2022,7 @@ test('DM Lookup Ambiguous -> PICK_LOOKUP_TARGET -> CONVERT_TO_CODE_QA / CONVERT_
       sender_id: OWNER_ID,
       sender_type: 'user',
       message_type: 'text',
-      content: '不存在的人',
+      content: '@不存在的人',
     });
     const recentAfterLookup = h.db.listRecentCases(5);
     assert.equal(recentAfterLookup[0].state, CASE_STATES.IGNORED);
@@ -2135,7 +2202,7 @@ test('Fixes P1/P2: auth needs_refresh, REANALYZE failed lookup/LOAD_MORE_HISTORY
         sender_id: OWNER_ID,
         sender_type: 'user',
         message_type: 'text',
-        content: '李四 CAN丢包',
+        content: '@李四 CAN丢包',
         create_time: String(nowMs),
       });
 
@@ -2271,7 +2338,7 @@ test('Fixes P1/P2: auth needs_refresh, REANALYZE failed lookup/LOAD_MORE_HISTORY
         sender_id: OWNER_ID,
         sender_type: 'user',
         message_type: 'text',
-        content: '王五',
+        content: '@王五',
         create_time: String(nowMs),
       });
 
@@ -2425,7 +2492,7 @@ test('Fixes P1/P2: auth needs_refresh, REANALYZE failed lookup/LOAD_MORE_HISTORY
         sender_id: OWNER_ID,
         sender_type: 'user',
         message_type: 'text',
-        content: '赵六 母线欠压',
+        content: '@赵六 母线欠压',
         create_time: String(nowMs + 2000),
       });
       const zhaoCase = h.db.listRecentCases(5).find((x) => x.source_msg_id === 'om_lookup_dedup');
@@ -2545,7 +2612,7 @@ test('Fix 2 & Fix 3: post DM slash/lookup routing (media post excluded), NO_ACTI
     assert.equal(h.sentCards.length, 1);
     assert.equal(h.sentCards[0].card.header.title.content, 'Joey Copilot 运行状态');
 
-    // 2. DM lookup "张峰" sent as message_type: 'post' triggers handleLookupQuery & NO_ACTIVE_DEMAND card
+    // 2. DM lookup "@张峰" sent as message_type: 'post' triggers handleLookupQuery & NO_ACTIVE_DEMAND card
     await h.orchestrator.handleMessage({
       message_id: 'om_post_lookup',
       chat_id: 'oc_dm_owner',
@@ -2553,7 +2620,7 @@ test('Fix 2 & Fix 3: post DM slash/lookup routing (media post excluded), NO_ACTI
       sender_id: OWNER_ID,
       sender_type: 'user',
       message_type: 'post',
-      content: '张峰',
+      content: '@张峰',
       create_time: String(nowMs + 100),
     });
     assert.equal(h.triageCalls.length, 0);
@@ -2627,7 +2694,7 @@ test('Fix 2 & Fix 3: post DM slash/lookup routing (media post excluded), NO_ACTI
       sender_id: OWNER_ID,
       sender_type: 'user',
       message_type: 'post',
-      content: '张峰',
+      content: '@张峰',
       create_time: String(nowMs + 400),
     });
     const fallbackNoDemandPatch = h.patchedCards
@@ -2838,7 +2905,7 @@ test('Provenance coverage across post slash with media, group @Joey, p2p merge_f
       sender_id: OWNER_ID,
       sender_type: 'user',
       message_type: 'text',
-      content: '帮忙看看这段报错日志内容比较长超过三十字避免走短文本查找分支进入正常分拣流程',
+      content: '帮忙看看这段报错文档 https://corp.feishu.cn/docx/ReanalyzeDoc1 进入正常分拣流程',
       create_time: '3000',
     });
     await sleep(45);
@@ -2867,7 +2934,7 @@ test('Provenance coverage across post slash with media, group @Joey, p2p merge_f
       sender_id: OWNER_ID,
       sender_type: 'user',
       message_type: 'text',
-      content: '查无此人',
+      content: '@查无此人',
     });
     assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：查找：查无此人'));
 
@@ -2880,7 +2947,7 @@ test('Provenance coverage across post slash with media, group @Joey, p2p merge_f
       sender_id: OWNER_ID,
       sender_type: 'user',
       message_type: 'text',
-      content: '空会话对象',
+      content: '@空会话对象',
     });
     assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：查找：空会话对象'));
 
@@ -2892,7 +2959,7 @@ test('Provenance coverage across post slash with media, group @Joey, p2p merge_f
       sender_id: OWNER_ID,
       sender_type: 'user',
       message_type: 'text',
-      content: '李',
+      content: '@李',
     });
     const pickCase = h.db.listRecentCases(10).find((c) => c.source_msg_id === 'om_lk_pick_nop2p');
     await h.orchestrator.handleCardAction({
@@ -3395,7 +3462,7 @@ test('Phase B-5: Real temp git repo E2E (dirty worktree isolation, Chinese branc
       sender_id: OWNER_ID,
       sender_type: 'user',
       message_type: 'text',
-      content: '天科同事 E03',
+      content: '@天科同事 E03',
       create_time: String(nowMs),
     });
 
@@ -4135,7 +4202,7 @@ test('GATE-2 & GATE-4: _analyzeCaseRepo passes extraAddDirs only when attachment
       sender_id: OWNER_ID,
       sender_type: 'user',
       message_type: 'text',
-      content: '张三',
+      content: '@张三',
       create_time: '5000',
     });
 
@@ -5337,6 +5404,829 @@ test('Stage3-6: SELECT_BRANCH guards stale repo, serializes rapid clicks/HANDOFF
     await Promise.allSettled([...h.orchestrator._inFlightTasks]);
     assert.equal(h.db.getCase(c2.case_id).state, CASE_STATES.COMPLETED);
     assert.equal(h.patchedCards.at(-1).card.header.title.content, '🚀 已转交 Antigravity 深度排查');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('AC-01..06: DM direct chat (short/long/multiline), strict media/link boundary, thinking reaction add+cleanup on success/error, and /new + /status + /help', async () => {
+  let failDirectChatOnce = false;
+  let failReactionOnce = false;
+
+  const h = createHarness({
+    addReactionHandler: async (opts) => {
+      if (failReactionOnce) {
+        failReactionOnce = false;
+        throw new Error('transient reaction failure');
+      }
+      return { ok: true, reactionId: `r_${opts.messageId}` };
+    },
+    directChatHandler: async (prompt, { turn }) => {
+      if (failDirectChatOnce) {
+        failDirectChatOnce = false;
+        const err = new Error('direct chat timeout');
+        err.isTimeout = true;
+        throw err;
+      }
+      return {
+        conversationId: 'conv_chat_ac',
+        reply: `Joey纯文本回答#${turn}`,
+        turns: turn,
+        maxTurns: 10,
+      };
+    },
+  });
+
+  try {
+    h.orchestrator.start();
+
+    // 1. Short unprefixed text -> Direct Chat plain text (NO card, NO triage, NO debounce)
+    await h.orchestrator.handleMessage({
+      message_id: 'om_dc_1',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '张三',
+    });
+    assert.equal(h.directChatCalls.length, 1);
+    assert.equal(h.directChatCalls[0].isFirstTurn, true);
+    assert.ok(h.directChatCalls[0].prompt.includes('repo-ups | 6-10k-ups-hv-single'));
+    assert.equal(h.sentCards.length, 0, 'Direct chat must never wrap reply in Card 2.0');
+    assert.equal(h.triageCalls.length, 0);
+    assert.equal(h.sentPlainTexts.length, 1);
+    assert.equal(h.sentPlainTexts[0].text, 'Joey纯文本回答#1');
+    assert.deepEqual(h.reactionsAdded[0], { messageId: 'om_dc_1', emojiType: 'THINKING' });
+    assert.deepEqual(h.reactionsDeleted[0], { messageId: 'om_dc_1', reactionId: 'r_om_dc_1' });
+
+    // 2. Long multi-line unprefixed text WITHOUT Feishu doc links -> STILL Direct Chat (Turn 2)
+    await h.orchestrator.handleMessage({
+      message_id: 'om_dc_2',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '这是一段很长的多行纯文本说明，超过五十个字也不应该进入原分拣流。\n请顺便总结下重点。',
+    });
+    assert.equal(h.directChatCalls.length, 2);
+    assert.equal(h.directChatCalls[1].isFirstTurn, false);
+    assert.equal(h.sentPlainTexts[1].text, 'Joey纯文本回答#2');
+
+    // 3. Direct chat timeout STILL deletes thinking reaction in finally and sends friendly fallback plain text
+    failDirectChatOnce = true;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_dc_err',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '这条会触发超时',
+    });
+    assert.equal(h.reactionsAdded.at(-1).messageId, 'om_dc_err');
+    assert.equal(h.reactionsDeleted.at(-1).reactionId, 'r_om_dc_err');
+    assert.ok(h.sentPlainTexts.at(-1).text.includes('超时'));
+
+    // 4. Reaction API failure is strictly non-fatal and chat reply still succeeds
+    failReactionOnce = true;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_dc_noreact',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '表情失败也要正常回复',
+    });
+    assert.ok(h.sentPlainTexts.at(-1).text.startsWith('Joey纯文本回答#'));
+
+    // 5. /status shows direct chat status; /new resets direct chat slot; /help shows new symbol guide
+    await h.orchestrator.handleMessage({
+      message_id: 'om_slash_status_ac',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '/status',
+    });
+    assert.ok(JSON.stringify(h.sentCards.at(-1).card).includes('直聊记忆'));
+
+    await h.orchestrator.handleMessage({
+      message_id: 'om_slash_new_ac',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '/new',
+    });
+    assert.equal(h.directChatResets, 1);
+    assert.ok(h.sentPlainTexts.at(-1).text.includes('新对话'));
+
+    await h.orchestrator.handleMessage({
+      message_id: 'om_slash_help_ac',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '/help',
+    });
+    const helpJson = JSON.stringify(h.sentCards.at(-1).card);
+    assert.ok(helpJson.includes('/new'));
+    assert.ok(helpJson.includes('#仓名 问题'));
+    assert.ok(helpJson.includes('!事项'));
+    assert.ok(helpJson.includes('~仓名 问题'));
+
+    // 6. Media & Feishu link boundary -> enters debouncer -> triage (NEVER direct chat)
+    const directCountBeforeMedia = h.directChatCalls.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_doc_boundary',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '看下这个飞书文档 https://corp.feishu.cn/docx/BoundaryDoc1',
+      create_time: '1000',
+    });
+    await sleep(60);
+    assert.equal(h.directChatCalls.length, directCountBeforeMedia);
+    assert.equal(h.triageCalls.length, 1);
+
+    await h.orchestrator.handleMessage({
+      message_id: 'om_img_boundary',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'image',
+      content: JSON.stringify({ image_key: 'img_b1' }),
+      create_time: '2000',
+    });
+    await sleep(60);
+    assert.equal(h.directChatCalls.length, directCountBeforeMedia);
+    assert.equal(h.triageCalls.length, 2);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('AC-07..09: @ / ＠ empty picker card, SQLite recent contacts, quick-pick callback, card search box, and duplicate click guard', async () => {
+  const nowMs = Date.now();
+  let dwCalls = 0;
+
+  const h = createHarness({
+    searchUsersHandler: async ({ query }) => {
+      if (query === '陈工') {
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            data: {
+              users: [
+                {
+                  open_id: 'ou_chengong',
+                  p2p_chat_id: 'oc_p2p_chen',
+                  localized_name: '陈工',
+                  department: '硬件部',
+                },
+              ],
+            },
+          },
+        };
+      }
+      return { ok: true, data: { ok: true, data: { users: [] } } };
+    },
+    searchChatsHandler: async ({ query }) => {
+      if (query === '技术群') {
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            data: {
+              items: [{ chat_id: 'oc_grp_tech', name: '技术群', chat_status: 'normal' }],
+            },
+          },
+        };
+      }
+      return { ok: true, data: { ok: true, data: { items: [] } } };
+    },
+    listChatHandler: async () => ({
+      ok: true,
+      data: {
+        ok: true,
+        data: {
+          messages: [
+            {
+              message_id: 'om_cg_1',
+              sender_id: 'ou_chengong',
+              sender_name: '陈工',
+              message_type: 'text',
+              content: '请问 CT3K 欠压保护点是多少？',
+              create_time: String(nowMs - 10000),
+            },
+          ],
+          has_more: false,
+          page_token: '',
+        },
+      },
+    }),
+    extractDemandWindowHandler: async () => {
+      dwCalls += 1;
+      return {
+        conversationId: `conv_dw_at_${dwCalls}`,
+        structured: {
+          decision: INTENTS.READY_CODE_QA,
+          start_message_id: 'om_cg_1',
+          end_message_id: 'om_cg_1',
+          time_range_label: '刚刚',
+          problem_summary: 'CT3K 欠压保护点询问',
+          demand_summary: '查询欠压保护阈值',
+          recommended_repo_ids: ['repo-ups'],
+          recommendation_reason: '匹配 UPS',
+          missing_info: [],
+          suggested_followup_reply: '',
+          task_draft: { summary: '', description: '', due_iso: '' },
+          confidence: 'HIGH',
+        },
+      };
+    },
+  });
+
+  try {
+    h.orchestrator.start();
+
+    // 1. Fullwidth ＠陈工 triggers lookup AND records recent contact in SQLite
+    await h.orchestrator.handleMessage({
+      message_id: 'om_at_fw_1',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '＠陈工 欠压',
+    });
+    assert.equal(dwCalls, 1);
+    const recents = h.db.listRecentContacts(6);
+    assert.equal(recents.length, 1);
+    assert.equal(recents[0].label, '陈工');
+    assert.equal(recents[0].department, '硬件部');
+
+    // 2. Fallback to group search when user search returns empty (@技术群)
+    await h.orchestrator.handleMessage({
+      message_id: 'om_at_grp_fb',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '@技术群',
+    });
+    assert.equal(dwCalls, 2);
+    assert.equal(h.db.listRecentContacts(6).length, 2);
+
+    // 3. Empty '@' opens Colleague Quick-Picker Card containing the recent contacts + search form
+    await h.orchestrator.handleMessage({
+      message_id: 'om_at_empty',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '@',
+    });
+    const pickerCard = h.sentCards.at(-1);
+    assert.equal(pickerCard.card.header.title.content, '🔍 找同事 / 查群');
+    assert.ok(JSON.stringify(pickerCard.card).includes('陈工'));
+    assert.ok(JSON.stringify(pickerCard.card).includes('[群] 技术群'));
+
+    // 4. Clicking QUICK_PICK_RECENT_CONTACT via sync callback updates card and runs demand window
+    const syncPick = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: pickerCard.messageId,
+      chat_id: 'oc_dm_owner',
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.QUICK_PICK_RECENT_CONTACT,
+        kind: 'p2p',
+        chatId: 'oc_p2p_chen',
+        userId: 'ou_chengong',
+        label: '陈工',
+        department: '硬件部',
+      }),
+    });
+    assert.equal(syncPick?.card?.header?.title?.content, '正在拉取聊天记录');
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    assert.equal(dwCalls, 3);
+    assert.equal(h.db.listRecentContacts(6).find((c) => c.label === '陈工').hitCount, 2);
+
+    // 5. Duplicate click on the already-consumed quick-picker card is safely deduplicated
+    const dupPick = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: pickerCard.messageId,
+      chat_id: 'oc_dm_owner',
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.QUICK_PICK_RECENT_CONTACT,
+        kind: 'p2p',
+        chatId: 'oc_p2p_chen',
+        userId: 'ou_chengong',
+        label: '陈工',
+      }),
+    });
+    assert.equal(dupPick?.toast?.content, '正在处理中，请稍候');
+    assert.equal(dwCalls, 3);
+
+    // 6. Submitting search form on a fresh quick-picker card (first invalid -> warning, then valid -> resolves)
+    await h.orchestrator.handleMessage({
+      message_id: 'om_at_empty_2',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '＠',
+    });
+    const pickerCard2 = h.sentCards.at(-1);
+
+    const invalidSubmit = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: pickerCard2.messageId,
+      chat_id: 'oc_dm_owner',
+      action_name: CARD_ACTIONS.SUBMIT_QUICK_LOOKUP,
+      form_value: JSON.stringify({ lookup_query: '   ' }),
+    });
+    assert.equal(invalidSubmit?.toast?.type, 'warning');
+
+    const validSubmit = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: pickerCard2.messageId,
+      chat_id: 'oc_dm_owner',
+      action_name: CARD_ACTIONS.SUBMIT_QUICK_LOOKUP,
+      form_value: JSON.stringify({ lookup_query: '陈工 E03' }),
+    });
+    assert.equal(validSubmit?.card?.header?.title?.content, '正在查找会话对象');
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    assert.equal(dwCalls, 4);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('AC-10..15: # Code QA (direct & auto & panel), ! Quick Task (extract, fallback, empty panel), and ~ IDE Handoff (direct & panel)', async () => {
+  let triageMode = 'recommend';
+  const h = createHarness({
+    triageHandler: async () => {
+      if (triageMode === 'task_fail') {
+        throw new Error('transient task extract failure');
+      }
+      if (triageMode === 'task_ok') {
+        return {
+          conversationId: 'conv_quick_task',
+          structured: {
+            intent: INTENTS.READY_TASK,
+            summary: '整理 CT3K 过压测试报告',
+            missing_info: [],
+            suggested_followup_reply: '',
+            task_draft: {
+              summary: '整理 CT3K 过压测试报告',
+              description: '本周五前整理完发给硬件组',
+              due_iso: '2026-11-27',
+            },
+            confidence: 'HIGH',
+            recommended_repo_ids: [],
+            recommendation_reason: '',
+            branch_hints: [],
+          },
+        };
+      }
+      return {
+        conversationId: 'conv_hash_auto',
+        structured: {
+          intent: INTENTS.IGNORE, // Even if triage says IGNORE, explicit # must still open approval card!
+          summary: '排查过压保护点',
+          missing_info: [],
+          suggested_followup_reply: '',
+          task_draft: { summary: '', description: '', due_iso: '' },
+          confidence: 'HIGH',
+          recommended_repo_ids: ['repo-ups'],
+          recommendation_reason: '匹配 UPS 固件',
+          branch_hints: ['Dev_zy'],
+        },
+      };
+    },
+  });
+
+  try {
+    h.orchestrator.start();
+
+    // 1. #repo-ups question (unique repo match) -> bypasses approval card, runs analyzeCode directly -> PENDING_REPLY_REVIEW
+    await h.orchestrator.handleMessage({
+      message_id: 'om_hash_direct',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '＃repo-ups E03 保护阈值是多少？',
+    });
+    assert.equal(h.analyzeCalls.length, 1);
+    const directQaCase = h.db.listRecentCases(5).find((c) => c.source_msg_id === 'om_hash_direct');
+    assert.equal(directQaCase.state, CASE_STATES.PENDING_REPLY_REVIEW);
+    assert.equal(directQaCase.repo_id, 'repo-ups');
+
+    // 2. #question (no unique leading repo) -> auto-recommends and lands on PENDING_APPROVAL
+    triageMode = 'recommend';
+    await h.orchestrator.handleMessage({
+      message_id: 'om_hash_auto',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '#E03 母线过压怎么触发的？',
+    });
+    const autoQaCase = h.db.listRecentCases(5).find((c) => c.source_msg_id === 'om_hash_auto');
+    assert.equal(autoQaCase.state, CASE_STATES.PENDING_APPROVAL);
+    assert.equal(autoQaCase.payload.recommendedRepoId, 'repo-ups');
+
+    // 3. Empty '#' -> buildQuickCodeQaCard; submitting with repo-wt runs direct Code QA
+    await h.orchestrator.handleMessage({
+      message_id: 'om_hash_panel',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '#',
+    });
+    const qaPanel = h.sentCards.at(-1);
+    assert.equal(qaPanel.card.header.title.content, '💻 快速查代码');
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: qaPanel.messageId,
+      chat_id: 'oc_dm_owner',
+      action_name: CARD_ACTIONS.SUBMIT_QUICK_CODE_QA,
+      form_value: JSON.stringify({
+        repo_id: 'repo-wt',
+        branch_hint: 'Debug_WT_CAN',
+        question: '核对 CAN 丢包重发计数',
+      }),
+    });
+    assert.equal(h.analyzeCalls.length, 2);
+    assert.ok(h.analyzeCalls[1].repoPath.includes('repo-wt'));
+
+    // 4. !事项 (fullwidth ！) -> extracts task draft -> PENDING_TASK_CONFIRM -> CONFIRM_CREATE_TASK
+    triageMode = 'task_ok';
+    await h.orchestrator.handleMessage({
+      message_id: 'om_bang_ok',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '！本周五前整理 CT3K 过压测试报告',
+    });
+    const bangCase = h.db.listRecentCases(5).find((c) => c.source_msg_id === 'om_bang_ok');
+    assert.equal(bangCase.state, CASE_STATES.PENDING_TASK_CONFIRM);
+    assert.equal(bangCase.triage.task_draft.due_iso, '2026-11-27');
+
+    // 5. !事项 when LLM fails -> gracefully falls back to literal text confirmation card
+    triageMode = 'task_fail';
+    await h.orchestrator.handleMessage({
+      message_id: 'om_bang_fb',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '!回电话给硬件组确认散热方案',
+    });
+    const bangFbCase = h.db.listRecentCases(5).find((c) => c.source_msg_id === 'om_bang_fb');
+    assert.equal(bangFbCase.state, CASE_STATES.PENDING_TASK_CONFIRM);
+    assert.equal(bangFbCase.triage.task_draft.summary, '回电话给硬件组确认散热方案');
+
+    // 6. Empty '!' -> blank PENDING_TASK_CONFIRM card ready to fill
+    await h.orchestrator.handleMessage({
+      message_id: 'om_bang_empty',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '!',
+    });
+    const blankTaskCase = h.db.listRecentCases(5).find((c) => c.source_msg_id === 'om_bang_empty');
+    assert.equal(blankTaskCase.state, CASE_STATES.PENDING_TASK_CONFIRM);
+    assert.equal(h.sentCards.at(-1).card.header.title.content, '待办任务预览');
+
+    // 7. ~repo-ups question -> immediate IDE Handoff (file + clipboard + COMPLETED card)
+    await h.orchestrator.handleMessage({
+      message_id: 'om_tilde_direct',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '～repo-ups 深度追踪满载切换继电器时序',
+    });
+    const handoffCase = h.db.listRecentCases(5).find((c) => c.source_msg_id === 'om_tilde_direct');
+    assert.equal(handoffCase.state, CASE_STATES.COMPLETED);
+    assert.ok(fs.existsSync(handoffCase.payload.deepHandoff.filePath));
+    assert.equal(h.clipboardWrites.length, 1);
+    assert.equal(h.sentCards.at(-1).card.header.title.content, '🚀 已转交 Antigravity 深度排查');
+
+    // 8. ~question without repo -> Quick Handoff Card with prefilled question; submit executes handoff
+    await h.orchestrator.handleMessage({
+      message_id: 'om_tilde_panel',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '~深入排查并机环流问题',
+    });
+    const handoffPanel = h.sentCards.at(-1);
+    assert.equal(handoffPanel.card.header.title.content, '🚀 转交本机 IDE 深度排查');
+    assert.ok(JSON.stringify(handoffPanel.card).includes('深入排查并机环流问题'));
+
+    const syncHandoff = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: handoffPanel.messageId,
+      chat_id: 'oc_dm_owner',
+      action_name: CARD_ACTIONS.SUBMIT_QUICK_HANDOFF,
+      form_value: JSON.stringify({
+        repo_id: 'repo-wt',
+        branch_hint: '',
+        question: '深入排查并机环流问题',
+      }),
+    });
+    assert.equal(syncHandoff?.card?.header?.title?.content, '🚀 已转交 Antigravity 深度排查');
+    assert.equal(h.clipboardWrites.length, 2);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('AC-16 & AC-17: Quoted reply continuation (case cards + direct chat cache/mget) and 3-column bot_menu dispatch + auth + dedup', async () => {
+  const h = createHarness({
+    mgetHandler: async ({ messageIds }) => ({
+      ok: true,
+      data: {
+        ok: true,
+        data: {
+          messages: [
+            {
+              message_id: messageIds[0],
+              msg_type: 'text',
+              content: '从飞书拉回的旧消息：母线采样比例是 1:200',
+            },
+          ],
+        },
+      },
+    }),
+    directChatHandler: async (prompt, { turn }) => ({
+      conversationId: 'conv_quote',
+      reply: `引用直聊回答#${turn}`,
+      turns: turn,
+      maxTurns: 10,
+    }),
+  });
+
+  try {
+    h.orchestrator.start();
+
+    // 1. Quoted reply on PENDING_CLARIFY card -> appends ownerNotes and auto-reruns triage
+    const clarifyCase = h.db.createCase({
+      state: CASE_STATES.PENDING_CLARIFY,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_clarify_src',
+      inbox_card_msg_id: 'om_card_clarify_q',
+      payload: { trigger: 'message', ownerNotes: '', enriched: { combinedText: '客户报E03', attachments: [] } },
+    });
+    await h.orchestrator.handleMessage({
+      message_id: 'om_q_clarify',
+      parent_id: 'om_card_clarify_q',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '补充：是 6K 机型，固件 V156',
+    });
+    assert.equal(h.triageCalls.length, 1);
+    assert.ok(h.triageCalls[0].includes('6K 机型'));
+    assert.equal(h.db.getCase(clarifyCase.case_id).state, CASE_STATES.PENDING_APPROVAL);
+
+    // 2. Quoted reply on PENDING_REPLY_REVIEW card -> re-runs Code QA on same repo & branch
+    const reviewCase = h.db.createCase({
+      state: CASE_STATES.PENDING_REPLY_REVIEW,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_rev_src',
+      inbox_card_msg_id: 'om_card_rev_q',
+      repo_id: 'repo-ups',
+      payload: {
+        trigger: 'message',
+        selectedRepoId: 'repo-ups',
+        selectedBranch: { ref: 'refs/heads/main', shortName: 'main', shortSha: '111aaaa' },
+        ownerNotes: '',
+        enriched: { combinedText: 'E03 排查', attachments: [] },
+      },
+    });
+    await h.orchestrator.handleMessage({
+      message_id: 'om_q_review',
+      parent_id: 'om_card_rev_q',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '顺便看下恢复滞环电压是多少？',
+    });
+    assert.equal(h.analyzeCalls.length, 1);
+    assert.ok(h.analyzeCalls[0].prompt.includes('恢复滞环电压'));
+    assert.equal(h.db.getCase(reviewCase.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
+
+    // 3. Quoted reply on COMPLETED Code QA card -> spawns linked quoted_followup case without mutating terminal row
+    const completedCase = h.db.createCase({
+      state: CASE_STATES.COMPLETED,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_comp_src',
+      inbox_card_msg_id: 'om_card_comp_q',
+      repo_id: 'repo-ups',
+      analysis_json: { internal_analysis: '原结论：过压点 450V' },
+      payload: {
+        trigger: 'message',
+        selectedRepoId: 'repo-ups',
+        selectedBranch: { ref: 'refs/heads/main', shortName: 'main', shortSha: '111aaaa' },
+        enriched: { combinedText: '原问题', attachments: [] },
+      },
+    });
+    await h.orchestrator.handleMessage({
+      message_id: 'om_q_completed',
+      parent_id: 'om_card_comp_q',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '那低温补偿系数在哪里定义？',
+    });
+    assert.equal(h.db.getCase(completedCase.case_id).state, CASE_STATES.COMPLETED);
+    assert.equal(h.analyzeCalls.length, 2);
+    assert.ok(h.analyzeCalls[1].prompt.includes('过压点 450V'));
+    assert.ok(h.analyzeCalls[1].prompt.includes('低温补偿系数'));
+
+    // 4. Quoted reply on PENDING_TASK_CONFIRM card -> updates task description
+    const taskCase = h.db.createCase({
+      state: CASE_STATES.PENDING_TASK_CONFIRM,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_task_q_src',
+      inbox_card_msg_id: 'om_card_task_q',
+      triage_json: { intent: INTENTS.READY_TASK, task_draft: { summary: '发版核对', description: '检查版本', due_iso: '' } },
+      payload: { trigger: 'bang_task', ownerNotes: '' },
+    });
+    await h.orchestrator.handleMessage({
+      message_id: 'om_q_task',
+      parent_id: 'om_card_task_q',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '记得加上客户测试序列号',
+    });
+    assert.ok(h.db.getCase(taskCase.case_id).triage.task_draft.description.includes('客户测试序列号'));
+
+    // 5. Quoted reply on direct chat message (cached) + uncached message (mget fallback)
+    await h.orchestrator.handleMessage({
+      message_id: 'om_dc_base',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '讲一下逆变器孤岛保护',
+    });
+    // Bot reply cached as om_txt_1
+    await h.orchestrator.handleMessage({
+      message_id: 'om_dc_quote_cached',
+      parent_id: 'om_txt_1',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '展开说下第二点',
+    });
+    assert.ok(h.directChatCalls.at(-1).prompt.includes('<quoted_message>\n引用直聊回答#1\n</quoted_message>'));
+
+    await h.orchestrator.handleMessage({
+      message_id: 'om_dc_quote_mget',
+      parent_id: 'om_old_uncached_msg',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '这个比例怎么换算成电压？',
+    });
+    assert.ok(h.directChatCalls.at(-1).prompt.includes('母线采样比例是 1:200'));
+
+    // 6. Custom bot_menu: unauthorized rejected, event_id deduped, all 9 menu keys dispatched
+    const cardsBeforeMenu = h.sentCards.length;
+    const resetsBeforeMenu = h.directChatResets;
+    await h.orchestrator.handleBotMenu({
+      event_id: 'ev_unauth_menu',
+      event_key: BOT_MENU_KEYS.LOOKUP_COLLEAGUE,
+      operator_id: STRANGER_ID,
+    });
+    assert.equal(h.sentCards.length, cardsBeforeMenu);
+
+    const allMenuKeys = Object.values(BOT_MENU_KEYS);
+    for (let i = 0; i < allMenuKeys.length; i += 1) {
+      h.eventBus.emit('bot_menu', {
+        event_id: `ev_menu_all_${i}`,
+        event_key: allMenuKeys[i],
+        operator_id: OWNER_ID,
+      });
+    }
+    // Replay first menu event_id -> must be deduplicated
+    h.eventBus.emit('bot_menu', {
+      event_id: 'ev_menu_all_0',
+      event_key: BOT_MENU_KEYS.LOOKUP_COLLEAGUE,
+      operator_id: OWNER_ID,
+    });
+    await sleep(30);
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+
+    assert.equal(h.directChatResets, resetsBeforeMenu + 1, 'menu_new_chat must reset direct chat');
+    const menuCardTitles = h.sentCards.slice(cardsBeforeMenu).map((c) => c.card.header.title.content);
+    assert.equal(menuCardTitles.filter((t) => t === '🔍 找同事 / 查群').length, 1, 'Duplicate event_id must be deduped');
+    assert.ok(menuCardTitles.includes('💻 快速查代码'));
+    assert.ok(menuCardTitles.includes('待办任务预览'));
+    assert.ok(menuCardTitles.includes('🚀 转交本机 IDE 深度排查'));
+    assert.ok(menuCardTitles.includes('Joey Copilot 运行状态'));
+    assert.ok(menuCardTitles.includes('已加载代码仓库（2）'));
+    assert.ok(menuCardTitles.includes('飞书鉴权状态'));
+    assert.ok(menuCardTitles.includes('Joey Copilot 使用帮助'));
+
+    // 7. Regression: >900-char ~question overflow draft survives validation error (missing repo) and succeeds on retry
+    const longHandoffQ = '深度排查母线过压保护和并机环流耦合异常。'.repeat(55);
+    assert.ok(longHandoffQ.length > 900);
+    await h.orchestrator.handleMessage({
+      message_id: 'om_tilde_overflow_1',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: `~${longHandoffQ}`,
+    });
+    const ovCard = h.sentCards.at(-1);
+    const badSubmit = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: ovCard.messageId,
+      chat_id: 'oc_dm_owner',
+      action_name: CARD_ACTIONS.SUBMIT_QUICK_HANDOFF,
+      form_value: JSON.stringify({ repo_id: '', branch_hint: '', question: '' }),
+    });
+    assert.equal(badSubmit?.toast?.type, 'warning');
+    const retrySubmit = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: ovCard.messageId,
+      chat_id: 'oc_dm_owner',
+      action_name: CARD_ACTIONS.SUBMIT_QUICK_HANDOFF,
+      form_value: JSON.stringify({ repo_id: 'repo-ups', branch_hint: '', question: '' }),
+    });
+    assert.equal(retrySubmit?.card?.header?.title?.content, '🚀 已转交 Antigravity 深度排查');
+    assert.ok(h.clipboardWrites.at(-1).includes(longHandoffQ));
+
+    // 8. Regression: thread reply via root_id to PENDING_CLARIFY with Feishu doc URL enriches docExcerpts
+    const clarifyDocCase = h.db.createCase({
+      state: CASE_STATES.PENDING_CLARIFY,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_clarify_doc_src',
+      inbox_card_msg_id: 'om_card_clarify_doc',
+      payload: { trigger: 'message', ownerNotes: '', enriched: { combinedText: '缺文档', attachments: [], docExcerpts: [] } },
+    });
+    await h.orchestrator.handleMessage({
+      message_id: 'om_q_root_doc',
+      parent_id: 'om_some_intermediate_reply',
+      root_id: 'om_card_clarify_doc',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '规格书见 https://corp.feishu.cn/docx/ClarifySpec1',
+    });
+    const updatedClarifyDoc = h.db.getCase(clarifyDocCase.case_id);
+    assert.equal(updatedClarifyDoc.payload.enriched.docExcerpts.length, 1);
+    assert.equal(updatedClarifyDoc.payload.enriched.docExcerpts[0].url, 'https://corp.feishu.cn/docx/ClarifySpec1');
   } finally {
     await h.cleanup();
   }

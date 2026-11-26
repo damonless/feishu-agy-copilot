@@ -6,6 +6,9 @@ import path from 'node:path';
 
 import {
   parseLookupQuery,
+  parseLookupBody,
+  parseDmCommand,
+  matchRepoToken,
   resolveLookupTarget,
   fetchReverseTimelinePage,
   formatTimelineForPrompt,
@@ -503,4 +506,141 @@ test('formatTimelineForPrompt and selectWindowMessages reverse same-minute --ord
     selectedFromAsc.map((m) => m.message_id),
     ['om_1', 'om_2', 'om_3']
   );
+});
+
+test('matchRepoToken matches exact, normalized, unique prefix/substring and refuses ambiguous or 1-char tokens', () => {
+  const repos = [
+    { id: 'UPS1-3K', label: 'UPS1-3K', hint: 'UPS 1-3K' },
+    { id: 'UPS6-10K', label: 'UPS6-10K', hint: 'UPS 6-10K' },
+    { id: 'INV3KU', label: 'INV3KU', hint: '3KU' },
+    { id: 'INV6KU', label: 'INV6KU', hint: '6KU' },
+    { id: 'INVBOOT', label: 'INVBOOT', hint: 'Bootloader' },
+  ];
+
+  assert.equal(matchRepoToken('INV3KU', repos)?.id, 'INV3KU');
+  assert.equal(matchRepoToken('inv3ku', repos)?.id, 'INV3KU');
+  assert.equal(matchRepoToken('ups13k', repos)?.id, 'UPS1-3K');
+  assert.equal(matchRepoToken('ups610k', repos)?.id, 'UPS6-10K');
+  assert.equal(matchRepoToken('invb', repos)?.id, 'INVBOOT');
+  assert.equal(matchRepoToken('3ku', repos)?.id, 'INV3KU');
+  assert.equal(matchRepoToken('boot', repos)?.id, 'INVBOOT');
+
+  // Ambiguous across UPS1-3K and UPS6-10K -> null
+  assert.equal(matchRepoToken('ups', repos), null);
+  assert.equal(matchRepoToken('inv', repos), null);
+  // Single char or empty -> null
+  assert.equal(matchRepoToken('u', repos), null);
+  assert.equal(matchRepoToken('', repos), null);
+  assert.equal(matchRepoToken('E03', repos), null);
+});
+
+test('parseDmCommand routes halfwidth/fullwidth symbols (@/#/!/~), slash commands, Feishu doc links, and direct chat', () => {
+  const repos = [
+    { id: 'UPS1-3K', label: 'UPS1-3K' },
+    { id: 'UPS6-10K', label: 'UPS6-10K' },
+    { id: 'INV3KU', label: 'INV3KU' },
+  ];
+
+  // Slash commands including /new
+  assert.deepEqual(parseDmCommand('/new', repos), { kind: 'slash', command: '/new' });
+  assert.deepEqual(parseDmCommand('/STATUS', repos), { kind: 'slash', command: '/status' });
+
+  // @ / ＠ colleague & group lookup
+  assert.deepEqual(parseDmCommand('@', repos), { kind: 'lookup_panel' });
+  assert.deepEqual(parseDmCommand('＠  ', repos), { kind: 'lookup_panel' });
+  assert.equal(parseDmCommand('@群:', repos).kind, 'lookup_panel');
+  assert.deepEqual(parseDmCommand('@张三', repos).query, {
+    isLookup: true,
+    targetQuery: '张三',
+    focusHint: '',
+    explicitGroup: false,
+  });
+  assert.deepEqual(parseDmCommand('＠张三 刚才发的E03母线过压排查', repos).query, {
+    isLookup: true,
+    targetQuery: '张三',
+    focusHint: '刚才发的E03母线过压排查',
+    explicitGroup: false,
+  });
+  assert.deepEqual(parseDmCommand('@群：售后群 E08', repos).query, {
+    isLookup: true,
+    targetQuery: '售后群',
+    focusHint: 'E08',
+    explicitGroup: true,
+  });
+
+  // # / ＃ Code QA
+  assert.deepEqual(parseDmCommand('#', repos), { kind: 'code_qa_panel' });
+  assert.deepEqual(parseDmCommand('＃', repos), { kind: 'code_qa_panel' });
+  const directQa = parseDmCommand('#INV3KU 软启时间是多少？', repos);
+  assert.equal(directQa.kind, 'code_qa_direct');
+  assert.equal(directQa.repo.id, 'INV3KU');
+  assert.equal(directQa.question, '软启时间是多少？');
+
+  const fullwidthDirectQa = parseDmCommand('＃3ku 母线过压\n第二行补充', repos);
+  assert.equal(fullwidthDirectQa.kind, 'code_qa_direct');
+  assert.equal(fullwidthDirectQa.repo.id, 'INV3KU');
+  assert.ok(fullwidthDirectQa.question.includes('第二行补充'));
+
+  assert.deepEqual(parseDmCommand('#INV3KU', repos), {
+    kind: 'code_qa_panel',
+    preselectedRepoId: 'INV3KU',
+  });
+  assert.deepEqual(parseDmCommand('#UPS 过压保护阈值', repos), {
+    kind: 'code_qa_auto',
+    question: 'UPS 过压保护阈值',
+  });
+  assert.deepEqual(parseDmCommand('#E03 告警原因', repos), {
+    kind: 'code_qa_auto',
+    question: 'E03 告警原因',
+  });
+
+  // ! / ！ Quick task
+  assert.deepEqual(parseDmCommand('!', repos), { kind: 'task_panel' });
+  assert.deepEqual(parseDmCommand('！', repos), { kind: 'task_panel' });
+  assert.deepEqual(parseDmCommand('!本周五整理测试报告', repos), {
+    kind: 'task_quick',
+    text: '本周五整理测试报告',
+  });
+  assert.deepEqual(parseDmCommand('！明天找张工确认型号', repos), {
+    kind: 'task_quick',
+    text: '明天找张工确认型号',
+  });
+
+  // ~ / ～ IDE Handoff
+  assert.deepEqual(parseDmCommand('~', repos), { kind: 'handoff_panel' });
+  assert.deepEqual(parseDmCommand('～', repos), { kind: 'handoff_panel' });
+  const directHandoff = parseDmCommand('~INV3KU 深入排查并机环流', repos);
+  assert.equal(directHandoff.kind, 'handoff_direct');
+  assert.equal(directHandoff.repo.id, 'INV3KU');
+  assert.equal(directHandoff.question, '深入排查并机环流');
+  assert.deepEqual(parseDmCommand('～INV3KU', repos), {
+    kind: 'handoff_panel',
+    preselectedRepoId: 'INV3KU',
+  });
+  assert.deepEqual(parseDmCommand('~深查母线采样滤波', repos), {
+    kind: 'handoff_panel',
+    prefilledQuestion: '深查母线采样滤波',
+  });
+
+  // Feishu doc/wiki/sheet/base links -> media_triage
+  assert.equal(
+    parseDmCommand('请看这个文档 https://corp.feishu.cn/docx/Abc123', repos).kind,
+    'media_triage'
+  );
+  assert.equal(
+    parseDmCommand('https://corp.feishu.cn/base/BaseToken99', repos).kind,
+    'media_triage'
+  );
+
+  // Unprefixed plain text (short, long, multiline, non-Feishu URL) -> direct_chat
+  assert.deepEqual(parseDmCommand('张三', repos), { kind: 'direct_chat', text: '张三' });
+  assert.deepEqual(parseDmCommand('你好，MPPT 效率一般怎么测？', repos), {
+    kind: 'direct_chat',
+    text: '你好，MPPT 效率一般怎么测？',
+  });
+  assert.equal(
+    parseDmCommand('这是一段超过五十个字的纯文本问题，按介质分流原则无论长短都应该直接和Joey聊天而不是进入分拣。', repos).kind,
+    'direct_chat'
+  );
+  assert.equal(parseLookupBody('@张三 E03').targetQuery, '张三');
 });
