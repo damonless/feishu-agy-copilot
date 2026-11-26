@@ -1,0 +1,26 @@
+# <type>(<scope>)[!]: <subject> (<=72 chars, imperative, lowercase, no '.')
+#
+# Tier 2 (Architectural/Feature): feat, refactor, perf (or any '!' / 'multi' scope)
+# Tier 1 (Light): fix, docs, test, chore, build, ci, revert
+#
+# 12 Canonical Scopes:
+#   core, config, store, lark-transport, cards, context,
+#   agy, git, actions, watchdog, tooling, multi (requires Scopes:)
+
+# Why: <motivation or root cause>
+# - <optional contract/behavior delta>
+
+# --- Native Git Trailers (final paragraph after 1 blank line) ---
+# Tier 1 requires: Header + Why: + Verify:
+# Tier 2 requires: Tier 1 + >=1 of {Decision, Rejected, Invariant, Supersedes}
+#   (+ Scopes: when scope is 'multi'; + Breaking: when header has '!')
+# Always assign a stable [kebab-key] so Supersedes: resolves across rebases.
+#
+# Scopes: core, store
+# Decision: [kebab-key] <chosen design & rationale>
+# Rejected: [kebab-key] <discarded alternative & why>
+# Invariant: [kebab-key] <hard constraint future edits must not violate>
+# Supersedes: <sha> [kebab-key] <retired decision/invariant & why>
+# Breaking: <migration/contract impact>
+# Refs: <related SHA/issue>
+# Verify: <command + observed result, or n/a (<reason>)>

@@ -1,0 +1,3 @@
+#!/bin/sh
+ROOT="$(git rev-parse --show-toplevel)"
+exec node "$ROOT/scripts/validate-commit-msg.mjs" "$1"

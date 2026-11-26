@@ -9,7 +9,11 @@
   "scripts": {
     "start": "node src/index.mjs",
     "test": "node --test \"test/**/*.test.mjs\"",
-    "smoke": "node scripts/smoke-check.mjs"
+    "smoke": "node scripts/smoke-check.mjs",
+    "prepare": "node scripts/setup-git-hooks.mjs",
+    "git:brief": "node scripts/git-context.mjs --brief",
+    "git:invariants": "node scripts/git-context.mjs --invariants",
+    "git:check": "node scripts/git-context.mjs --lint-history"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.77.0"
