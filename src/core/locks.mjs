@@ -14,7 +14,7 @@ function verifyWindowsProcessMatch(pid, expectedExecName) {
       ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'],
       { encoding: 'utf8', timeout: 2000, windowsHide: true },
     ).trim();
-    if (!out || out.startsWith('INFO:')) {
+    if (!out || out.startsWith('INFO:') || out.startsWith('信息:')) {
       return false;
     }
     const firstLine = out.split(/\r?\n/)[0] ?? '';
@@ -61,9 +61,36 @@ function readLockInfo(lockPath) {
       typeof parsed?.execName === 'string' && parsed.execName.trim() !== ''
         ? parsed.execName.trim()
         : null;
-    return { pid, startedAt, instanceId, execName };
-  } catch {
-    return { pid: null, startedAt: null, instanceId: null, execName: null };
+    return { pid, startedAt, instanceId, execName, exists: true, readBusy: false };
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return {
+        pid: null,
+        startedAt: null,
+        instanceId: null,
+        execName: null,
+        exists: false,
+        readBusy: false,
+      };
+    }
+    if (err?.code === 'EBUSY' || err?.code === 'EPERM' || err?.code === 'EACCES') {
+      return {
+        pid: null,
+        startedAt: null,
+        instanceId: null,
+        execName: null,
+        exists: true,
+        readBusy: true,
+      };
+    }
+    return {
+      pid: null,
+      startedAt: null,
+      instanceId: null,
+      execName: null,
+      exists: true,
+      readBusy: false,
+    };
   }
 }
 
@@ -112,10 +139,15 @@ function tryRemoveStaleLock(lockPath, isPidAliveFn) {
       throw err;
     }
     const cleanupInfo = readLockInfo(cleanupPath);
+    if (cleanupInfo.readBusy) {
+      return;
+    }
     const isExpired =
       cleanupInfo.startedAt !== null && Date.now() - cleanupInfo.startedAt > 5000;
     const ownerDead =
-      cleanupInfo.pid === null || !isPidAliveFn(cleanupInfo.pid, cleanupInfo.execName);
+      !cleanupInfo.exists ||
+      cleanupInfo.pid === null ||
+      !isPidAliveFn(cleanupInfo.pid, cleanupInfo.execName);
     if (ownerDead || isExpired) {
       try {
         fs.unlinkSync(cleanupPath);
@@ -144,6 +176,9 @@ function tryRemoveStaleLock(lockPath, isPidAliveFn) {
 
   try {
     const currentInfo = readLockInfo(lockPath);
+    if (!currentInfo.exists || currentInfo.readBusy) {
+      return;
+    }
     if (currentInfo.pid !== null && isPidAliveFn(currentInfo.pid, currentInfo.execName)) {
       throw new Error(`Another feishu-agy-copilot instance is already running (PID ${currentInfo.pid})`);
     }
@@ -216,6 +251,9 @@ export function acquireSingleInstanceLock(
       }
 
       const existingInfo = readLockInfo(lockPath);
+      if (!existingInfo.exists || existingInfo.readBusy) {
+        continue;
+      }
       if (existingInfo.pid !== null && checkPidAlive(existingInfo.pid, existingInfo.execName)) {
         throw new Error(`Another feishu-agy-copilot instance is already running (PID ${existingInfo.pid})`);
       }

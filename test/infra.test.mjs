@@ -846,14 +846,24 @@ describe('acquireSingleInstanceLock', () => {
     holder.kill();
     await new Promise((resolve) => holder.on('exit', resolve));
 
-    // 2. Concurrent processes racing to recover stale lock -> strictly 1 winner
+    // 2. Concurrent processes racing to recover stale lock -> strictly 1 winner while lock is held
     fs.writeFileSync(lockPath, JSON.stringify({ pid: 99999999, startedAt: 0 }), 'utf8');
     const contenderScript = [
       `import { acquireSingleInstanceLock } from ${JSON.stringify(locksModuleUrl)};`,
       `try {`,
       `  const lock = acquireSingleInstanceLock(${JSON.stringify(lockPath)});`,
       `  process.stdout.write('WON\\n');`,
-      `  setTimeout(() => { lock.release(); process.exit(0); }, 250);`,
+      `  let released = false;`,
+      `  const finish = () => {`,
+      `    if (released) return;`,
+      `    released = true;`,
+      `    lock.release();`,
+      `    process.exit(0);`,
+      `  };`,
+      `  const safetyTimer = setTimeout(finish, 15000);`,
+      `  process.stdin.resume();`,
+      `  process.stdin.on('end', () => { clearTimeout(safetyTimer); finish(); });`,
+      `  process.stdin.on('close', () => { clearTimeout(safetyTimer); finish(); });`,
       `} catch {`,
       `  process.exit(1);`,
       `}`,
@@ -861,21 +871,88 @@ describe('acquireSingleInstanceLock', () => {
 
     const contenders = Array.from({ length: 4 }, () =>
       spawn(process.execPath, ['--input-type=module', '-e', contenderScript], {
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
       }),
     );
 
-    const exitCodes = await Promise.all(
-      contenders.map(
-        (child) =>
-          new Promise((resolve) => {
-            child.on('exit', (code) => resolve(code));
-          }),
-      ),
-    );
-    const winners = exitCodes.filter((c) => c === 0);
-    assert.equal(winners.length, 1);
-    assert.equal(fs.existsSync(lockPath), false);
+    try {
+      const outcomes = await Promise.all(
+        contenders.map(
+          (child) =>
+            new Promise((resolve, reject) => {
+              let stdout = '';
+              let stderr = '';
+              let settled = false;
+              const settle = (outcome) => {
+                if (settled) return;
+                settled = true;
+                resolve(outcome);
+              };
+              child.stdout.on('data', (chunk) => {
+                stdout += chunk.toString();
+                if (stdout.includes('WON')) {
+                  settle({ status: 'won', child });
+                }
+              });
+              child.stderr.on('data', (chunk) => {
+                stderr += chunk.toString();
+              });
+              child.on('error', (err) => {
+                if (!settled) {
+                  settled = true;
+                  reject(err);
+                }
+              });
+              child.on('exit', (code) => {
+                settle({ status: 'exited', code, stderr, child });
+              });
+            }),
+        ),
+      );
+
+      const winners = outcomes.filter((o) => o.status === 'won');
+      const losers = outcomes.filter((o) => o.status === 'exited');
+      assert.equal(winners.length, 1);
+      assert.equal(losers.length, 3);
+      for (const loser of losers) {
+        assert.equal(loser.code, 1, `Expected losing contender exit code 1, stderr=${loser.stderr}`);
+      }
+
+      // While the sole winner still holds the lock, another acquisition must be rejected
+      assert.throws(
+        () => acquireSingleInstanceLock(lockPath),
+        /Another feishu-agy-copilot instance is already running/,
+      );
+
+      // Signal the sole winner to release the lock and verify clean removal
+      const winnerChild = winners[0].child;
+      const winnerExitPromise = new Promise((resolve) => {
+        if (winnerChild.exitCode !== null) {
+          resolve(winnerChild.exitCode);
+          return;
+        }
+        winnerChild.once('exit', (code) => resolve(code));
+      });
+      winnerChild.stdin.end();
+      const winnerCode = await winnerExitPromise;
+      assert.equal(winnerCode, 0);
+      assert.equal(fs.existsSync(lockPath), false);
+    } finally {
+      for (const child of contenders) {
+        try {
+          child.stdin?.end();
+        } catch {
+          // ignore
+        }
+        if (child.exitCode === null) {
+          try {
+            child.kill();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
   });
 });
 
