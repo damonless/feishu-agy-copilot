@@ -8,7 +8,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { loadConfig, reloadRepos } from '../src/config.mjs';
 import { MessageDebouncer } from '../src/core/debouncer.mjs';
-import { SingleFlightQueue, acquireSingleInstanceLock } from '../src/core/locks.mjs';
+import {
+  SingleFlightQueue,
+  acquireSingleInstanceLock,
+  parseTasklistCsvMatch,
+} from '../src/core/locks.mjs';
 import { CopilotDb } from '../src/store/db.mjs';
 import {
   CARD_ACTIONS,
@@ -864,7 +868,8 @@ describe('acquireSingleInstanceLock', () => {
       `  process.stdin.resume();`,
       `  process.stdin.on('end', () => { clearTimeout(safetyTimer); finish(); });`,
       `  process.stdin.on('close', () => { clearTimeout(safetyTimer); finish(); });`,
-      `} catch {`,
+      `} catch (err) {`,
+      `  process.stderr.write((err?.message || String(err)) + '\\n');`,
       `  process.exit(1);`,
       `}`,
     ].join('\n');
@@ -916,6 +921,11 @@ describe('acquireSingleInstanceLock', () => {
       assert.equal(losers.length, 3);
       for (const loser of losers) {
         assert.equal(loser.code, 1, `Expected losing contender exit code 1, stderr=${loser.stderr}`);
+        assert.match(
+          loser.stderr,
+          /Another feishu-agy-copilot instance is already running/,
+          `Expected losing contender to fail with live-lock error, stderr=${loser.stderr}`,
+        );
       }
 
       // While the sole winner still holds the lock, another acquisition must be rejected
@@ -953,6 +963,136 @@ describe('acquireSingleInstanceLock', () => {
         }
       }
     }
+  });
+
+  it('parseTasklistCsvMatch handles CSV matches, mismatches, English INFO, and Chinese GBK non-CSV output', () => {
+    assert.equal(
+      parseTasklistCsvMatch('"node.exe","12296","Console","1","57,952 K"\r\n', 12296, 'node.exe'),
+      true,
+    );
+    assert.equal(
+      parseTasklistCsvMatch('"NODE.EXE","12296","Console","1","57,952 K"', 12296, 'node.exe'),
+      true,
+    );
+    assert.equal(
+      parseTasklistCsvMatch('"System","4","Services","0","2,972 K"', 4, 'node.exe'),
+      false,
+    );
+    assert.equal(
+      parseTasklistCsvMatch('"node.exe","9999","Console","1","57,952 K"', 12296, 'node.exe'),
+      false,
+    );
+    assert.equal(
+      parseTasklistCsvMatch(
+        'INFO: No tasks are running which match the specified criteria.\r\n',
+        99999999,
+        'node.exe',
+      ),
+      false,
+    );
+    // Exact GBK bytes emitted by Chinese Windows tasklist when decoded under utf8
+    const gbkDecodedAsUtf8 = Buffer.from(
+      'd0c5cfa23a20c3bbd3d0d4cbd0d0b5c4c8cecef1c6a5c5e4d6b8b6a8b1ead7bca1a30d0a',
+      'hex',
+    ).toString('utf8');
+    assert.equal(parseTasklistCsvMatch(gbkDecodedAsUtf8, 99999999, 'node.exe'), false);
+    assert.equal(
+      parseTasklistCsvMatch('信息: 没有运行的任务匹配指定标准。', 99999999, 'node.exe'),
+      false,
+    );
+    assert.equal(parseTasklistCsvMatch('', 99999999, 'node.exe'), false);
+  });
+
+  it('survives transient EBUSY/EPERM lock reads and unlinks without unlinking live locks or leaking on release', () => {
+    const dir = makeTempDir();
+    const lockPath = path.join(dir, 'copilot.lock');
+    const livePayload = JSON.stringify({
+      pid: process.pid,
+      instanceId: 'live-owner',
+      execName: path.basename(process.execPath),
+      startedAt: Date.now(),
+    });
+    fs.writeFileSync(lockPath, livePayload, 'utf8');
+
+    // 1. Two transient EBUSY errors on readFileSync must NOT unlink live lockfile; third read detects live owner
+    let busyReadsRemaining = 2;
+    let unlinkedTarget = false;
+    const busyReadFs = {
+      mkdirSync: fs.mkdirSync.bind(fs),
+      writeFileSync: fs.writeFileSync.bind(fs),
+      linkSync: fs.linkSync.bind(fs),
+      readFileSync(p, enc) {
+        if (p === lockPath && busyReadsRemaining > 0) {
+          busyReadsRemaining -= 1;
+          const err = new Error('resource busy');
+          err.code = 'EBUSY';
+          throw err;
+        }
+        return fs.readFileSync(p, enc);
+      },
+      unlinkSync(p) {
+        if (p === lockPath) {
+          unlinkedTarget = true;
+        }
+        return fs.unlinkSync(p);
+      },
+    };
+
+    assert.throws(
+      () => acquireSingleInstanceLock(lockPath, { fsOps: busyReadFs, isPidAliveFn: () => true, retryDelayMs: 5 }),
+      /Another feishu-agy-copilot instance is already running/,
+    );
+    assert.equal(unlinkedTarget, false, 'Transient EBUSY must never unlink an active lockfile');
+    assert.equal(fs.readFileSync(lockPath, 'utf8'), livePayload);
+    fs.unlinkSync(lockPath);
+
+    // 2. Transient EPERM on writeAtomicLockFile (DELETE_PENDING) + transient EBUSY on release() read/unlink
+    let pendingDeleteFails = 1;
+    let releaseReadFails = 1;
+    let releaseUnlinkFails = 1;
+    const flakyFs = {
+      mkdirSync: fs.mkdirSync.bind(fs),
+      readFileSync(p, enc) {
+        if (p === lockPath && releaseReadFails > 0) {
+          releaseReadFails -= 1;
+          const err = new Error('busy during release read');
+          err.code = 'EBUSY';
+          throw err;
+        }
+        return fs.readFileSync(p, enc);
+      },
+      writeFileSync(p, data, opts) {
+        if (p === lockPath && pendingDeleteFails > 0) {
+          pendingDeleteFails -= 1;
+          const err = new Error('delete pending');
+          err.code = 'EPERM';
+          throw err;
+        }
+        return fs.writeFileSync(p, data, opts);
+      },
+      linkSync(src, dst) {
+        if (dst === lockPath && pendingDeleteFails > 0) {
+          const err = new Error('delete pending link');
+          err.code = 'EPERM';
+          throw err;
+        }
+        return fs.linkSync(src, dst);
+      },
+      unlinkSync(p) {
+        if (p === lockPath && releaseUnlinkFails > 0) {
+          releaseUnlinkFails -= 1;
+          const err = new Error('busy during release unlink');
+          err.code = 'EACCES';
+          throw err;
+        }
+        return fs.unlinkSync(p);
+      },
+    };
+
+    const lock = acquireSingleInstanceLock(lockPath, { fsOps: flakyFs, retryDelayMs: 5 });
+    assert.equal(fs.existsSync(lockPath), true);
+    lock.release();
+    assert.equal(fs.existsSync(lockPath), false, 'release() must retry transient EBUSY/EACCES instead of leaking lockfile');
   });
 });
 

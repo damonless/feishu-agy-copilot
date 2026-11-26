@@ -4,6 +4,45 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveProjectPath } from '../types.mjs';
 
+const TRANSIENT_FS_ERROR_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) {
+    return;
+  }
+  try {
+    Atomics.wait(SLEEP_BUFFER, 0, 0, Math.floor(ms));
+  } catch {
+    // Ignore environments where Atomics.wait is disallowed
+  }
+}
+
+export function parseTasklistCsvMatch(output, pid, expectedExecName) {
+  if (!expectedExecName) {
+    return true;
+  }
+  const trimmed = typeof output === 'string' ? output.trim() : '';
+  if (!trimmed) {
+    return false;
+  }
+  const targetPid = Number(pid);
+  const expectedLower = expectedExecName.toLowerCase();
+  for (const line of trimmed.split(/\r?\n/)) {
+    const match = line.trim().match(/^"([^"]+)","(\d+)"/);
+    if (!match) {
+      continue;
+    }
+    const rowExec = match[1].toLowerCase();
+    const rowPid = Number(match[2]);
+    if (!Number.isInteger(targetPid) || targetPid <= 0 || rowPid === targetPid) {
+      return rowExec === expectedLower;
+    }
+  }
+  // tasklist exited cleanly with no CSV process rows (e.g. English "INFO: ..." or GBK-decoded localized output)
+  return false;
+}
+
 function verifyWindowsProcessMatch(pid, expectedExecName) {
   if (process.platform !== 'win32' || !expectedExecName) {
     return true;
@@ -13,16 +52,8 @@ function verifyWindowsProcessMatch(pid, expectedExecName) {
       'tasklist',
       ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'],
       { encoding: 'utf8', timeout: 2000, windowsHide: true },
-    ).trim();
-    if (!out || out.startsWith('INFO:') || out.startsWith('信息:')) {
-      return false;
-    }
-    const firstLine = out.split(/\r?\n/)[0] ?? '';
-    const match = firstLine.match(/^"([^"]+)"/);
-    if (!match) {
-      return true;
-    }
-    return match[1].toLowerCase() === expectedExecName.toLowerCase();
+    );
+    return parseTasklistCsvMatch(out, pid, expectedExecName);
   } catch {
     // On tool/timeout error, keep safe conservative alive assumption
     return true;
@@ -44,9 +75,9 @@ function defaultIsPidAlive(pid, expectedExecName = null) {
   }
 }
 
-function readLockInfo(lockPath) {
+function readLockInfo(lockPath, fsOps = fs) {
   try {
-    const raw = fs.readFileSync(lockPath, 'utf8');
+    const raw = fsOps.readFileSync(lockPath, 'utf8');
     const parsed = JSON.parse(raw);
     const pid = Number.isInteger(parsed?.pid) && parsed.pid > 0 ? parsed.pid : null;
     const startedAt =
@@ -73,7 +104,7 @@ function readLockInfo(lockPath) {
         readBusy: false,
       };
     }
-    if (err?.code === 'EBUSY' || err?.code === 'EPERM' || err?.code === 'EACCES') {
+    if (TRANSIENT_FS_ERROR_CODES.has(err?.code)) {
       return {
         pid: null,
         startedAt: null,
@@ -94,33 +125,29 @@ function readLockInfo(lockPath) {
   }
 }
 
-function readLockPid(lockPath) {
-  return readLockInfo(lockPath).pid;
-}
-
-function writeAtomicLockFile(lockPath, payload) {
+function writeAtomicLockFile(lockPath, payload, fsOps = fs) {
   const tmpPath = `${lockPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', flag: 'wx' });
+  fsOps.writeFileSync(tmpPath, payload, { encoding: 'utf8', flag: 'wx' });
   try {
     try {
-      fs.linkSync(tmpPath, lockPath);
+      fsOps.linkSync(tmpPath, lockPath);
     } catch (err) {
       if (err?.code === 'EXDEV' || err?.code === 'EPERM' || err?.code === 'ENOSYS') {
-        fs.writeFileSync(lockPath, payload, { encoding: 'utf8', flag: 'wx' });
+        fsOps.writeFileSync(lockPath, payload, { encoding: 'utf8', flag: 'wx' });
       } else {
         throw err;
       }
     }
   } finally {
     try {
-      fs.unlinkSync(tmpPath);
+      fsOps.unlinkSync(tmpPath);
     } catch {
       // Ignore temp cleanup errors
     }
   }
 }
 
-function tryRemoveStaleLock(lockPath, isPidAliveFn) {
+function tryRemoveStaleLock(lockPath, isPidAliveFn, fsOps = fs) {
   const cleanupPath = `${lockPath}.cleanup`;
   const cleanupInstanceId = crypto.randomUUID();
   const cleanupPayload = JSON.stringify({
@@ -132,15 +159,18 @@ function tryRemoveStaleLock(lockPath, isPidAliveFn) {
 
   let acquiredCleanup = false;
   try {
-    writeAtomicLockFile(cleanupPath, cleanupPayload);
+    writeAtomicLockFile(cleanupPath, cleanupPayload, fsOps);
     acquiredCleanup = true;
   } catch (err) {
+    if (TRANSIENT_FS_ERROR_CODES.has(err?.code)) {
+      return 'busy';
+    }
     if (err?.code !== 'EEXIST') {
       throw err;
     }
-    const cleanupInfo = readLockInfo(cleanupPath);
+    const cleanupInfo = readLockInfo(cleanupPath, fsOps);
     if (cleanupInfo.readBusy) {
-      return;
+      return 'busy';
     }
     const isExpired =
       cleanupInfo.startedAt !== null && Date.now() - cleanupInfo.startedAt > 5000;
@@ -150,50 +180,61 @@ function tryRemoveStaleLock(lockPath, isPidAliveFn) {
       !isPidAliveFn(cleanupInfo.pid, cleanupInfo.execName);
     if (ownerDead || isExpired) {
       try {
-        fs.unlinkSync(cleanupPath);
+        fsOps.unlinkSync(cleanupPath);
       } catch (unlinkErr) {
+        if (TRANSIENT_FS_ERROR_CODES.has(unlinkErr?.code)) {
+          return 'busy';
+        }
         if (unlinkErr?.code !== 'ENOENT') {
           throw unlinkErr;
         }
       }
       try {
-        writeAtomicLockFile(cleanupPath, cleanupPayload);
+        writeAtomicLockFile(cleanupPath, cleanupPayload, fsOps);
         acquiredCleanup = true;
       } catch (retryErr) {
-        if (retryErr?.code !== 'EEXIST') {
-          throw retryErr;
+        if (retryErr?.code === 'EEXIST' || TRANSIENT_FS_ERROR_CODES.has(retryErr?.code)) {
+          return 'busy';
         }
-        return;
+        throw retryErr;
       }
     } else {
-      return;
+      return 'busy';
     }
   }
 
   if (!acquiredCleanup) {
-    return;
+    return 'busy';
   }
 
   try {
-    const currentInfo = readLockInfo(lockPath);
-    if (!currentInfo.exists || currentInfo.readBusy) {
-      return;
+    const currentInfo = readLockInfo(lockPath, fsOps);
+    if (!currentInfo.exists) {
+      return 'missing';
+    }
+    if (currentInfo.readBusy) {
+      return 'busy';
     }
     if (currentInfo.pid !== null && isPidAliveFn(currentInfo.pid, currentInfo.execName)) {
       throw new Error(`Another feishu-agy-copilot instance is already running (PID ${currentInfo.pid})`);
     }
     try {
-      fs.unlinkSync(lockPath);
+      fsOps.unlinkSync(lockPath);
+      return 'removed';
     } catch (unlinkErr) {
-      if (unlinkErr?.code !== 'ENOENT') {
-        throw unlinkErr;
+      if (unlinkErr?.code === 'ENOENT') {
+        return 'missing';
       }
+      if (TRANSIENT_FS_ERROR_CODES.has(unlinkErr?.code)) {
+        return 'busy';
+      }
+      throw unlinkErr;
     }
   } finally {
-    const cleanupInfo = readLockInfo(cleanupPath);
+    const cleanupInfo = readLockInfo(cleanupPath, fsOps);
     if (cleanupInfo.pid === process.pid && cleanupInfo.instanceId === cleanupInstanceId) {
       try {
-        fs.unlinkSync(cleanupPath);
+        fsOps.unlinkSync(cleanupPath);
       } catch {
         // Ignore cleanup release errors
       }
@@ -203,12 +244,12 @@ function tryRemoveStaleLock(lockPath, isPidAliveFn) {
 
 export function acquireSingleInstanceLock(
   lockPath = resolveProjectPath('data', 'copilot.lock'),
-  { isPidAliveFn } = {},
+  { isPidAliveFn, fsOps = fs, retryDelayMs = 20 } = {},
 ) {
   const checkPidAlive =
     typeof isPidAliveFn === 'function' ? isPidAliveFn : defaultIsPidAlive;
 
-  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  fsOps.mkdirSync(path.dirname(lockPath), { recursive: true });
 
   const instanceId = crypto.randomUUID();
   const execName = path.basename(process.execPath);
@@ -219,10 +260,10 @@ export function acquireSingleInstanceLock(
     startedAt: Date.now(),
   });
 
-  const maxAttempts = 5;
+  const maxAttempts = 8;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
-      writeAtomicLockFile(lockPath, payload);
+      writeAtomicLockFile(lockPath, payload, fsOps);
       let released = false;
       return {
         lockPath,
@@ -233,25 +274,52 @@ export function acquireSingleInstanceLock(
             return;
           }
           released = true;
-          const currentInfo = readLockInfo(lockPath);
-          if (currentInfo.pid === process.pid && currentInfo.instanceId === instanceId) {
-            try {
-              fs.unlinkSync(lockPath);
-            } catch (err) {
-              if (err?.code !== 'ENOENT') {
-                throw err;
+          for (let relAttempt = 0; relAttempt < 5; relAttempt += 1) {
+            const currentInfo = readLockInfo(lockPath, fsOps);
+            if (!currentInfo.exists) {
+              return;
+            }
+            if (currentInfo.readBusy) {
+              if (relAttempt < 4) {
+                sleepSync(retryDelayMs * (relAttempt + 1));
+                continue;
               }
+              return;
+            }
+            if (currentInfo.pid !== process.pid || currentInfo.instanceId !== instanceId) {
+              return;
+            }
+            try {
+              fsOps.unlinkSync(lockPath);
+              return;
+            } catch (err) {
+              if (err?.code === 'ENOENT') {
+                return;
+              }
+              if (TRANSIENT_FS_ERROR_CODES.has(err?.code) && relAttempt < 4) {
+                sleepSync(retryDelayMs * (relAttempt + 1));
+                continue;
+              }
+              throw err;
             }
           }
         },
       };
     } catch (err) {
+      if (TRANSIENT_FS_ERROR_CODES.has(err?.code)) {
+        sleepSync(retryDelayMs * (attempt + 1));
+        continue;
+      }
       if (err?.code !== 'EEXIST') {
         throw err;
       }
 
-      const existingInfo = readLockInfo(lockPath);
-      if (!existingInfo.exists || existingInfo.readBusy) {
+      const existingInfo = readLockInfo(lockPath, fsOps);
+      if (!existingInfo.exists) {
+        continue;
+      }
+      if (existingInfo.readBusy) {
+        sleepSync(retryDelayMs * (attempt + 1));
         continue;
       }
       if (existingInfo.pid !== null && checkPidAlive(existingInfo.pid, existingInfo.execName)) {
@@ -259,11 +327,14 @@ export function acquireSingleInstanceLock(
       }
 
       // Stale or corrupt lockfile: remove under cleanup guard and retry atomic acquisition
-      tryRemoveStaleLock(lockPath, checkPidAlive);
+      const cleanupOutcome = tryRemoveStaleLock(lockPath, checkPidAlive, fsOps);
+      if (cleanupOutcome === 'busy') {
+        sleepSync(retryDelayMs * (attempt + 1));
+      }
     }
   }
 
-  const finalInfo = readLockInfo(lockPath);
+  const finalInfo = readLockInfo(lockPath, fsOps);
   if (finalInfo.pid !== null && checkPidAlive(finalInfo.pid, finalInfo.execName)) {
     throw new Error(`Another feishu-agy-copilot instance is already running (PID ${finalInfo.pid})`);
   }
