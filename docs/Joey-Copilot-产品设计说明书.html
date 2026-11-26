@@ -788,7 +788,7 @@
       .cheat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
       .mockup-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
       .menu-columns { grid-template-columns: repeat(3, 1fr); }
-      .flow-step { grid-template-columns: 32px 136px 1fr 160px; gap: 10px; padding: 10px 12px; }
+      .flow-step { grid-template-columns: 32px 148px 1fr 172px; gap: 10px; padding: 10px 12px; }
       .flow-cond { grid-column: auto; }
       .flow-dest { grid-column: auto; justify-self: end; }
       section.card-section { box-shadow: none; border: 1px solid #cbd5e1; padding: 18px 20px; margin-bottom: 14px; }
@@ -933,32 +933,32 @@
       <div class="flow-steps">
         <div class="flow-step">
           <div class="flow-num">1</div>
-          <div class="flow-rule">先看消息介质</div>
-          <div class="flow-cond">消息是<strong>合并转发</strong>、<strong>图片</strong>、<strong>文件/音视频附件</strong>，或富文本中夹带图片/文件</div>
-          <div class="flow-dest sym-slate">自动进入「收件箱分拣」</div>
+          <div class="flow-rule">先看指令与快捷符号</div>
+          <div class="flow-cond">纯文字以系统指令 <span class="kbd">/</span>（含全角 <span class="kbd">／</span>）或快捷符号 <span class="kbd">@</span> <span class="kbd">#</span> <span class="kbd">!</span> <span class="kbd">~</span>（含全角 <span class="kbd">＠＃！～</span>）开头；内置<strong>防误触保护</strong>，粘贴多行 <span class="kbd">#</span> 标题、二级及以上 <span class="kbd">##</span> 标题或 <span class="kbd">!!!</span>/<span class="kbd">～～</span> 等连续纯标点不拦截</div>
+          <div class="flow-dest sym-green">立即执行指令或专属通道</div>
         </div>
         <div class="flow-step">
           <div class="flow-num">2</div>
-          <div class="flow-rule">再看系统指令 <span class="kbd">/</span></div>
-          <div class="flow-cond">以 <span class="kbd">/new</span> <span class="kbd">/status</span> <span class="kbd">/repos</span> <span class="kbd">/auth</span> <span class="kbd">/help</span> 开头</div>
-          <div class="flow-dest sym-blue">立即执行系统操作</div>
-        </div>
-        <div class="flow-step">
-          <div class="flow-num">3</div>
-          <div class="flow-rule">再看快捷符号</div>
-          <div class="flow-cond">以 <span class="kbd">@</span> <span class="kbd">#</span> <span class="kbd">!</span> <span class="kbd">~</span>（含中文全角 <span class="kbd">＠＃！～</span>）开头</div>
-          <div class="flow-dest sym-green">立即走对应专属通道</div>
-        </div>
-        <div class="flow-step">
-          <div class="flow-num">4</div>
-          <div class="flow-rule">再看是否「引用回复」</div>
-          <div class="flow-cond">在 Joey 之前发的某张<strong>业务处理卡片</strong>上点击了飞书原生「回复」</div>
+          <div class="flow-rule">再看是否「引用卡片」</div>
+          <div class="flow-cond">对着 Joey 之前发出的<strong>历史业务处理卡片</strong>点击飞书原生「回复」——<strong>无论发文字、截图、日志文件还是飞书文档链接</strong>，一律优先归并回该原卡片，不新开分拣</div>
           <div class="flow-dest sym-purple">自动续接原事项上下文</div>
         </div>
         <div class="flow-step">
+          <div class="flow-num">3</div>
+          <div class="flow-rule">再看独立转发与附件</div>
+          <div class="flow-cond">非引用历史业务卡片时，发送<strong>合并转发</strong>、<strong>图片</strong>、<strong>文件/音视频附件</strong>，或富文本中夹带图片/文件（几秒内紧跟补发文字自动合并）</div>
+          <div class="flow-dest sym-slate">自动进入「收件箱分拣」</div>
+        </div>
+        <div class="flow-step">
+          <div class="flow-num">4</div>
+          <div class="flow-rule">再看有无飞书云链接</div>
+          <div class="flow-cond">非引用历史业务卡片时，无前缀纯文本包含飞书云文档 / 知识库 / 表格 / 多维表格 / 幻灯片 / 云盘文件链接</div>
+          <div class="flow-dest sym-slate">拉取要点并进入「分拣」</div>
+        </div>
+        <div class="flow-step">
           <div class="flow-num">5</div>
-          <div class="flow-rule">最后看有无飞书文档链接</div>
-          <div class="flow-cond">无前缀纯文本包含飞书云文档 / 知识库 / 表格 / 多维表格 / 幻灯片 / 云盘文件链接 → 进分拣；<strong>其余所有纯文本（无论长短）</strong> → 直聊</div>
+          <div class="flow-rule">其余全部纯文本默认</div>
+          <div class="flow-cond">其余所有普通纯文字（无论长短、单行或多行、普通网页链接，或被防误触放行的多行标题与连续纯标点）</div>
           <div class="flow-dest sym-blue">极速直聊 Joey（纯文本）</div>
         </div>
       </div>
@@ -975,24 +975,24 @@
           </thead>
           <tbody>
             <tr>
-              <td>普通纯文字（无论 2 个字还是 500 字、单行还是多行）</td>
+              <td>普通纯文字（无论 2 个字还是 500 字、单行还是多行；含粘贴的多行 <span class="kbd">#</span> 笔记标题、<span class="kbd">##</span> 标题及 <span class="kbd">!!!</span>/<span class="kbd">～～</span> 等纯标点）</td>
               <td><strong>直接与 Joey 极速聊天</strong>，纯文本回复</td>
-              <td>让你彻底放心打长段落聊思路，不会被误判成找人或弹卡片</td>
+              <td>让你放心粘贴纪要、打长段落或发情绪标点，绝不被误判成查代码、建待办或弹卡片</td>
             </tr>
             <tr>
               <td>合并转发聊天记录 / 发截图 / 发 Excel 或日志附件</td>
-              <td>自动聚合连续消息 → <strong>进入原分拣流</strong>（提炼诉求/选仓/建任务）；发完图片或附件后几秒内紧跟补发一句文字说明，会自动合并进同一件事</td>
-              <td>处理同事丢来的问题现场时，零前缀、顺手一转加一句说明就能办</td>
+              <td>直接发送时自动聚合连续消息 → <strong>进入原分拣流</strong>（几秒内补发文字自动合并进同一件事）；<strong>若对着历史业务卡片点「回复」发截图或文件，则优先归并回该原卡片</strong></td>
+              <td>新问题零前缀顺手一转即分拣；补充已有事项现场证据时不拆单</td>
             </tr>
             <tr>
               <td>纯文字里带了飞书云文档 / 知识库 / 表格 / 多维表格 / 幻灯片 / 云盘文件链接</td>
-              <td>自动拉取文档摘要 → <strong>进入原分拣流</strong></td>
-              <td>把需求文档或资料链接丢给 Joey 时自动读文档并准备排查或建待办</td>
+              <td>直接发送时自动拉取文档摘要 → <strong>进入原分拣流</strong>（引用历史业务卡片发送时，归并回原卡片上下文）</td>
+              <td>丢需求文档或资料链接给 Joey 自动读文档并准备排查或建待办</td>
             </tr>
             <tr>
-              <td>只发单个符号（<span class="kbd">@</span> / <span class="kbd">#</span> / <span class="kbd">!</span> / <span class="kbd">~</span>）</td>
-              <td>立刻弹出对应的<strong>可视化引导面板</strong></td>
-              <td>手机端单手点选，无需背仓库名、同事全名或命令格式</td>
+              <td>仅发<strong>单个裸符号</strong>（<span class="kbd">@</span> / <span class="kbd">#</span> / <span class="kbd">!</span> / <span class="kbd">~</span>，含全角 <span class="kbd">＠＃！～</span>）</td>
+              <td>立刻弹出对应的<strong>可视化引导面板</strong>；连发多个纯标点（如 <span class="kbd">!!!</span>、<span class="kbd">！！</span>、<span class="kbd">～～</span>、<span class="kbd">###</span>、<span class="kbd">@@@</span>）自动走直聊</td>
+              <td>手机端单手点选无需背格式，同时彻底杜绝感叹号或分隔符误弹面板</td>
             </tr>
           </tbody>
         </table>
@@ -1073,7 +1073,10 @@
         <span class="sec-tag">效率核心</span>
       </div>
       <div class="callout green">
-        <strong>输入法零摩擦：</strong>所有快捷符号均同时兼容英文半角和中文全角（<span class="kbd">@</span>/<span class="kbd">＠</span>、<span class="kbd">#</span>/<span class="kbd">＃</span>、<span class="kbd">!</span>/<span class="kbd">！</span>、<span class="kbd">~</span>/<span class="kbd">～</span>）。手机中文键盘下直接打「＃INV3KU 问题」或「！明天开会」一样精准生效。
+        <strong>输入法零摩擦：</strong>所有快捷符号与系统指令均同时兼容英文半角和中文全角（<span class="kbd">@</span>/<span class="kbd">＠</span>、<span class="kbd">#</span>/<span class="kbd">＃</span>、<span class="kbd">!</span>/<span class="kbd">！</span>、<span class="kbd">~</span>/<span class="kbd">～</span>、<span class="kbd">/</span>/<span class="kbd">／</span>）。手机中文键盘下直接打「＃INV3KU 问题」「！明天开会」或「／new」一样精准生效。
+      </div>
+      <div class="callout">
+        <strong>防误触体验保护：</strong>日常随手发连续纯标点表情（如 <span class="kbd">!!!</span>、<span class="kbd">！！</span>、<span class="kbd">～～</span>、<span class="kbd">###</span>、<span class="kbd">@@@</span>），或直接粘贴多行 <span class="kbd">#</span> 笔记标题（如「<span class="kbd"># 今日评审记录</span>」加换行清单）、二级及以上标题（<span class="kbd">## 标题</span> / <span class="kbd">### 标题</span>），Joey 会自动识别为普通表达并照常进入直聊，不会误弹面板、误查代码或误建待办。
       </div>
 
       <!-- 3.1 @ -->
@@ -1256,7 +1259,8 @@
       </div>
 
       <!-- 3.5 / -->
-      <h3 id="sym-slash">3.5 <span class="kbd">/</span> 系统与对话管理指令</h3>
+      <h3 id="sym-slash">3.5 <span class="kbd">/</span> 与 <span class="kbd">／</span> 系统与对话管理指令</h3>
+      <p>同样兼容中文全角斜杠 <span class="kbd">／</span>（如手机中文键盘直接发 <span class="kbd">／new</span>、<span class="kbd">／status</span>、<span class="kbd">／help</span> 即可触发）：</p>
       <div class="table-wrap">
         <table>
           <thead>
@@ -1300,7 +1304,7 @@
 
       <h3>4.1 飞书原生「引用回复」自动延续上下文</h3>
       <p>
-        在飞书手机端或电脑端，对着 Joey 之前发出的任意消息或卡片点击「回复」，发一句话，Joey 会自动识别你在延续哪件事：
+        在飞书手机端或电脑端，对着 Joey 之前发出的任意消息或卡片点击「回复」，发一句话（或直接补发截图、日志文件、飞书文档链接），Joey 会优先绑定并延续原事项上下文，不会误开新分拣单：
       </p>
       <div class="table-wrap">
         <table>
@@ -1592,7 +1596,7 @@
             <tr>
               <td><strong>P-11</strong></td>
               <td>无前缀带飞书链接的分流规则</td>
-              <td>含飞书文档/知识库/表格/多维表格链接 → 自动进分拣；普通网页链接 → 走直聊</td>
+              <td>含飞书云文档 / 知识库 / 表格 / 多维表格 / 幻灯片 / 云盘文件链接 → 自动进分拣；普通网页链接 → 走直聊</td>
               <td>「发飞书文档链接时我也想先直聊，不想进分拣」</td>
             </tr>
           </tbody>
