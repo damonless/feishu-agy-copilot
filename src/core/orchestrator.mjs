@@ -784,6 +784,7 @@ export class CopilotOrchestrator {
               errorMessage: '处理过程中服务发生重启或中断，请点击「重试分析」继续。',
               sourceAppLink: updated.source_app_link || '',
               sourceLabel: formatCaseSourceLabel(updated, this.config.ownerOpenId),
+              showHandoffButton: this._canOfferHandoffForCase(updated),
             })
           ).catch((err) => {
             this.logger.warn?.(
@@ -932,6 +933,28 @@ export class CopilotOrchestrator {
       );
       return Array.isArray(this.config.repos) ? this.config.repos : [];
     }
+  }
+
+  _canOfferHandoffForCase(caseData, explicitRepo = null) {
+    if (explicitRepo) {
+      return Boolean(getSourceAdapter(explicitRepo).supportsIdeHandoff);
+    }
+    const payload = caseData?.payload || {};
+    const targetRepoId =
+      caseData?.repo_id ||
+      payload.selectedRepoId ||
+      payload.recommendedRepoId ||
+      caseData?.triage?.recommended_repo_id ||
+      '';
+    if (!targetRepoId) return false;
+    let repos = Array.isArray(this.config.repos) ? this.config.repos : [];
+    let repo = repos.find((r) => r.id === targetRepoId);
+    if (!repo) {
+      repos = this._reloadReposSafe();
+      repo = repos.find((r) => r.id === targetRepoId);
+    }
+    if (!repo) return false;
+    return Boolean(getSourceAdapter(repo).supportsIdeHandoff);
   }
 
   async _sendCardToOwner(card, idempotencyKey) {
@@ -1898,6 +1921,7 @@ export class CopilotOrchestrator {
           title: '快速查代码失败',
           errorMessage: formatUserError(err),
           sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
+          showHandoffButton: this._canOfferHandoffForCase(latest, repo),
         }),
         { syncContext }
       );
@@ -2357,6 +2381,7 @@ export class CopilotOrchestrator {
           title: 'IDE 深度排查交接失败',
           errorMessage: formatUserError(err),
           sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
+          showHandoffButton: this._canOfferHandoffForCase(caseData, repo),
         }),
         { syncContext }
       );
@@ -2502,6 +2527,7 @@ export class CopilotOrchestrator {
           errorMessage: formatUserError(err),
           sourceAppLink: latest.source_app_link || '',
           sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
+          showHandoffButton: this._canOfferHandoffForCase(latest),
         })
       );
       return this.db.getCase(targetId);
@@ -3884,6 +3910,7 @@ export class CopilotOrchestrator {
           errorMessage: formatUserError(err),
           sourceAppLink: latest.source_app_link || '',
           sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
+          showHandoffButton: this._canOfferHandoffForCase(latest),
         })
       );
       return this.db.getCase(caseId);
@@ -5841,6 +5868,7 @@ export class CopilotOrchestrator {
             CASE_STATES.PENDING_APPROVAL,
             CASE_STATES.PENDING_REPO_SELECT,
             CASE_STATES.PENDING_REPLY_REVIEW,
+            CASE_STATES.ERROR,
           ];
           if (!allowedHandoffStates.includes(caseData.state)) {
             this.logger.info?.(
@@ -5853,17 +5881,31 @@ export class CopilotOrchestrator {
             break;
           }
 
-          const fromReplyReview = caseData.state === CASE_STATES.PENDING_REPLY_REVIEW;
+          const fromDirectContext =
+            caseData.state === CASE_STATES.PENDING_REPLY_REVIEW ||
+            caseData.state === CASE_STATES.ERROR;
           let workingCase = caseData;
           let repo = null;
           let targetBranch = null;
           let nextNotes = String(payload.ownerNotes || '').trim();
 
-          if (fromReplyReview) {
+          if (fromDirectContext) {
             const targetRepoId =
-              actionValue.repoId || caseData.repo_id || payload.selectedRepoId || '';
+              actionValue.repoId ||
+              caseData.repo_id ||
+              payload.selectedRepoId ||
+              payload.recommendedRepoId ||
+              caseData.triage?.recommended_repo_id ||
+              '';
             const repos = this._reloadReposSafe();
             repo = repos.find((r) => r.id === targetRepoId) || null;
+            if (repo && !getSourceAdapter(repo).supportsIdeHandoff) {
+              syncContext?.tryConsume(null, {
+                type: 'info',
+                content: '知识库暂不支持转交 IDE，请直接使用快速检索',
+              });
+              break;
+            }
             targetBranch = payload.selectedBranch || null;
             if (repo && (!targetBranch || !targetBranch.ref)) {
               const branches = await this.gitManager.listRepoBranches(repo.path).catch(() => []);
@@ -5883,7 +5925,7 @@ export class CopilotOrchestrator {
               repo = resolved.repo;
               targetBranch = resolved.targetBranch;
               nextNotes = resolved.nextNotes;
-            } else {
+            } else if (caseData.state === CASE_STATES.PENDING_REPLY_REVIEW) {
               const prelim = String(caseData.analysis?.internal_analysis || '').trim();
               if (prelim) {
                 nextNotes = [nextNotes, `[快速排查初步线索]\n${prelim.slice(0, 1000)}`]
@@ -6798,6 +6840,7 @@ export class CopilotOrchestrator {
           errorMessage: formatUserError(err),
           sourceAppLink,
           sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
+          showHandoffButton: this._canOfferHandoffForCase(latest),
         }),
         { syncContext, toast: { type: 'error', content: '操作未能完成，请查看卡片说明' } }
       );
@@ -6943,6 +6986,7 @@ export class CopilotOrchestrator {
             errorMessage: '已恢复该记录，点击「重试分析」即可继续。',
             sourceAppLink,
             sourceLabel,
+            showHandoffButton: this._canOfferHandoffForCase(caseData),
           }),
           { syncContext, toast }
         );

@@ -800,6 +800,22 @@ export function buildDirectChatUpgradeCard({
   });
 }
 
+const CONFIDENCE_LABELS = Object.freeze({
+  HIGH: '高把握',
+  MID: '需核实',
+  MEDIUM: '需核实',
+  LOW: '仅供参考',
+  VERY_LOW: '仅供参考',
+  'VERY LOW': '仅供参考',
+  UNKNOWN: '待确认',
+});
+
+function formatConfidenceLabel(confidence) {
+  const raw = String(confidence ?? '').trim();
+  if (!raw) return '';
+  return CONFIDENCE_LABELS[raw.toUpperCase()] || raw;
+}
+
 export function buildReplyReviewCard({
   caseId,
   repoLabel,
@@ -820,10 +836,11 @@ export function buildReplyReviewCard({
 } = {}) {
   const cleanSource =
     typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
+  const confidenceLabel = formatConfidenceLabel(confidence);
   const headerMeta = branchLabel
-    ? `**目标仓库**：\`${repoLabel || '未知仓库'}\`  |  **分支**：\`${branchLabel}${commitSha ? ` @ ${String(commitSha).slice(0, 7)}` : ''}\`${confidence ? `  |  **把握度**：\`${confidence}\`` : ''}`
-    : confidence
-      ? `**目标仓库**：\`${repoLabel || '未知仓库'}\`  |  **把握度**：\`${confidence}\``
+    ? `**目标仓库**：\`${repoLabel || '未知仓库'}\`  |  **分支**：\`${branchLabel}${commitSha ? ` @ ${String(commitSha).slice(0, 7)}` : ''}\`${confidenceLabel ? `  |  **把握度**：\`${confidenceLabel}\`` : ''}`
+    : confidenceLabel
+      ? `**目标仓库**：\`${repoLabel || '未知仓库'}\`  |  **把握度**：\`${confidenceLabel}\``
       : `**目标仓库**：\`${repoLabel || '未知仓库'}\``;
 
   const elements = [
@@ -1190,6 +1207,7 @@ export function buildErrorCard({
   errorMessage,
   sourceAppLink,
   sourceLabel = '',
+  showHandoffButton = false,
 } = {}) {
   const cleanSource =
     typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
@@ -1209,6 +1227,15 @@ export function buildErrorCard({
         value: { action: CARD_ACTIONS.REANALYZE, caseId },
       })
     );
+    if (showHandoffButton) {
+      actionButtons.push(
+        callbackButton({
+          text: '🚀 转本机 IDE 深查',
+          type: 'default',
+          value: { action: ACTION_HANDOFF_DEEP_QA, caseId },
+        })
+      );
+    }
   }
   if (sourceAppLink) {
     actionButtons.push(openUrlButton({ text: '打开原会话', url: sourceAppLink }));

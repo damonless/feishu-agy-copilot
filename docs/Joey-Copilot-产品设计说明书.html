@@ -265,6 +265,13 @@
       color: var(--primary);
       font-weight: 600;
     }
+    .nav-list a.nav-dimmed {
+      opacity: 0.38;
+      color: var(--text-muted);
+    }
+    .nav-list a.nav-dimmed:hover {
+      opacity: 0.78;
+    }
     .nav-item-hidden { display: none; }
 
     .sidebar-footer {
@@ -902,7 +909,7 @@
           </div>
           <div class="mini-card">
             <div class="mini-card-title">2. 私聊转发 / 发图 / 飞书文档链接</div>
-            <p>合并转发同事聊天、发报错截图或 <code>.xlsx</code>/<code>.csv</code>/日志附件、或发飞书文档链接，自动归集上下文并进入分拣；先发图再在 30 秒内补一句「帮我看看这张图」会自动合并。</p>
+            <p>合并转发同事聊天、发报错截图或 <code>.xlsx</code>/<code>.csv</code>/日志附件、或发飞书文档链接，自动归集上下文并进入分拣；无论是先发一句指代性文字并在 30 秒内发图，还是先发图再在防抖窗口内（或 30 秒内）紧跟补一句「帮我看看这张图」，都会自动合并。</p>
           </div>
           <div class="mini-card">
             <div class="mini-card-title">3. 群聊 @Joey（静默防打扰）</div>
@@ -1455,6 +1462,7 @@
       searchClear?.classList.toggle('visible', isSearching);
 
       let visibleCount = 0;
+      const matchedIds = new Set();
       sections.forEach((sec) => {
         clearHighlights(sec);
         if (!isSearching) {
@@ -1469,6 +1477,7 @@
         sec.classList.toggle('hidden-by-search', !matched);
         if (matched) {
           visibleCount += 1;
+          if (sec.id) matchedIds.add(sec.id);
           highlightTerms(sec, terms);
         }
       });
@@ -1477,6 +1486,12 @@
         const groupRole = groupEl.getAttribute('data-nav-group');
         const showGroup = isSearching || groupRole === currentRole;
         groupEl.classList.toggle('nav-item-hidden', !showGroup);
+      });
+
+      navLinks.forEach((link) => {
+        const targetId = (link.getAttribute('href') || '').slice(1);
+        const isDimmed = isSearching && (!targetId || !matchedIds.has(targetId));
+        link.classList.toggle('nav-dimmed', isDimmed);
       });
 
       if (searchStatus && searchStatusText) {

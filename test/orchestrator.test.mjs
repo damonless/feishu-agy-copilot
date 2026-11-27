@@ -1845,7 +1845,8 @@ test('DM Lookup Main Flow: elastic NEED_MORE_HISTORY -> PENDING_APPROVAL -> APPR
     assert.equal(h.db.getCase(c1.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
     const reviewPatch = h.patchedCards.at(-1);
     assert.ok(JSON.stringify(reviewPatch.card).includes('UPS_6_10K'));
-    assert.ok(JSON.stringify(reviewPatch.card).includes('HIGH'));
+    assert.ok(JSON.stringify(reviewPatch.card).includes('高把握'));
+    assert.equal(JSON.stringify(reviewPatch.card).includes('`HIGH`'), false);
 
     // Non-destructive copy reply -> clipboard only (no automatic plain text); opt-in SEND_PLAIN_TEXT_REPLY sends mobile plain text
     await h.orchestrator.handleCardAction({
@@ -7928,5 +7929,193 @@ test('Adversarial review regressions: out-of-top-N branch search persistence, CA
     );
   } finally {
     await h.cleanup();
+  }
+});
+
+test('Audit-Fix2: buildErrorCard exposes IDE handoff for failed code repos, executes HANDOFF_DEEP_QA from ERROR preserving repo/branch, and blocks KB handoff', async () => {
+  const kbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'joey-err-handoff-kb-'));
+  fs.writeFileSync(path.join(kbDir, 'spec.md'), '# 规格说明\n过压保护 600V\n', 'utf8');
+
+  const branchSnapshot = {
+    ref: 'refs/heads/release/v2',
+    shortName: 'release/v2',
+    refShort: 'release/v2',
+    shortSha: 'abc1234',
+    fullSha: 'abc1234000000000000000000000000000000000',
+    committerUnix: 1732500000,
+    committerDate: '2026-11-26',
+    source: 'local',
+    hasDivergedPeer: false,
+    isCheckedOut: true,
+  };
+
+  let failAnalyzeWithTimeout = true;
+  const h = createHarness({
+    repos: [
+      { id: 'repo-code', label: '6-10k-ups', kind: 'code', path: process.cwd(), aliases: ['ups'] },
+      { id: 'kb-docs', label: '研发知识库', kind: 'knowledge_base', path: kbDir, aliases: ['知识库'] },
+    ],
+    gitManager: {
+      listRepoBranches: async () => [branchSnapshot],
+      rankBranchCandidates: () => ({
+        options: [{ value: branchSnapshot.ref, text: 'release/v2', branch: branchSnapshot }],
+        ranked: [branchSnapshot],
+        autoSelectedRef: branchSnapshot.ref,
+        autoSelectedBranch: branchSnapshot,
+        matchedCount: 1,
+      }),
+      resolveManualBranchInput: () => ({ status: 'exact', branch: branchSnapshot, query: 'release/v2' }),
+      createDetachedWorktree: async () => ({
+        worktreePath: process.cwd(),
+        commitSha: branchSnapshot.fullSha,
+        shortSha: branchSnapshot.shortSha,
+      }),
+      removeDetachedWorktree: async () => {},
+      getHeadCommitSha: async () => ({ ok: true, commitSha: branchSnapshot.fullSha }),
+    },
+    analyzeHandler: async () => {
+      if (failAnalyzeWithTimeout) {
+        const err = new Error('agy code qa timed out after 120s');
+        err.isTimeout = true;
+        throw err;
+      }
+      return {
+        structured: {
+          internal_analysis: 'ok',
+          evidence_files: [],
+          external_reply_draft: 'ok',
+          needs_more_info: false,
+          followup_questions: [],
+          confidence: 'HIGH',
+          checked_macros: [],
+        },
+        conversationId: null,
+      };
+    },
+  });
+
+  try {
+    h.orchestrator.start();
+
+    // 1. Code repo analysis times out -> error card must show 🚀 转本机 IDE 深查
+    const codeCase = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_err_handoff_code',
+      source_sender_open_id: OWNER_ID,
+      inbox_card_msg_id: 'om_card_err_handoff_code',
+      repo_id: 'repo-code',
+      triage_json: {
+        intent: INTENTS.READY_CODE_QA,
+        summary: 'E03 过压故障排查',
+        recommended_repo_ids: ['repo-code'],
+      },
+      payload: {
+        trigger: 'message',
+        recommendedRepoId: 'repo-code',
+        selectedRepoId: 'repo-code',
+        selectedBranchRef: branchSnapshot.ref,
+        selectedBranch: branchSnapshot,
+        ownerNotes: '重点看 OVP 阈值',
+        enriched: { combinedText: 'E03 过压保护阈值在哪里配置？', attachments: [] },
+      },
+    });
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: 'om_card_err_handoff_code',
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+        caseId: codeCase.case_id,
+      }),
+    });
+
+    const failedCodeRow = h.db.getCase(codeCase.case_id);
+    assert.equal(failedCodeRow.state, CASE_STATES.ERROR);
+    const errCard = h.patchedCards.at(-1)?.card;
+    assert.ok(errCard, 'expected error card patch after timeout');
+    assert.equal(validateCard2Schema(errCard), true);
+    const errCardJson = JSON.stringify(errCard);
+    assert.ok(errCardJson.includes('转本机 IDE 深查'), 'error card for code repo must include IDE handoff button');
+    assert.ok(errCardJson.includes(`"action":"${CARD_ACTIONS.HANDOFF_DEEP_QA}"`));
+
+    // 2. Clicking HANDOFF_DEEP_QA from CASE_STATES.ERROR preserves repo & branch and completes handoff
+    const clipBefore = h.clipboardWrites.length;
+    const handoffRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: 'om_card_err_handoff_code',
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.HANDOFF_DEEP_QA,
+        caseId: codeCase.case_id,
+      }),
+    });
+    const completedRow = h.db.getCase(codeCase.case_id);
+    assert.equal(completedRow.state, CASE_STATES.COMPLETED);
+    assert.equal(completedRow.repo_id, 'repo-code');
+    assert.equal(completedRow.payload?.selectedBranchRef, branchSnapshot.ref);
+    assert.ok(completedRow.payload?.deepHandoff?.filePath, 'deep handoff filePath must be recorded');
+    assert.equal(h.clipboardWrites.length, clipBefore + 1, 'deep handoff prompt should be copied to clipboard');
+    const handoffCard = handoffRes?.card || h.patchedCards.at(-1)?.card;
+    assert.ok(handoffCard, 'expected deep handoff completion card');
+    const handoffJson = JSON.stringify(handoffCard);
+    assert.ok(handoffJson.includes('已转交 Antigravity 深度排查'));
+    assert.ok(handoffJson.includes('release/v2'));
+
+    // 3. Knowledge base analysis failure -> error card must NOT show IDE handoff button, and direct HANDOFF_DEEP_QA is rejected
+    const kbCase = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_err_handoff_kb',
+      source_sender_open_id: OWNER_ID,
+      inbox_card_msg_id: 'om_card_err_handoff_kb',
+      repo_id: 'kb-docs',
+      triage_json: {
+        intent: INTENTS.READY_CODE_QA,
+        summary: '查知识库过压规格',
+        recommended_repo_ids: ['kb-docs'],
+      },
+      payload: {
+        trigger: 'message',
+        recommendedRepoId: 'kb-docs',
+        selectedRepoId: 'kb-docs',
+        enriched: { combinedText: '规格文档里的过压阈值是多少', attachments: [] },
+      },
+    });
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: 'om_card_err_handoff_kb',
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+        caseId: kbCase.case_id,
+      }),
+    });
+
+    assert.equal(h.db.getCase(kbCase.case_id).state, CASE_STATES.ERROR);
+    const kbErrCard = h.patchedCards.at(-1)?.card;
+    assert.ok(kbErrCard);
+    assert.equal(validateCard2Schema(kbErrCard), true);
+    assert.equal(
+      JSON.stringify(kbErrCard).includes(`"action":"${CARD_ACTIONS.HANDOFF_DEEP_QA}"`),
+      false,
+      'knowledge_base error card must NOT render IDE handoff button'
+    );
+
+    const kbHandoffRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: 'om_card_err_handoff_kb',
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.HANDOFF_DEEP_QA,
+        caseId: kbCase.case_id,
+      }),
+    });
+    assert.equal(h.db.getCase(kbCase.case_id).state, CASE_STATES.ERROR, 'KB case must remain in ERROR');
+    assert.ok(
+      String(kbHandoffRes?.toast?.content || '').includes('知识库暂不支持转交 IDE'),
+      'KB HANDOFF_DEEP_QA from ERROR must return friendly unsupported toast'
+    );
+  } finally {
+    await h.cleanup();
+    fs.rmSync(kbDir, { recursive: true, force: true });
   }
 });

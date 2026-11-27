@@ -1115,7 +1115,8 @@ test('New and upgraded Card 2.0 builders pass validateCard2Schema and enforce si
   });
   assert.equal(validateCard2Schema(reviewCard), true);
   const rrJson = JSON.stringify(reviewCard);
-  assert.ok(rrJson.includes('HIGH'));
+  assert.ok(rrJson.includes('高把握'));
+  assert.equal(rrJson.includes('`HIGH`'), false);
   assert.ok(rrJson.includes('ENABLE_OVP_FILTER=1'));
   assert.ok(rrJson.includes('请确认主板版本号'));
 
@@ -1980,7 +1981,7 @@ test('buildReplyReviewCard displays branchLabel, commitSha, collapsible evidence
   assert.equal(validateCard2Schema(card), true);
   assert.equal(
     card.body.elements[0].content,
-    '**目标仓库**：`6-10k-ups-hv-single`  |  **分支**：`origin/Dev_zy @ 1234567`  |  **把握度**：`HIGH`'
+    '**目标仓库**：`6-10k-ups-hv-single`  |  **分支**：`origin/Dev_zy @ 1234567`  |  **把握度**：`高把握`'
   );
   const panel = card.body.elements.find((el) => el.tag === 'collapsible_panel');
   assert.ok(panel);
@@ -4075,4 +4076,74 @@ test('Batch 2 cards & enricher: unified discard labels, no unjustified primary h
   } finally {
     await reconnectBus.stop();
   }
+});
+
+test('buildReplyReviewCard localizes confidence enums to Chinese and preserves Chinese inputs', () => {
+  const cases = [
+    ['HIGH', '高把握'],
+    ['MID', '需核实'],
+    ['LOW', '仅供参考'],
+    ['low', '仅供参考'],
+    ['medium', '需核实'],
+    ['VERY LOW', '仅供参考'],
+    ['高把握', '高把握'],
+    ['需现场复测', '需现场复测'],
+  ];
+  for (const [input, expected] of cases) {
+    const card = buildReplyReviewCard({
+      caseId: `case_conf_${input}`,
+      repoLabel: 'repo-a',
+      internalAnalysis: '分析结论',
+      confidence: input,
+    });
+    assert.equal(validateCard2Schema(card), true);
+    const headerText = card.body.elements[0].content;
+    assert.ok(
+      headerText.includes(`**把握度**：\`${expected}\``),
+      `expected "${input}" to render as "${expected}", got: ${headerText}`
+    );
+    if (/^[A-Z_\s]+$/i.test(input)) {
+      assert.equal(
+        headerText.includes(`\`${input}\``),
+        false,
+        `raw English confidence "${input}" should not leak to card header`
+      );
+    }
+  }
+
+  const noConfidenceCard = buildReplyReviewCard({
+    caseId: 'case_conf_empty',
+    repoLabel: 'repo-a',
+    internalAnalysis: '分析结论',
+    confidence: '',
+  });
+  assert.equal(validateCard2Schema(noConfidenceCard), true);
+  assert.equal(noConfidenceCard.body.elements[0].content.includes('把握度'), false);
+});
+
+test('buildErrorCard renders optional IDE handoff button only when showHandoffButton is true', () => {
+  const defaultErr = buildErrorCard({
+    caseId: 'case_err_default',
+    title: '操作执行失败',
+    errorMessage: '网络超时',
+  });
+  assert.equal(validateCard2Schema(defaultErr), true);
+  const defaultJson = JSON.stringify(defaultErr);
+  assert.ok(defaultJson.includes('重试分析'));
+  assert.equal(defaultJson.includes('转本机 IDE 深查'), false);
+  assert.equal(defaultJson.includes(CARD_ACTIONS.HANDOFF_DEEP_QA), false);
+
+  const codeErr = buildErrorCard({
+    caseId: 'case_err_code',
+    title: '操作执行失败',
+    errorMessage: '本次处理超时了，建议点击「转本机 IDE 深查」。',
+    sourceAppLink: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_1',
+    showHandoffButton: true,
+  });
+  assert.equal(validateCard2Schema(codeErr), true);
+  const codeJson = JSON.stringify(codeErr);
+  assert.ok(codeJson.includes('🚀 转本机 IDE 深查'));
+  assert.ok(codeJson.includes(`"action":"${CARD_ACTIONS.HANDOFF_DEEP_QA}"`));
+  assert.ok(codeJson.includes('"caseId":"case_err_code"'));
+  assert.ok(codeJson.includes('打开原会话'));
 });
