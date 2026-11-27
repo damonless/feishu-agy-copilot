@@ -88,17 +88,21 @@ const PROGRESS_MIN_PATCH_INTERVAL_MS = 4000;
 const PROGRESS_SAME_STAGE_INTERVAL_MS = 12000;
 const AUTH_ALERT_CARD_KV_KEY = 'auth_alert_card_msg_id';
 
-function formatToolStageChinese(toolName, stage, target = '') {
+function formatToolStageChinese(toolName, stage, target = '', { isKnowledge = false } = {}) {
   const rawTool = String(toolName || '').trim().toLowerCase();
   const rawStage = String(stage || '').trim().toLowerCase();
   const rawTarget = typeof target === 'string' ? target.trim() : '';
   const targetText = rawTarget ? (path.basename(rawTarget) || rawTarget).slice(0, 48) : '';
 
   let category = rawStage || rawTool || 'analyzing';
-  let label = '正在排查代码';
+  let label = isKnowledge ? '正在检索知识库' : '正在排查代码';
   if (/read_file|view_file|read/.test(rawTool)) {
     category = 'read_source';
-    label = targetText ? `正在精读源码 ${targetText}` : '正在精读源码';
+    if (isKnowledge) {
+      label = targetText ? `正在阅读文档 ${targetText}` : '正在阅读知识库文档';
+    } else {
+      label = targetText ? `正在精读源码 ${targetText}` : '正在精读源码';
+    }
   } else if (/codegraph/.test(rawTool)) {
     category = 'codegraph';
     label = targetText ? `正在检索代码调用链（${targetText}）` : '正在检索代码调用链';
@@ -107,15 +111,15 @@ function formatToolStageChinese(toolName, stage, target = '') {
     label = '正在检索历史排查经验';
   } else if (/grep|search|find/.test(rawTool)) {
     category = 'search_files';
-    label = '正在定位关键代码位置';
+    label = isKnowledge ? '正在定位关键文档段落' : '正在定位关键代码位置';
   } else if (/list_dir|ls/.test(rawTool)) {
     category = 'browse_tree';
-    label = '正在浏览仓库结构';
+    label = isKnowledge ? '正在浏览知识库目录' : '正在浏览仓库结构';
   } else if (/step_update|analyz|plan/.test(rawStage)) {
     category = 'analyze_logic';
-    label = '正在分析代码逻辑';
+    label = isKnowledge ? '正在整理知识库结论' : '正在分析代码逻辑';
   } else if (targetText) {
-    label = `正在排查 ${targetText}`;
+    label = isKnowledge ? `正在查阅 ${targetText}` : `正在排查 ${targetText}`;
   }
   return { category, label };
 }
@@ -2120,6 +2124,8 @@ export class CopilotOrchestrator {
       buildTaskPreviewCard({
         caseId,
         taskDraft,
+        sourceAppLink: caseData.source_app_link || '',
+        sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
       })
     );
     return this.db.getCase(caseId);
@@ -3540,14 +3546,20 @@ export class CopilotOrchestrator {
           contextText,
           limit: defaultLimit,
         });
-        branchOptions = Array.isArray(customBranchOptions) ? customBranchOptions : ranked.options;
-        const preservedRef =
+        branchOptions = Array.isArray(customBranchOptions)
+          ? [...customBranchOptions]
+          : [...ranked.options];
+        const rawSavedRef =
           !Array.isArray(customBranchOptions) &&
           payload.selectedRepoId === selectedRepo.id &&
-          typeof payload.selectedBranchRef === 'string' &&
-          payload.selectedBranchRef.trim() &&
-          branchOptions.some((o) => o.value === payload.selectedBranchRef.trim())
+          typeof payload.selectedBranchRef === 'string'
             ? payload.selectedBranchRef.trim()
+            : '';
+        const preservedRef =
+          rawSavedRef &&
+          (branchOptions.some((o) => o.value === rawSavedRef) ||
+            (Array.isArray(branches) && branches.some((b) => b.ref === rawSavedRef)))
+            ? rawSavedRef
             : '';
         const fallbackDefaultRef =
           ranked.defaultSelectedRef || ranked.autoSelectedRef || '';
@@ -3563,6 +3575,16 @@ export class CopilotOrchestrator {
             (b) => b.ref === selectedBranchRef
           );
           if (matched) {
+            if (!branchOptions.some((o) => o.value === matched.ref)) {
+              branchOptions = [
+                {
+                  value: matched.ref,
+                  text: formatBranchOptionLabel(matched, { matchedHint: true }),
+                  branch: matched,
+                },
+                ...branchOptions,
+              ].slice(0, 20);
+            }
             selectedBranchSnapshot = {
               ref: matched.ref,
               shortName: matched.shortName || '',
@@ -4332,7 +4354,7 @@ export class CopilotOrchestrator {
       }
     }
 
-    if (this.db.getCase(caseId)?.state === CASE_STATES.IGNORED) {
+    if (this.db.getCase(caseId)?.state !== CASE_STATES.ANALYZING_CODE) {
       return this.db.getCase(caseId);
     }
 
@@ -4391,7 +4413,9 @@ export class CopilotOrchestrator {
         return;
       }
       const now = Date.now();
-      const { category, label: stepLabel } = formatToolStageChinese(toolName, stage, target);
+      const { category, label: stepLabel } = formatToolStageChinese(toolName, stage, target, {
+        isKnowledge: !supportsBranches,
+      });
       if (Number.isFinite(lastProgressPatchAt) && now - lastProgressPatchAt < minProgressIntervalMs) {
         return;
       }
@@ -4417,7 +4441,7 @@ export class CopilotOrchestrator {
       progressPatchPromise = this._sendOrPatchCaseCard(
         latest,
         buildProgressCard({
-          title: '正在快速排查代码',
+          title: supportsBranches ? '正在快速排查代码' : '正在检索知识库',
           stageText,
           caseId,
           sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
@@ -4490,7 +4514,7 @@ export class CopilotOrchestrator {
         ).catch(() => '');
       }
 
-      if (this.db.getCase(caseId)?.state === CASE_STATES.IGNORED) {
+      if (this.db.getCase(caseId)?.state !== CASE_STATES.ANALYZING_CODE) {
         await progressPatchPromise;
         return this.db.getCase(caseId);
       }
@@ -4529,7 +4553,7 @@ export class CopilotOrchestrator {
       await progressPatchPromise;
 
       const latestAfterAnalyze = this.db.getCase(caseId);
-      if (!latestAfterAnalyze || latestAfterAnalyze.state === CASE_STATES.IGNORED) {
+      if (!latestAfterAnalyze || latestAfterAnalyze.state !== CASE_STATES.ANALYZING_CODE) {
         return latestAfterAnalyze;
       }
 
@@ -4540,6 +4564,9 @@ export class CopilotOrchestrator {
         ...(latestAfterAnalyze.payload?.queuedQuotedReplies
           ? { queuedQuotedReplies: latestAfterAnalyze.payload.queuedQuotedReplies }
           : {}),
+        previousAnalysis: null,
+        previousRepoId: null,
+        previousBranch: null,
         lastAnalyzedCommitSha: commitSha,
         lastAnalyzedSameBranch: supportsBranches && sameBranch,
       };
@@ -4598,7 +4625,7 @@ export class CopilotOrchestrator {
     } catch (err) {
       await progressPatchPromise;
       const latestOnError = this.db.getCase(caseId);
-      if (err?.isCancelled || latestOnError?.state === CASE_STATES.IGNORED) {
+      if (err?.isCancelled || !latestOnError || latestOnError.state !== CASE_STATES.ANALYZING_CODE) {
         return latestOnError;
       }
       throw err;
@@ -5673,7 +5700,8 @@ export class CopilotOrchestrator {
             break;
           }
           const branchInput = String(formValues.branch_input ?? '').trim();
-          const guidance = String(formValues.extra_guidance ?? '').trim();
+          const hasGuidanceField = Object.prototype.hasOwnProperty.call(formValues, 'extra_guidance');
+          const guidance = hasGuidanceField ? String(formValues.extra_guidance ?? '').trim() : String(payload.ownerNotes || '').trim();
           const targetRepoId =
             payload.selectedRepoId ||
             payload.recommendedRepoId ||
@@ -5682,12 +5710,14 @@ export class CopilotOrchestrator {
           const repos = this._reloadReposSafe();
           const repo = repos.find((r) => r.id === targetRepoId) || null;
 
-          let workingCase = this.db.updateCase(caseId, {
-            payload: {
-              ...payload,
-              ownerNotes: guidance,
-            },
-          });
+          let workingCase = hasGuidanceField
+            ? this.db.updateCase(caseId, {
+                payload: {
+                  ...payload,
+                  ownerNotes: guidance,
+                },
+              })
+            : caseData;
 
           if (branchInput && repo && getSourceAdapter(repo).supportsBranches) {
             let branches = await this.gitManager.listRepoBranches(repo.path);
@@ -6509,9 +6539,13 @@ export class CopilotOrchestrator {
             break;
           }
 
-          const followupText =
-            (typeof formValues.followup_reply === 'string' && formValues.followup_reply.trim()) ||
-            String(caseData.triage?.suggested_followup_reply ?? '');
+          const rawFormFollowup =
+            typeof formValues.followup_reply === 'string' ? formValues.followup_reply.trim() : '';
+          const originalFollowup = String(caseData.triage?.suggested_followup_reply ?? '');
+          let followupText = rawFormFollowup || originalFollowup;
+          if (originalFollowup.length > 900 && rawFormFollowup) {
+            followupText = `${originalFollowup}\n\n补充说明：${rawFormFollowup}`;
+          }
 
           let clipboardOk = false;
           try {
@@ -6740,7 +6774,11 @@ export class CopilotOrchestrator {
       }
     } catch (err) {
       const latest = this.db.getCase(caseId) || caseData;
-      if (err?.isCancelled || latest.state === CASE_STATES.IGNORED) {
+      if (
+        err?.isCancelled ||
+        latest.state === CASE_STATES.IGNORED ||
+        (action === CARD_ACTIONS.REANALYZE && latest.state === CASE_STATES.PENDING_REPLY_REVIEW)
+      ) {
         return latest;
       }
       this.logger.error?.(

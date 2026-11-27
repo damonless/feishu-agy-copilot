@@ -3784,18 +3784,28 @@ test('Quick-action Card 2.0 builders (@, #, ~) pass validateCard2Schema across e
     assert.equal(validateCard2Schema(bounded), true);
   }
 
-  // Recent contacts capped at 6 buttons
+  // Recent contacts capped at 6 buttons and use updated terminology
   const pickerPopulated = cards[1];
   const colSet = pickerPopulated.body.elements.find((el) => el.tag === 'column_set');
   assert.ok(colSet);
   assert.equal(colSet.columns.length, 6);
   assert.ok(colSet.columns[1].elements[0].text.content.startsWith('[群] 技术支持群'));
+  const pickerJson = JSON.stringify(pickerPopulated);
+  assert.ok(pickerJson.includes('点一下直接看最近聊天'));
+  assert.ok(pickerJson.includes('🔍 搜索最近聊天'));
+  assert.equal(pickerJson.includes('拉取近期诉求'), false);
 
   // Quick Code QA form has select_static with __auto__ + deduped repos and preselected initial_option
   const codeQaForm = cards[3].body.elements.find((el) => el.tag === 'form');
   const codeQaSelect = codeQaForm.elements.find((el) => el.tag === 'select_static');
   assert.equal(codeQaSelect.options.length, 3); // __auto__ + 2 unique repos
   assert.equal(codeQaSelect.initial_option, 'INV3KU');
+  assert.equal(codeQaSelect.options[0].text.content, '✨ 自动推荐最匹配仓库（先看确认卡再查）');
+  assert.equal(codeQaSelect.options[0].text.content.includes('审批卡'), false);
+  const codeQaJson = JSON.stringify(cards[3]);
+  assert.ok(codeQaJson.includes('直接开始排查'));
+  assert.ok(codeQaJson.includes('会先发送确认卡'));
+  assert.equal(codeQaJson.includes('免审批'), false);
 
   // Overflow prefilled question moves full text above form and sets required=false on input
   const codeQaOverflow = cards[4];
@@ -4024,4 +4034,45 @@ test('Batch 2 cards & enricher: unified discard labels, no unjustified primary h
   assert.ok(taskJson.includes(CARD_ACTIONS.APPLY_PENDING_FOLLOWUPS));
   assert.ok(taskJson.includes('改为查仓库'));
   assert.ok(taskJson.includes('暂不处理'));
+
+  // 7. LarkEventBus preserves everReady across reconnects for optional application.bot.menu_v6 consumer
+  const menuChildren = [];
+  const reconnectBus = new LarkEventBus({
+    binPath: 'lark-cli.exe',
+    appId: 'cli_test_reconnect',
+    appSecret: '',
+    backoffMs: [15, 15],
+    logger: { info() {}, warn() {}, error() {} },
+    spawnFn: (_bin, args) => {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.stdin = new PassThrough();
+      child.stdin.on('finish', () => child.emit('close', 0, null));
+      child.kill = () => child.emit('close', 0, null);
+      if (args.includes('application.bot.menu_v6')) {
+        menuChildren.push(child);
+      }
+      return child;
+    },
+  });
+  try {
+    reconnectBus.start();
+    assert.equal(menuChildren.length, 1);
+    // First spawn becomes ready, then disconnects transiently
+    menuChildren[0].stderr.write('[event] ready\n');
+    await new Promise((r) => setTimeout(r, 10));
+    menuChildren[0].emit('close', 1, null);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(menuChildren.length, 2, 'optional consumer should reconnect after being ready once');
+    // Second spawn fails before ready (transient outage) -> must STILL retry because everReady was true
+    menuChildren[1].emit('close', 1, null);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(
+      menuChildren.length >= 3,
+      'optional consumer must preserve everReady across reconnects instead of permanently dying on first failed retry'
+    );
+  } finally {
+    await reconnectBus.stop();
+  }
 });

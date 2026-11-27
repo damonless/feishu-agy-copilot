@@ -902,7 +902,7 @@
           </div>
           <div class="mini-card">
             <div class="mini-card-title">2. 私聊转发 / 发图 / 飞书文档链接</div>
-            <p>合并转发同事聊天、发报错截图或 `.xlsx`/`.csv`/日志附件、或发飞书文档链接，自动归集上下文并进入分拣；先发图再在 30 秒内补一句「帮我看看这张图」会自动合并。</p>
+            <p>合并转发同事聊天、发报错截图或 <code>.xlsx</code>/<code>.csv</code>/日志附件、或发飞书文档链接，自动归集上下文并进入分拣；先发图再在 30 秒内补一句「帮我看看这张图」会自动合并。</p>
           </div>
           <div class="mini-card">
             <div class="mini-card-title">3. 群聊 @Joey（静默防打扰）</div>
@@ -963,7 +963,7 @@
                 <td><span class="kbd">#</span></td>
                 <td>弹「快速查代码」选仓提问卡</td>
                 <td><span class="kbd">#UPS1-3K E03阈值</span> / <span class="kbd">#E03原因</span></td>
-                <td>命中单个仓库免审批直接查；富文本带图以 `#` 开头优先按查代码路由并保留图片；多行 Markdown 标题不会误触发</td>
+                <td>命中单个仓库跳过确认卡直接查；富文本带图以 <code>#</code> 开头优先按查代码路由并保留图片；多行 Markdown 标题不会误触发</td>
               </tr>
               <tr>
                 <td><span class="kbd">!</span></td>
@@ -975,7 +975,7 @@
                 <td><span class="kbd">~</span></td>
                 <td>弹「转本机 IDE 深查」选仓卡</td>
                 <td><span class="kbd">~INV3KU 软启时序</span></td>
-                <td>自动核对主工作区 HEAD 与目标分支是否一致，不一致时在卡片与交接文档顶部给 `git switch` 提示</td>
+                <td>自动核对主工作区 HEAD 与目标分支是否一致，不一致时在卡片与交接文档顶部给 <code>git switch</code> 提示</td>
               </tr>
             </tbody>
           </table>
@@ -1128,7 +1128,7 @@
           <button type="button" class="copy-btn" data-copy="npm.cmd run smoke">复制</button>
         </div>
         <div class="callout">
-          <strong>自检说明：</strong><code>npm.cmd run smoke</code> 会自动检查配置文件（拦截示例占位符）、<code>appSecret</code>、仓库路径、Git 状态（知识库自动跳过 Git 检查）、<code>agy</code>、飞书授权及三条事件订阅（含 <code>application.bot.menu_v6</code>），且每一条失败都会直接给出修复命令。服务启动 15 秒后也会自动做一次后台授权自检。
+          <strong>自检说明：</strong><code>npm.cmd run smoke</code> 会自动检查配置文件（拦截示例占位符）、<code>appSecret</code>、仓库路径、Git 状态（知识库自动跳过 Git 检查）、<code>agy</code>、飞书授权及三条事件订阅（含 <code>application.bot.menu_v6</code>），且每一条失败都会直接给出修复命令。服务启动 5 秒后也会自动做一次后台授权自检。
         </div>
       </section>
 
@@ -1531,8 +1531,17 @@
       link.addEventListener('click', () => {
         const targetId = (link.getAttribute('href') || '').slice(1);
         const targetEl = targetId ? document.getElementById(targetId) : null;
-        if (targetEl && targetEl.classList.contains('hidden-by-search')) {
-          clearSearch(false);
+        if (targetEl) {
+          const targetRole = targetEl.dataset.role;
+          if (targetRole && targetRole !== currentRole) {
+            currentRole = targetRole === 'ops' ? 'ops' : 'daily';
+            roleButtons.forEach((btn) => {
+              btn.classList.toggle('active', btn.dataset.role === currentRole);
+            });
+          }
+          if (targetEl.classList.contains('hidden-by-search') || targetEl.classList.contains('hidden-by-role')) {
+            clearSearch(false);
+          }
         }
         closeDrawer();
       });
@@ -1545,6 +1554,7 @@
         return;
       }
       const atBottom =
+        window.scrollY > 0 &&
         window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 24;
       let currentId = visibleSections[0].id;
       if (atBottom) {
@@ -1565,11 +1575,15 @@
     window.addEventListener('scroll', updateActiveNav, { passive: true });
     window.addEventListener('resize', updateActiveNav, { passive: true });
 
-    // One-click copy buttons
+    // One-click copy buttons (with resilient file:/// fallback)
     async function copyText(text) {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(text);
-        return;
+        try {
+          await navigator.clipboard.writeText(text);
+          return;
+        } catch {
+          // Fall back to execCommand on restricted file:/// origins
+        }
       }
       const ta = document.createElement('textarea');
       ta.value = text;
@@ -1578,8 +1592,11 @@
       ta.style.opacity = '0';
       document.body.appendChild(ta);
       ta.select();
-      document.execCommand('copy');
+      const copied = document.execCommand('copy');
       document.body.removeChild(ta);
+      if (!copied) {
+        throw new Error('execCommand copy failed');
+      }
     }
 
     document.querySelectorAll('.copy-btn').forEach((btn) => {

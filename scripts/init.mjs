@@ -31,6 +31,10 @@ export function validateConfigAnswers(answers) {
   if (!appId || !/^cli_[A-Za-z0-9_-]+$/.test(appId) || isPlaceholderValue(appId)) {
     errors.push('appId 必须为有效的飞书应用 App ID（以 cli_ 开头，不能使用占位符）');
   }
+  const appSecret = String(answers?.appSecret ?? '').trim();
+  if (appSecret && isPlaceholderValue(appSecret)) {
+    errors.push('appSecret 不能填写示例占位符（如暂不配置请留空）');
+  }
   if (repos.length === 0) {
     errors.push('至少需要配置 1 个仓库或知识库目录');
   }

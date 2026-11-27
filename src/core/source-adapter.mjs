@@ -69,15 +69,44 @@ function extractKbSearchTerms(queryText) {
   if (typeof queryText !== 'string' || !queryText.trim()) return [];
   const terms = [];
   const seen = new Set();
-  for (const m of queryText.matchAll(/[\u4e00-\u9fa5]{2,8}|[A-Za-z0-9_.-]{2,32}/g)) {
+  for (const m of queryText.matchAll(/[A-Za-z0-9_.-]{2,32}/g)) {
     const t = m[0].trim();
     const key = t.toLowerCase();
     if (!t || seen.has(key)) continue;
     seen.add(key);
     terms.push(t);
-    if (terms.length >= 12) break;
+    if (terms.length >= 16) break;
   }
   return terms;
+}
+
+function scorePathAgainstQuery(relPath, queryText, asciiTermsLower) {
+  const pathLower = relPath.toLowerCase();
+  let score = 0;
+
+  for (const term of asciiTermsLower) {
+    if (pathLower.includes(term)) score += 3;
+  }
+
+  if (typeof queryText === 'string' && queryText.length > 0) {
+    const pathCjkSegments = relPath.match(/[\u4e00-\u9fa5]{2,}/g) || [];
+    const matchedBigrams = new Set();
+    for (const seg of pathCjkSegments) {
+      if (queryText.includes(seg)) {
+        score += 6;
+        continue;
+      }
+      for (let i = 0; i <= seg.length - 2; i += 1) {
+        const bg = seg.slice(i, i + 2);
+        if (!matchedBigrams.has(bg) && queryText.includes(bg)) {
+          matchedBigrams.add(bg);
+          score += 2;
+        }
+      }
+    }
+  }
+
+  return score;
 }
 
 /**
@@ -105,11 +134,7 @@ export function buildKnowledgeBaseIndex({
     const termsLower = terms.map((t) => t.toLowerCase());
 
     const scored = files.map((file) => {
-      const pathLower = file.relPath.toLowerCase();
-      let score = 0;
-      for (const term of termsLower) {
-        if (pathLower.includes(term)) score += 3;
-      }
+      let score = scorePathAgainstQuery(file.relPath, queryText, termsLower);
       if (file.ext === '.md' || file.ext === '.xlsx' || file.ext === '.csv') {
         score += 1;
       }

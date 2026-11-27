@@ -22,7 +22,7 @@ const PLACEHOLDER_RE_LIST = [
 export function hasTemplatePlaceholder(configObj) {
   const hits = [];
   if (!configObj || typeof configObj !== 'object') return hits;
-  for (const field of ['ownerOpenId', 'appId']) {
+  for (const field of ['ownerOpenId', 'appId', 'appSecret']) {
     const val = String(configObj[field] ?? '').trim();
     if (val && PLACEHOLDER_RE_LIST.some((re) => re.test(val))) {
       hits.push(`${field}=${val}`);
@@ -231,11 +231,13 @@ async function main() {
     );
     results.push({
       name: 'config/repos.json & repo paths',
-      ok: missing.length === 0,
+      ok: loadedConfig.repos.length > 0 && missing.length === 0,
       detail:
-        missing.length === 0
-          ? `${loadedConfig.repos.length} 个仓库/知识库路径已验证存在`
-          : `目录不存在：${missing.map((m) => `${m.id} (${m.path})`).join(', ')}`,
+        loadedConfig.repos.length === 0
+          ? '未配置任何仓库或知识库'
+          : missing.length === 0
+            ? `${loadedConfig.repos.length} 个仓库/知识库路径已验证存在`
+            : `目录不存在：${missing.map((m) => `${m.id} (${m.path})`).join(', ')}`,
       fix: '编辑 config/repos.json 修正仓库 path，或重新运行 npm.cmd run setup',
     });
   }

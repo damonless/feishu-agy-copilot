@@ -372,7 +372,12 @@ export class LarkEventBus extends EventEmitter {
     }
   }
 
-  #spawnConsumer(eventKey, emitName, attempt = 0, { optional = false, normalize = null } = {}) {
+  #spawnConsumer(
+    eventKey,
+    emitName,
+    attempt = 0,
+    { optional = false, normalize = null, everReady = false } = {}
+  ) {
     if (this.stopping) return;
 
     const existing = this.consumers.get(eventKey);
@@ -386,7 +391,7 @@ export class LarkEventBus extends EventEmitter {
       attempt,
       optional,
       normalize,
-      everReady: false,
+      everReady: Boolean(everReady),
       child: null,
       ready: false,
       restartTimer: null,
@@ -528,6 +533,7 @@ export class LarkEventBus extends EventEmitter {
         this.#spawnConsumer(state.eventKey, state.emitName, nextAttempt, {
           optional: state.optional,
           normalize: state.normalize,
+          everReady: state.everReady,
         });
       }
     }, delayMs);

@@ -7458,7 +7458,6 @@ test('Batch 2 regression: knowledge-base reanalyze/quoted followups, mixed text+
   fs.writeFileSync(path.join(kbDir, '售后手册.md'), '# 售后说明\nE03 过压阈值 480V\n', 'utf8');
 
   let fetchDocCalls = 0;
-  let capturedHandoffPrompt = '';
   let blockAnalyze = false;
   let releaseAnalyze = null;
 
@@ -7467,37 +7466,6 @@ test('Batch 2 regression: knowledge-base reanalyze/quoted followups, mixed text+
       { id: 'repo-a', label: 'INV3KU', path: 'C:\\repos\\inv3ku', hint: '离网逆变器' },
       { id: 'kb-docs', label: '售后知识库', path: kbDir, kind: 'knowledge', hint: '文档与参数表' },
     ],
-    branchesByRepo: {
-      'C:\\repos\\inv3ku': [
-        {
-          ref: 'refs/heads/main',
-          shortName: 'main',
-          refShort: 'main',
-          shortSha: '1111111',
-          fullSha: '1111111111111111111111111111111111111111',
-          source: 'local',
-          isCheckedOut: true,
-        },
-        {
-          ref: 'refs/heads/Dev_6KU_Para_天科纳能_GTH',
-          shortName: 'Dev_6KU_Para_天科纳能_GTH',
-          refShort: 'Dev_6KU_Para_天科纳能_GTH',
-          shortSha: '2222222',
-          fullSha: '2222222222222222222222222222222222222222',
-          source: 'local',
-          isCheckedOut: false,
-        },
-      ],
-    },
-    handoffHandler: async ({ prompt }) => {
-      capturedHandoffPrompt = prompt;
-      return {
-        ok: true,
-        mode: 'clipboard_file',
-        filePath: 'C:\\tmp\\handoff_reg.md',
-        copiedToClipboard: true,
-      };
-    },
     analyzeHandler: async (opts) => {
       if (blockAnalyze) {
         blockAnalyze = false;
@@ -7668,7 +7636,7 @@ test('Batch 2 regression: knowledge-base reanalyze/quoted followups, mixed text+
     );
 
     // 3. Media `post` with ~repo preserves attachments in IDE handoff prompt, and #repo post deduplicates docExcerpts
-    capturedHandoffPrompt = '';
+    const clipBeforeTilde = h.clipboardWrites.length;
     await h.orchestrator.handleMessage({
       message_id: 'om_reg_post_tilde',
       chat_id: 'oc_dm_owner',
@@ -7678,8 +7646,10 @@ test('Batch 2 regression: knowledge-base reanalyze/quoted followups, mixed text+
       message_type: 'post',
       content: '~repo-a 请结合截图深查母线保护 [image]',
     });
+    assert.equal(h.clipboardWrites.length, clipBeforeTilde + 1);
+    const tildePrompt = String(h.clipboardWrites.at(-1) || '');
     assert.ok(
-      capturedHandoffPrompt.includes('om_reg_post_tilde.png'),
+      tildePrompt.includes('om_reg_post_tilde.png'),
       '~repo media post must include downloaded attachment path in IDE handoff prompt'
     );
 
@@ -7702,7 +7672,7 @@ test('Batch 2 regression: knowledge-base reanalyze/quoted followups, mixed text+
       '#repo media post must deduplicate docExcerpts by URL'
     );
 
-    // 4. #repo 天科纳能 PAYGO shortcut resolves CJK customer branch Dev_6KU_Para_天科纳能_GTH
+    // 4. #repo 天科纳能 PAYGO shortcut resolves CJK customer branch Customization_天科纳能_V156
     const analyzeBeforeCjkShortcut = h.analyzeCalls.length;
     await h.orchestrator.handleMessage({
       message_id: 'om_reg_cjk_branch',
@@ -7717,11 +7687,246 @@ test('Batch 2 regression: knowledge-base reanalyze/quoted followups, mixed text+
     const cjkCase = h.db.listRecentCases(10).find((c) => c.source_msg_id === 'om_reg_cjk_branch');
     assert.equal(
       cjkCase.payload?.selectedBranch?.shortName,
-      'Dev_6KU_Para_天科纳能_GTH',
+      'Customization_天科纳能_V156',
       '#repo with Chinese customer name must match CJK branch in shortcut resolution'
     );
   } finally {
     await h.cleanup();
     fs.rmSync(kbDir, { recursive: true, force: true });
+  }
+});
+
+test('Adversarial review regressions: out-of-top-N branch search persistence, CANCEL_RERUN pre-analyze race, and COPY_FOLLOWUP >900-char overflow', async () => {
+  // 1. Out-of-top-N searched branch must appear in branch_select options and survive subsequent approval card refreshes
+  const manyBranches = Array.from({ length: 12 }, (_, idx) => ({
+    ref: `refs/heads/${idx === 0 ? 'main' : idx === 11 ? 'Dev_Old_Rare_Branch' : `Dev_Recent_${idx}`}`,
+    shortName: idx === 0 ? 'main' : idx === 11 ? 'Dev_Old_Rare_Branch' : `Dev_Recent_${idx}`,
+    refShort: idx === 0 ? 'main' : idx === 11 ? 'Dev_Old_Rare_Branch' : `Dev_Recent_${idx}`,
+    shortSha: String(1000000 + idx),
+    fullSha: `${String(1000000 + idx)}${'0'.repeat(33)}`,
+    committerUnix: 1700000000 - idx * 3600,
+    committerDate: '2026-11-01',
+    source: 'local',
+    hasDivergedPeer: false,
+    isCheckedOut: idx === 0,
+  }));
+
+  let blockWorktree = false;
+  let rejectWorktree = null;
+  let worktreeStarted = null;
+
+  const h = createHarness({
+    repos: [{ id: 'repo-a', label: 'INV3KU', path: 'C:\\repos\\inv3ku', hint: '离网逆变器' }],
+    triageHandler: async () => ({
+      structured: {
+        intent: INTENTS.READY_CODE_QA,
+        summary: 'E03 排查',
+        recommended_repo_ids: ['repo-a'],
+        recommendation_reason: '匹配 INV3KU',
+        branch_hints: [],
+        confidence: 'HIGH',
+      },
+    }),
+    analyzeHandler: async () => ({
+      conversationId: 'conv-v2',
+      structured: {
+        internal_analysis: '新版分析结论',
+        evidence_files: ['src/ovp.c:10'],
+        external_reply_draft: '新版回复草稿',
+        needs_more_info: false,
+        followup_questions: [],
+        confidence: 'HIGH',
+        checked_macros: [],
+      },
+    }),
+  });
+
+  // Override gitManager to return 12 branches and controllable detached worktree
+  const origGit = h.orchestrator.gitManager;
+  h.orchestrator.gitManager = {
+    ...origGit,
+    listRepoBranches: async () => manyBranches,
+    getHeadCommitSha: async () => ({ ok: true, commitSha: manyBranches[0].fullSha }),
+    createDetachedWorktree: async (opts) => {
+      if (blockWorktree) {
+        blockWorktree = false;
+        if (worktreeStarted) worktreeStarted();
+        return await new Promise((_, reject) => {
+          rejectWorktree = reject;
+        });
+      }
+      return await origGit.createDetachedWorktree(opts);
+    },
+  };
+
+  try {
+    const branchCase = h.db.createCase({
+      state: CASE_STATES.PENDING_APPROVAL,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_rare_branch',
+      source_sender_open_id: OWNER_ID,
+      inbox_card_msg_id: 'om_card_rare_branch',
+      repo_id: 'repo-a',
+      payload: {
+        trigger: 'hash_qa',
+        recommendedRepoId: 'repo-a',
+        selectedRepoId: 'repo-a',
+        ownerNotes: '已有重点提示',
+        enriched: { combinedText: '查老客户分支 E03', attachments: [] },
+      },
+    });
+
+    // Search for branch #12 (outside top 6 ranked options) WITHOUT sending extra_guidance field
+    const applyRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: 'om_card_rare_branch',
+      action_name: CARD_ACTIONS.APPLY_APPROVAL_OPTIONS,
+      form_value: JSON.stringify({ branch_input: 'Dev_Old_Rare_Branch' }),
+    });
+    assert.ok(applyRes?.card, 'APPLY_APPROVAL_OPTIONS must return updated card');
+    const selectEl = applyRes.card.body.elements.find((e) => e.tag === 'select_static');
+    assert.equal(selectEl?.initial_option, 'refs/heads/Dev_Old_Rare_Branch');
+    assert.ok(
+      selectEl?.options?.some((o) => o.value === 'refs/heads/Dev_Old_Rare_Branch'),
+      'searched branch outside top-N must be injected into branch_select options'
+    );
+    assert.equal(
+      h.db.getCase(branchCase.case_id).payload?.ownerNotes,
+      '已有重点提示',
+      'omitted extra_guidance field must not erase existing ownerNotes'
+    );
+
+    // Let previous sync card action's finally block release _activeCaseActions before next user click
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Subsequent card refresh (toggle advanced options) must preserve the searched branch
+    const toggleRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: 'om_card_rare_branch',
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.TOGGLE_APPROVAL_ADVANCED,
+        caseId: branchCase.case_id,
+        expanded: true,
+      }),
+    });
+    const refreshedSelect = toggleRes?.card?.body?.elements?.find((e) => e.tag === 'select_static');
+    assert.equal(
+      refreshedSelect?.initial_option,
+      'refs/heads/Dev_Old_Rare_Branch',
+      'searched out-of-top-N branch must survive approval card re-renders'
+    );
+    assert.equal(
+      h.db.getCase(branchCase.case_id).payload?.selectedBranchRef,
+      'refs/heads/Dev_Old_Rare_Branch'
+    );
+
+    // 2. CANCEL_RERUN triggered while createDetachedWorktree is still pending (before analyzeCode)
+    const rerunCase = h.db.createCase({
+      state: CASE_STATES.PENDING_REPLY_REVIEW,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_cancel_race',
+      source_sender_open_id: OWNER_ID,
+      inbox_card_msg_id: 'om_card_cancel_race',
+      repo_id: 'repo-a',
+      analysis_json: {
+        internal_analysis: '上一版分析结论',
+        evidence_files: ['src/old.c:1'],
+        external_reply_draft: '上一版回复草稿',
+        needs_more_info: false,
+        followup_questions: [],
+        confidence: 'HIGH',
+        checked_macros: [],
+      },
+      payload: {
+        trigger: 'hash_qa',
+        selectedRepoId: 'repo-a',
+        selectedBranchRef: manyBranches[11].ref,
+        selectedBranch: manyBranches[11],
+        enriched: { combinedText: '查 E03', attachments: [] },
+      },
+    });
+
+    blockWorktree = true;
+    const worktreeReady = new Promise((resolve) => {
+      worktreeStarted = resolve;
+    });
+    const analyzeBeforeCancel = h.analyzeCalls.length;
+    const reanalyzePromise = h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: 'om_card_cancel_race',
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.REANALYZE,
+        caseId: rerunCase.case_id,
+      }),
+    });
+    await worktreeReady;
+
+    // Cancel rerun BEFORE analyzeCode is invoked
+    const cancelRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: 'om_card_cancel_race',
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.CANCEL_RERUN,
+        caseId: rerunCase.case_id,
+      }),
+    });
+    assert.equal(cancelRes?.toast?.type, 'info');
+    assert.equal(h.db.getCase(rerunCase.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
+
+    // Simulate worktree failing AFTER cancel already restored PENDING_REPLY_REVIEW
+    rejectWorktree(new Error('worktree aborted after cancel'));
+    await reanalyzePromise;
+
+    assert.equal(
+      h.analyzeCalls.length,
+      analyzeBeforeCancel,
+      'cancelled rerun must never launch agyRunner.analyzeCode'
+    );
+    const postCancelRow = h.db.getCase(rerunCase.case_id);
+    assert.equal(
+      postCancelRow.state,
+      CASE_STATES.PENDING_REPLY_REVIEW,
+      'worktree failure after CANCEL_RERUN must not overwrite restored PENDING_REPLY_REVIEW with ERROR'
+    );
+    assert.equal(postCancelRow.analysis?.external_reply_draft, '上一版回复草稿');
+
+    // 3. COPY_FOLLOWUP on >900-char suggested_followup_reply appends addendum instead of dropping original text
+    const longFollowup = `请帮忙核对以下排查信息：${'甲'.repeat(920)}`;
+    const clarifyCase = h.db.createCase({
+      state: CASE_STATES.PENDING_CLARIFY,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_long_clarify',
+      source_sender_open_id: OWNER_ID,
+      inbox_card_msg_id: 'om_card_long_clarify',
+      triage_json: {
+        intent: INTENTS.NEED_CLARIFICATION,
+        summary: '缺少铭牌信息',
+        missing_info: ['铭牌'],
+        suggested_followup_reply: longFollowup,
+      },
+      payload: {
+        trigger: 'message',
+        enriched: { combinedText: '机器报警', attachments: [] },
+      },
+    });
+    const clipBeforeFollowup = h.clipboardWrites.length;
+    await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: 'om_card_long_clarify',
+      action_name: CARD_ACTIONS.COPY_FOLLOWUP,
+      form_value: JSON.stringify({ followup_reply: '顺便拍下铭牌照片' }),
+    });
+    assert.equal(h.clipboardWrites.length, clipBeforeFollowup + 1);
+    const copiedFollowup = String(h.clipboardWrites.at(-1) || '');
+    assert.ok(
+      copiedFollowup.startsWith(longFollowup),
+      'COPY_FOLLOWUP overflow must preserve the full >900-char original followup'
+    );
+    assert.ok(
+      copiedFollowup.includes('顺便拍下铭牌照片'),
+      'COPY_FOLLOWUP overflow must append the user addendum'
+    );
+  } finally {
+    await h.cleanup();
   }
 });

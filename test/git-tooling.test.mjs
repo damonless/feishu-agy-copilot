@@ -764,5 +764,35 @@ describe('Batch 3 onboarding, smoke-check hardening, zero-hardcode, and HTML man
     assert.ok(html.includes('示意图'));
     assert.ok(html.includes('@media print'));
     assert.ok(html.includes('knowledge'));
+    // 7. Accuracy & UX regressions: 5s startup auth delay, no leaked markdown backticks in prose,
+    //    cross-role TOC click, scrollY > 0 guard, and file:/// clipboard fallback
+    assert.ok(html.includes('服务启动 5 秒后'));
+    assert.equal(html.includes('服务启动 15 秒后'), false);
+    assert.equal(html.includes('`.xlsx`'), false);
+    assert.equal(html.includes('`git switch`'), false);
+    assert.ok(html.includes('targetRole && targetRole !== currentRole'));
+    assert.ok(html.includes('window.scrollY > 0'));
+    assert.ok(html.includes("document.execCommand('copy')"));
+  });
+
+  it('rejects placeholder appSecret in init.mjs and smoke-check.mjs', async () => {
+    const { validateConfigAnswers } = await import('../scripts/init.mjs');
+    const { hasTemplatePlaceholder } = await import('../scripts/smoke-check.mjs');
+
+    const errs = validateConfigAnswers({
+      ownerOpenId: 'ou_real_owner_1',
+      appId: 'cli_real_app_1',
+      appSecret: 'your_app_secret',
+      repos: [{ id: 'R1', path: 'E:\\Code\\R1', hint: '固件' }],
+    });
+    assert.ok(errs.some((e) => e.includes('appSecret')));
+    assert.ok(
+      hasTemplatePlaceholder({
+        ownerOpenId: 'ou_real_owner_1',
+        appId: 'cli_real_app_1',
+        appSecret: 'your_secret_value',
+        repos: [],
+      }).some((h) => h.startsWith('appSecret='))
+    );
   });
 });

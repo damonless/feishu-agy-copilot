@@ -1357,7 +1357,7 @@ export function buildColleagueQuickPickerCard({ recentContacts = [], notice = ''
   if (contacts.length > 0) {
     elements.push({
       tag: 'markdown',
-      content: '**最近 / 高频同事与群（点击直接拉取近期诉求）**',
+      content: '**最近 / 高频同事与群（点一下直接看最近聊天）**',
     });
     const quickButtons = contacts.map((c, idx) => {
       const prefix = c.kind === 'group' ? '[群] ' : '';
@@ -1408,7 +1408,7 @@ export function buildColleagueQuickPickerCard({ recentContacts = [], notice = ''
       {
         tag: 'button',
         name: ACTION_SUBMIT_QUICK_LOOKUP,
-        text: { tag: 'plain_text', content: '🔍 搜索并拉取近期诉求' },
+        text: { tag: 'plain_text', content: '🔍 搜索最近聊天' },
         type: 'primary_filled',
         width: 'fill',
         form_action_type: 'submit',
@@ -1443,7 +1443,7 @@ export function buildQuickCodeQaCard({
   const repoList = Array.isArray(repos) ? repos : [];
   const opts = [
     {
-      text: { tag: 'plain_text', content: '✨ 自动推荐最匹配仓库（先看审批卡再查）' },
+      text: { tag: 'plain_text', content: '✨ 自动推荐最匹配仓库（先看确认卡再查）' },
       value: '__auto__',
     },
   ];
@@ -1479,7 +1479,7 @@ export function buildQuickCodeQaCard({
 
   elements.push({
     tag: 'markdown',
-    content: '选定具体仓库后将**免审批直接排查源码**；选「自动推荐」将先生成仓库与分支确认卡。',
+    content: '选定具体仓库后将**直接开始排查**；选「自动推荐」会先发送确认卡。',
   });
   elements.push(...aboveElements);
 
@@ -1565,7 +1565,7 @@ export function buildQuickHandoffCard({
   if (opts.length === 0) {
     elements.push({
       tag: 'markdown',
-      content: '暂未配置任何仓库，请先在 `config/repos.json` 中添加仓库后再使用 IDE 深查交接。',
+      content: '暂未配置任何代码仓库（知识库无需转交 IDE，可直接发 `#` 快速检索；请先在 `config/repos.json` 中添加代码仓库后再使用 IDE 深查交接）。',
     });
     return baseCard({
       title: '🚀 转交本机 IDE 深度排查',

@@ -245,6 +245,14 @@ test('buildCodeQaPrompt instructs read-only inspection, firmware SOP, focusHint,
   assert.ok(prompt.includes('#ifdef'));
   assert.ok(prompt.includes('debounce'));
   assert.ok(prompt.includes('Focused inspection budget'));
+  assert.ok(prompt.includes('转本机 IDE 深查'));
+  assert.equal(prompt.includes('转交 Antigravity 深度排查'), false);
+  const promptNoHandoff = buildCodeQaPrompt({
+    combinedText: 'Check OVP',
+    repo: { id: 'repo1', label: '6-10k-ups-hv-single' },
+    deepHandoffHint: false,
+  });
+  assert.equal(promptNoHandoff.includes('转本机 IDE 深查'), false);
   assert.equal(prompt.includes('git grep'), false);
   assert.ok(prompt.includes('<repo_readonly_index>'));
   assert.ok(prompt.includes('&lt;/repo_readonly_index&gt;'));
@@ -2765,6 +2773,21 @@ test('Batch 2: sanitizeExternalDraft strips [VERY LOW]/[UNKNOWN]/Markdown, direc
     const implicitCodeAdapter = getSourceAdapter({ id: 'r1' });
     assert.deepEqual(explicitCodeAdapter.capabilities, implicitCodeAdapter.capabilities);
     assert.ok(Array.isArray(adapter.capabilities?.fileTypes) && adapter.capabilities.fileTypes.includes('.xlsx'));
+
+    // buildKnowledgeBaseIndex ranks CJK filenames accurately for contiguous Chinese queries even with >6 files
+    for (let i = 1; i <= 8; i += 1) {
+      fs.writeFileSync(path.join(kbDir, `0${i}_硬件常规文档.md`), `无关内容 ${i}\n`, 'utf8');
+    }
+    fs.writeFileSync(path.join(kbDir, '09_保修政策.md'), '# 保修政策\n整机质保 36 个月\n', 'utf8');
+    const cjkRankedIdx = buildKnowledgeBaseIndex({
+      rootPath: kbDir,
+      queryText: '客户问一下这款逆变器的保修政策是多少天',
+      maxPreviewFiles: 2,
+    });
+    assert.ok(
+      cjkRankedIdx.includes('整机质保 36 个月'),
+      'contiguous Chinese query must rank matching CJK filename into top pre-extracted excerpts'
+    );
   } finally {
     fs.rmSync(kbDir, { recursive: true, force: true });
   }
