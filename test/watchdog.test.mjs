@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -473,5 +474,32 @@ describe('FeishuWatchdog', () => {
     now += 500;
     await wd.tick();
     assert.equal(spawned.length, 4);
+  });
+
+  it('install-watchdog.ps1 parses cleanly and enforces Job-Object breakout + rolling restart contracts', () => {
+    const installScriptPath = path.resolve(process.cwd(), 'scripts', 'install-watchdog.ps1');
+    const uninstallScriptPath = path.resolve(process.cwd(), 'scripts', 'uninstall-watchdog.ps1');
+    const content = fs.readFileSync(installScriptPath, 'utf8');
+
+    // Must launch via Task Scheduler (outside caller's Job Object), never Start-Process wscript.exe
+    assert.match(content, /Start-ScheduledTask\s+-TaskName\s+\$TaskName/);
+    assert.doesNotMatch(content, /Start-Process\s+-FilePath\s+\$WscriptExe/);
+
+    // Must snapshot existing watchdog PIDs, stop existing watchdog & copilot before launching, and verify fresh PID + pipe ping
+    assert.match(content, /\$previousWatchdogPids\s*=/);
+    assert.match(content, /Get-ProjectNodeProcesses\s+-ScriptMarker\s+'feishu-watchdog\.mjs'/);
+    assert.match(content, /Get-ProjectNodeProcesses\s+-ScriptMarker\s+'src\\index\.mjs'/);
+    assert.match(content, /\$previousWatchdogPids\s+-notcontains\s+\$procPid/);
+    assert.match(content, /Invoke-ControlPipeCommand\s+-Name\s+\$PipeName\s+-Command\s+'ping'/);
+
+    if (process.platform === 'win32') {
+      for (const scriptPath of [installScriptPath, uninstallScriptPath]) {
+        const psCmd = `$tokens = $null; $errors = $null; [void][System.Management.Automation.Language.Parser]::ParseFile('${scriptPath.replace(/'/g, "''")}', [ref]$tokens, [ref]$errors); if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }`;
+        execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
+          stdio: 'pipe',
+          windowsHide: true,
+        });
+      }
+    }
   });
 });
