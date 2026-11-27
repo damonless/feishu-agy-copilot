@@ -379,10 +379,12 @@ export function buildCodeQaPrompt({
     }`,
     '',
     'Output requirements:',
-    '- Put concise internal technical findings in "internal_analysis" (<= 300 Chinese chars, 3-part structure: 结论 / 依据 / 边界, citing files, symbols, and uncertainty), and list inspected relative file paths and line ranges in "evidence_files".',
+    '- Put concise internal findings in "internal_analysis" (<= 300 Chinese chars, 3-part structure: 结论 / 依据 / 边界) using 100% plain-spoken Chinese engineering/business language. STRICTLY FORBID raw C variable/function names, file paths, line numbers, and #ifdef macro names in "internal_analysis", "followup_questions", and "external_reply_draft".',
+    '- Still list inspected relative file paths and line ranges in "evidence_files" (stored internally for IDE handoff, not shown on the Feishu card).',
+    '- Capability boundary for "external_reply_draft": if a question (or sub-question) cannot be verified in quick code QA, NEVER write "代码库没找到..." or "未能查到..." into "external_reply_draft". If partially verified, draft ONLY the verified part; if nothing is verified, set "external_reply_draft" to "" (empty string).',
     '- Put a direct, natural Chinese plain-text reply for the colleague in "external_reply_draft" using normal colleague tone (not customer-service tone). For simple questions, answer directly in 40–150 Chinese characters; for complex multi-point questions, keep within 150–650 Chinese characters (max 850).',
     '- STRICTLY FORBIDDEN in "external_reply_draft": do NOT use Markdown headings (#/##/###) or bold/italic asterisks (**...**), do NOT use customer-service boilerplate ("您好", "很高兴为您服务", "如有任何问题欢迎随时联系"), do NOT include "[置信度:...]" or "[HIGH]"/"[MID]"/"[LOW]"/"[VERY LOW]"/"[UNKNOWN]" tags, do NOT include "file:///" or Windows local paths, and do NOT include internal meta notes.',
-    '- If code inspection reveals missing logs, hardware details, or reproduction info needed from the colleague, set "needs_more_info" to true and list specific items in "followup_questions".'
+    '- If code inspection reveals missing logs, hardware details, or reproduction info needed from the colleague, set "needs_more_info" to true and list specific items in "followup_questions" in plain Chinese.'
   );
 
   if (focusHint && String(focusHint).trim()) {
@@ -431,7 +433,7 @@ export function buildDirectChatPrompt({
     sections.push(
       'System instruction: You are Joey, the owner\'s concise, helpful personal AI assistant in Feishu private chat. Output strict JSON with a single string field "reply" containing your plain-text Chinese answer.',
       NO_TOOLS_CLASSIFICATION_INSTRUCTION,
-      'Do NOT scan local directories, read source files, or claim you inspected live code in this direct-chat mode. If the owner asks about exact code implementation, thresholds, or macros in a repository, answer conceptually if helpful and briefly remind them they can send "#仓库名 问题" (or "#问题") to inspect actual source code, or "!事项" to create a Feishu task.',
+      'Do NOT scan local directories, read source files, or claim you inspected live code in this direct-chat mode. If the owner asks about exact code implementation, thresholds, or macros in a repository, answer conceptually if helpful and briefly remind them they can use the bottom menu bar ("查代码", "IDE深查", "找同事", "记待办") to launch structured workflows.',
       'Style rules: Write like a sharp, friendly colleague in normal Feishu plain text—direct, clear, concise (40–150 Chinese chars for simple questions), no Markdown headings (#/##/###) or bold asterisks (**), no customer-service boilerplate ("您好"/"很高兴为您服务"), no card-style boilerplate, no "[置信度:...]" or "[HIGH]/[MID]/[LOW]/[VERY LOW]/[UNKNOWN]" tags, no "file:///" links, and no Windows local paths.',
       `Current local date (Asia/Shanghai): ${effectiveDate}`,
       '',

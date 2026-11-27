@@ -899,96 +899,96 @@
 
       <section class="card-section searchable" id="sec-quickstart" data-role="daily">
         <div class="sec-head">
-          <h2>🚀 1. 3 分钟上手：四种进入方式</h2>
+          <h2>🚀 1. 3 分钟上手：极简入口边界</h2>
           <span class="sec-tag">日常使用</span>
         </div>
         <div class="grid-2">
           <div class="mini-card">
-            <div class="mini-card-title">1. 私聊直接打字（极速直聊）</div>
-            <p>不加任何符号直接发文字，Joey 像同事一样用纯文本直接回答，记住最近 10 轮（空闲 30 分钟自动新开并轻提示）。明显想查代码或建待办时，自动附带一键升级按钮。</p>
+            <div class="mini-card-title">1. 私聊输入框（纯直聊）</div>
+            <p>任何未引用卡片的消息（纯文本、<code>@</code>/<code>#</code>/<code>!</code>/<code>~</code>、转发、图片/文件）全部进入纯直聊模式，记住最近 10 轮（空闲 30 分钟自动新开并轻提示），绝不触发符号路由或误弹快捷升级卡片。</p>
           </div>
           <div class="mini-card">
-            <div class="mini-card-title">2. 私聊转发 / 发图 / 飞书文档链接</div>
-            <p>合并转发同事聊天、发报错截图或 <code>.xlsx</code>/<code>.csv</code>/日志附件、或发飞书文档链接，自动归集上下文并进入分拣；无论是先发一句指代性文字并在 30 秒内发图，还是先发图再在防抖窗口内（或 30 秒内）紧跟补一句「帮我看看这张图」，都会自动合并。</p>
+            <div class="mini-card-title">2. 飞书底部菜单栏（100% 结构化工作流）</div>
+            <p><code>找同事</code>、<code>查代码</code>、<code>记待办</code>、<code>IDE深查</code>、<code>新对话</code>、<code>运行状态</code>、<code>仓库列表</code>、<code>授权检查</code>、<code>使用帮助</code> 统一从底部菜单发起，并自动过滤超过 60 秒的过期重放事件。</p>
           </div>
           <div class="mini-card">
-            <div class="mini-card-title">3. 群聊 @Joey（静默防打扰）</div>
-            <p>在工作群 @Joey 后自动汇总防抖窗口内同一人续发的图文，所有分析卡片<strong>只私发给你本人</strong>；如果只是闲聊确认，静默忽略零打扰。</p>
+            <div class="mini-card-title">3. 卡片引用回复（续接上下文）</div>
+            <p>在 Joey 已发出的业务卡片上直接「引用回复」，可随时补充文字、报错截图或文件附件继续排查，处理中引用会自动暂存并在完成后一键带入。</p>
           </div>
           <div class="mini-card">
-            <div class="mini-card-title">4. 任意消息打收藏（Flag）</div>
-            <p>在任意群或私聊里点收藏，后台静默拉取上下文并分拣；与群 @Joey 一样，判定无关消息时不弹任何多余提醒。</p>
+            <div class="mini-card-title">4. 被动入口默认关闭（零打扰）</div>
+            <p>群聊 <code>@Joey</code> 与收藏（Flag）后台轮询默认关闭（<code>flagPoller.enabled: false</code>），杜绝任何非预期弹窗或静默误触发。</p>
           </div>
         </div>
         <div class="flow-wrap">
           <div class="flow-step">
             <span class="flow-num">1</span>
-            <strong>收消息 / 挂回执</strong>
-            <span>私聊发图或快捷指令第一时间挂轻量表情，按下去有回应</span>
+            <strong>底部菜单发起</strong>
+            <span>对话归对话，结构化工作流统一从底部菜单进入</span>
           </div>
           <div class="flow-step">
             <span class="flow-num">2</span>
-            <strong>自动选仓库与分支</strong>
-            <span>默认预选工作区当前分支，无须每次翻找下拉列表</span>
+            <strong>手动选仓（记住上次）</strong>
+            <span>下拉框仅展示干净短仓库名，自动记住上次所选仓库</span>
           </div>
           <div class="flow-step">
             <span class="flow-num">3</span>
-            <strong>只读排查 / 检索</strong>
-            <span>代码仓库走只读快照；知识库直接读文档与表格</span>
+            <strong>大白话只读排查</strong>
+            <span>不堆砌代码路径与宏开关；查不出时不生成「没找到」草稿</span>
           </div>
           <div class="flow-step">
             <span class="flow-num">4</span>
-            <strong>审核复制 / 随时撤回</strong>
-            <span>复制草稿不毁卡，手机端按需发纯文本，误点忽略可撤销</span>
+            <strong>一键复制 + 纯文本</strong>
+            <span>单按钮同时写剪贴板并发 1 条纯文本，不毁卡、可撤销</span>
           </div>
         </div>
       </section>
 
       <section class="card-section searchable" id="sec-shortcuts" data-role="daily">
         <div class="sec-head">
-          <h2>⌨️ 2. 四个快捷符号（兼容全角 ＠＃！～）</h2>
+          <h2>📋 2. 飞书底部菜单栏功能一览</h2>
           <span class="sec-tag">高频速查</span>
         </div>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>符号</th>
-                <th>单发符号</th>
-                <th>带内容发送</th>
-                <th>说明与防误触</th>
+                <th>菜单项</th>
+                <th>作用</th>
+                <th>交互说明</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td><span class="kbd">@</span></td>
-                <td>弹最近同事快捷卡（带搜索框）</td>
-                <td><span class="kbd">@张三 E03</span> / <span class="kbd">@群:售后群</span></td>
-                <td>无私聊记录时自动查同名群兜底；候选卡标注「(无私聊记录)」，误点仅提示不毁卡</td>
+                <td><span class="kbd">找同事</span></td>
+                <td>查看最近同事/群聊记录并提取诉求</td>
+                <td>展示最近高频对象并支持姓名/群名搜索，提取后由你手动点击目标仓库</td>
               </tr>
               <tr>
-                <td><span class="kbd">#</span></td>
-                <td>弹「快速查代码」选仓提问卡</td>
-                <td><span class="kbd">#UPS1-3K E03阈值</span> / <span class="kbd">#E03原因</span></td>
-                <td>命中单个仓库跳过确认卡直接查；富文本带图以 <code>#</code> 开头优先按查代码路由并保留图片；多行 Markdown 标题不会误触发</td>
+                <td><span class="kbd">查代码</span></td>
+                <td>打开「快速查代码」选仓提问卡</td>
+                <td>下拉框仅显示干净短仓库名，自动记住上次所选仓库，提交后直接排查</td>
               </tr>
               <tr>
-                <td><span class="kbd">!</span></td>
-                <td>弹无状态「快速新建飞书任务」卡</td>
-                <td><span class="kbd">!周五前发固件包</span></td>
-                <td>自动解析相对日期为 <span class="kbd">YYYY-MM-DD</span>，创建完成后主按钮直达「查看飞书任务」</td>
+                <td><span class="kbd">记待办</span></td>
+                <td>打开「快速新建飞书任务」卡</td>
+                <td>填写标题、描述与截止日期后创建个人飞书任务，完成后直达任务链接</td>
               </tr>
               <tr>
-                <td><span class="kbd">~</span></td>
-                <td>弹「转本机 IDE 深查」选仓卡</td>
-                <td><span class="kbd">~INV3KU 软启时序</span></td>
-                <td>自动核对主工作区 HEAD 与目标分支是否一致，不一致时在卡片与交接文档顶部给 <code>git switch</code> 提示</td>
+                <td><span class="kbd">IDE深查</span></td>
+                <td>打开「转本机 IDE 深查」选仓卡</td>
+                <td>自动核对主工作区 HEAD 与目标分支一致性，生成交接文档并写入剪贴板</td>
+              </tr>
+              <tr>
+                <td><span class="kbd">新对话</span> / <span class="kbd">运行状态</span> / <span class="kbd">仓库列表</span> / <span class="kbd">授权检查</span> / <span class="kbd">使用帮助</span></td>
+                <td>常用系统管理功能</td>
+                <td>一键清空直聊记忆、查看在线状态、热刷新仓库列表、检测授权或查看帮助</td>
               </tr>
             </tbody>
           </table>
         </div>
         <div class="callout green">
-          <strong>防误触保护：</strong>连续标点（如 <span class="kbd">!!!</span>、<span class="kbd">~~~</span>、<span class="kbd">###</span>）和 Markdown 标题（如 <span class="kbd">## 评审记录</span>）会自动当普通直聊处理，不会弹出任何快捷卡片。
+          <strong>防重放保护：</strong>若飞书客户端或服务端在断线重连后重放超过 60 秒的旧菜单点击事件，Joey 会自动丢弃并记录已见，绝不补发历史小卡片。
         </div>
       </section>
 
@@ -1006,8 +1006,8 @@
               <span class="mock-demo-badge">示意图</span>
             </div>
             <div class="mock-body">
-              <p><strong>推荐仓库：</strong>UPS1-3K（默认已选工作区当前分支 <code>main</code>）</p>
-              <p>首屏隐藏双大输入框，减少视觉噪音；需要换冷门分支或写补充提示时再点「搜索分支 / 补充说明」，保存后「快速查代码」与「转本机 IDE 深查」共享同一份选择。</p>
+              <p><strong>当前选中仓库：</strong>UPS1-3K（默认已选工作区当前分支 <code>main</code>）</p>
+              <p>去除 AI 自动推荐干扰，直接展示干净短仓库按钮供你选择；需要换冷门分支或写补充提示时再点「搜索分支 / 补充说明」，保存后「快速查代码」与「转本机 IDE 深查」共享同一份选择。</p>
               <div class="mock-btn-row">
                 <span class="mock-btn primary">⚡ 快速查代码：UPS1-3K</span>
                 <span class="mock-btn">🚀 转本机 IDE 深查</span>
@@ -1024,11 +1024,10 @@
               <span class="mock-demo-badge">示意图</span>
             </div>
             <div class="mock-body">
-              <p><strong>内部分析（≤300 字三段式）：</strong>结论 / 依据 / 边界；排查依据文件与编译宏默认折叠，按需展开。</p>
-              <p><strong>拟对外回复草稿（同事口吻纯文本）：</strong>点击复制写入电脑剪贴板（带重试与降级兜底），卡片保持打开不毁卡；手机端按需点「发纯文本」。</p>
+              <p><strong>内部分析（≤300 字大白话）：</strong>结论 / 依据 / 边界，不展示文件路径、变量名与宏开关（源码线索仅在转 IDE 深查时透传）。</p>
+              <p><strong>拟对外回复草稿（同事口吻纯文本）：</strong>点击单一主按钮同时写入 Windows 剪贴板并发送 1 条干净纯文本气泡（不毁卡）；若快速查代码无法核实，隐藏草稿并将「转本机 IDE 深查」置为主按钮。</p>
               <div class="mock-btn-row">
-                <span class="mock-btn primary">📋 复制回复到剪贴板</span>
-                <span class="mock-btn">📱 发纯文本</span>
+                <span class="mock-btn primary">📋 获取可复制回复</span>
                 <span class="mock-btn">🚀 转本机 IDE 深查</span>
                 <span class="mock-btn">重新分析</span>
               </div>

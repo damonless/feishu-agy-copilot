@@ -157,6 +157,13 @@ export function normalizeSdkCardActionEvent(data) {
   };
 }
 
+function normalizeEventTimestampMs(raw) {
+  if (raw === undefined || raw === null || raw === '') return Date.now();
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return Date.now();
+  return num < 1e12 ? Math.trunc(num * 1000) : Math.trunc(num);
+}
+
 export function normalizeSdkBotMenuEvent(data) {
   const operator = data?.operator || {};
   const operatorId =
@@ -165,6 +172,8 @@ export function normalizeSdkBotMenuEvent(data) {
     data?.operator_id?.open_id ||
     (typeof data?.operator_id === 'string' ? data.operator_id : '') ||
     '';
+  const rawTs = data?.timestamp || data?.create_time || data?.header?.create_time;
+  const tsMs = normalizeEventTimestampMs(rawTs);
 
   return {
     type: 'application.bot.menu_v6',
@@ -175,7 +184,7 @@ export function normalizeSdkBotMenuEvent(data) {
         : String(data?.event_key ?? '').trim(),
     operator_id: operatorId,
     operator_name: operator?.operator_name || '',
-    timestamp: String(data?.timestamp || data?.create_time || Date.now()),
+    timestamp: String(tsMs),
   };
 }
 

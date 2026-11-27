@@ -86,7 +86,7 @@ describe('config', () => {
     assert.equal(cfg.demandWindow.recycleAfterTurns, 10);
     assert.equal(cfg.codeQa.model, 'gemini-4-hydrogen-medium');
     assert.equal(cfg.codeQa.timeoutMs, 240000);
-    assert.equal(cfg.flagPoller.enabled, true);
+    assert.equal(cfg.flagPoller.enabled, false);
     assert.equal(cfg.authCheckIntervalMs, 21600000);
     assert.deepEqual(cfg.repos, [{ id: 'r1', label: 'r1', path: '/tmp/r1', hint: '', projectSubdir: '' }]);
   });
@@ -161,7 +161,7 @@ describe('config', () => {
     assert.equal(cfg.demandWindow.recycleAfterTurns, 10);
     assert.equal(cfg.codeQa.model, 'gemini-4-hydrogen-medium');
     assert.equal(cfg.codeQa.timeoutMs, 240000);
-    assert.equal(cfg.flagPoller.enabled, true);
+    assert.equal(cfg.flagPoller.enabled, false);
     assert.equal(cfg.flagPoller.intervalMs, 60000);
     assert.equal(cfg.flagPoller.flagDebounceMs, 4000);
     assert.deepEqual(cfg.lookup, {

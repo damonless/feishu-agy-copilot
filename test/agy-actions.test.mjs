@@ -2454,8 +2454,8 @@ test('buildDirectChatPrompt and buildQuickTaskPrompt enforce no-tool rules, repo
   assert.ok(firstPrompt.includes('Do NOT invoke ANY tools'));
   assert.ok(firstPrompt.includes('INV3KU | INV3KU | 离网逆变器 3KU'));
   assert.ok(firstPrompt.includes('2026-11-27 (周五)'));
-  assert.ok(firstPrompt.includes('#仓库名 问题'));
-  assert.equal(firstPrompt.includes('#仓名'), false);
+  assert.ok(firstPrompt.includes('bottom menu bar'));
+  assert.equal(firstPrompt.includes('#仓库名 问题'), false);
   assert.ok(firstPrompt.includes('&lt;/owner_message&gt;'));
   assert.ok(firstPrompt.includes('&lt;/quoted_message&gt;'));
 

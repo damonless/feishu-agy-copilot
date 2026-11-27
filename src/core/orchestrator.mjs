@@ -1282,11 +1282,27 @@ export class CopilotOrchestrator {
     }
 
     const eventId = typeof event.event_id === 'string' ? event.event_id.trim() : '';
-    if (eventId) {
-      const dedupId = `menu:${eventId}`;
-      if (this.db.isMessageSeen(dedupId)) {
+    const dedupId = eventId ? `menu:${eventId}` : '';
+    if (dedupId && this.db.isMessageSeen(dedupId)) {
+      return null;
+    }
+
+    const rawTs = Number(event.timestamp);
+    if (Number.isFinite(rawTs) && rawTs > 0) {
+      const eventTimeMs = rawTs < 1e12 ? rawTs * 1000 : rawTs;
+      const ageMs = Date.now() - eventTimeMs;
+      if (ageMs > 60_000) {
+        if (dedupId) {
+          this.db.markMessageSeen(dedupId, 'bot_menu', event.operator_id);
+        }
+        this.logger.warn?.(
+          `[Orchestrator] Dropped stale replayed bot_menu event (key=${event.event_key || 'unknown'}, ageMs=${ageMs})`
+        );
         return null;
       }
+    }
+
+    if (dedupId) {
       this.db.markMessageSeen(dedupId, 'bot_menu', event.operator_id);
     }
 
@@ -1335,43 +1351,14 @@ export class CopilotOrchestrator {
     const msgType = getMsgType(msg);
     const rawText = typeof msg.content === 'string' ? msg.content.trim() : '';
 
-    if (chatType === 'p2p') {
-      if (senderId !== this.config.ownerOpenId) {
-        this.logger.warn?.(
-          `[Orchestrator] Ignored unauthorized p2p message from ${senderId || 'unknown'}`
-        );
-        return;
-      }
-    } else if (chatType === 'group') {
-      // Group @Joey Gate (GATE-7): require bot mention, active WAITING_MORE case,
-      // OR active debounce window from the same sender (follow-up image/text burst).
-      const botOpenId = this.config.botOpenId || '';
-      const hasMentionTarget =
-        Array.isArray(msg.mentions) &&
-        msg.mentions.some((m) => {
-          const mentionId =
-            m?.id?.open_id ?? m?.open_id ?? (typeof m?.id === 'string' ? m.id : '');
-          if (botOpenId && mentionId === botOpenId) return true;
-          return /joey/i.test(m?.name || m?.key || '');
-        });
-      const hasBotMention = hasMentionTarget || /@Joey\b/i.test(rawText);
-      if (!hasBotMention) {
-        const activeCase = chatId ? this.db.findActiveCaseByChat(chatId) : null;
-        const matchesWaitingSender =
-          activeCase &&
-          activeCase.state === CASE_STATES.WAITING_MORE &&
-          (!activeCase.source_sender_open_id ||
-            !senderId ||
-            activeCase.source_sender_open_id === senderId);
-        const groupDebounceKey = chatId ? `${chatId}:${senderId || 'anon'}` : '';
-        const hasPendingGroupDebounce = Boolean(
-          groupDebounceKey && this.debouncer?.hasPending?.(groupDebounceKey)
-        );
-        if (!matchesWaitingSender && !hasPendingGroupDebounce) {
-          return;
-        }
-      }
-    } else {
+    if (chatType !== 'p2p') {
+      // Passive group @Joey auto-triage is disabled; only private DM with owner is handled.
+      return;
+    }
+    if (senderId !== this.config.ownerOpenId) {
+      this.logger.warn?.(
+        `[Orchestrator] Ignored unauthorized p2p message from ${senderId || 'unknown'}`
+      );
       return;
     }
 
@@ -1384,235 +1371,31 @@ export class CopilotOrchestrator {
     }
     this.db.markMessageSeen(messageId, chatId, senderId);
 
-    // 3. Private DM Routing (Media/Link Boundary -> Symbols & Slash -> Quoted Case -> Direct Chat)
-    const debounceKey = chatId
-      ? `${chatId}:${senderId || 'anon'}`
-      : `${senderId || messageId}`;
+    // 3. Private DM Routing:
+    //    - Quoted reply to an existing Case card binds to that Case (text or media/attachments).
+    //    - ANY unquoted DM message goes purely to Direct Chat (structured workflows launch from bottom menu).
     const quoteId = typeof msg.parent_id === 'string' ? msg.parent_id.trim() : '';
     const rootQuoteId = typeof msg.root_id === 'string' ? msg.root_id.trim() : '';
+    const isPlainText = isPlainTextOrPostWithoutMedia(msg, rawText);
 
-    if (chatType === 'p2p' && isPlainTextOrPostWithoutMedia(msg, rawText)) {
-      const firstChar = rawText[0] || '';
-      const needsFreshRepos =
-        firstChar === '#' || firstChar === '＃' || firstChar === '~' || firstChar === '～';
-      const repos = needsFreshRepos
-        ? this._reloadReposSafe()
-        : Array.isArray(this.config.repos)
-          ? this.config.repos
-          : [];
-      const cmd = parseDmCommand(rawText, repos);
-
-      if (cmd.kind === 'empty') {
-        return;
-      }
-      if (cmd.kind === 'slash') {
-        await this._handleSlashCommand(cmd.command);
-        return;
-      }
-      if (cmd.kind === 'unknown_slash') {
-        await this._sendPlainTextToOwner(
-          `未识别指令 ${cmd.command}。可用指令：/status（运行状态）、/repos（查看仓库）、/auth（授权检测）、/new（开启新对话，也可用 /clear /reset）、/help（使用帮助）。`
+    if (quoteId || rootQuoteId) {
+      const linkedCase =
+        (quoteId && this.db.getCaseByInboxCardMsgId?.(quoteId)) ||
+        (rootQuoteId && this.db.getCaseByInboxCardMsgId?.(rootQuoteId)) ||
+        null;
+      if (linkedCase) {
+        await this._withMessageReaction(messageId, () =>
+          this._handleQuotedCaseReply(msg, linkedCase, rawText, { hasMedia: !isPlainText })
         );
         return;
       }
-      if (cmd.kind === 'lookup_panel') {
-        await this._openColleagueQuickPicker({ notice: cmd.notice });
-        return;
-      }
-      if (cmd.kind === 'lookup') {
-        if (typeof this.larkCli?.searchUsers === 'function') {
-          await this._trackTask(
-            this._withMessageReaction(messageId, () => this.handleLookupQuery(msg, cmd.query))
-          );
-          return;
-        }
-      }
-      if (cmd.kind === 'code_qa_panel') {
-        await this._openQuickCodeQaPanel({ preselectedRepoId: cmd.preselectedRepoId });
-        return;
-      }
-      if (cmd.kind === 'code_qa_direct') {
-        await this._withMessageReaction(messageId, async () => {
-          const quotedText = quoteId ? await this._resolveQuotedMessageText(quoteId) : '';
-          const question = quotedText ? `${cmd.question}\n\n引用背景：${quotedText}` : cmd.question;
-          await this._handleHashCodeQaDirect(msg, cmd.repo, question);
-        });
-        return;
-      }
-      if (cmd.kind === 'code_qa_auto') {
-        await this._withMessageReaction(messageId, async () => {
-          const quotedText = quoteId ? await this._resolveQuotedMessageText(quoteId) : '';
-          const question = quotedText ? `${cmd.question}\n\n引用背景：${quotedText}` : cmd.question;
-          await this._handleHashCodeQaAuto(msg, question);
-        });
-        return;
-      }
-      if (cmd.kind === 'task_panel') {
-        await this._openQuickTaskPanel(msg);
-        return;
-      }
-      if (cmd.kind === 'task_quick') {
-        await this._withMessageReaction(messageId, async () => {
-          const quotedText = quoteId ? await this._resolveQuotedMessageText(quoteId) : '';
-          await this._handleBangQuickTask(msg, cmd.text, { quotedText });
-        });
-        return;
-      }
-      if (cmd.kind === 'handoff_panel') {
-        const quotedText = quoteId ? await this._resolveQuotedMessageText(quoteId) : '';
-        const prefilled =
-          cmd.prefilledQuestion && quotedText
-            ? `${cmd.prefilledQuestion}\n\n引用背景：${quotedText}`
-            : cmd.prefilledQuestion || quotedText || '';
-        await this._openQuickHandoffPanel({
-          preselectedRepoId: cmd.preselectedRepoId,
-          prefilledQuestion: prefilled,
-        });
-        return;
-      }
-      if (cmd.kind === 'handoff_direct') {
-        await this._withMessageReaction(messageId, async () => {
-          const quotedText = quoteId ? await this._resolveQuotedMessageText(quoteId) : '';
-          const question = quotedText ? `${cmd.question}\n\n引用背景：${quotedText}` : cmd.question;
-          await this._handleTildeDirectHandoff(msg, cmd.repo, question);
-        });
-        return;
-      }
-
-      // Quoted reply to an existing Case card (direct reply or inside card thread) binds automatically
-      if (quoteId || rootQuoteId) {
-        const linkedCase =
-          (quoteId && this.db.getCaseByInboxCardMsgId?.(quoteId)) ||
-          (rootQuoteId && this.db.getCaseByInboxCardMsgId?.(rootQuoteId)) ||
-          null;
-        if (linkedCase) {
-          await this._withMessageReaction(messageId, () =>
-            this._handleQuotedCaseReply(msg, linkedCase, rawText)
-          );
-          return;
-        }
-      }
-
-      // Media/Link boundary: unprefixed plain text WITHOUT Feishu cloud doc links -> Direct Chat,
-      // UNLESS a media/forward/doc-link debounce window is actively collecting follow-up text,
-      // OR the owner sent a pure image/media within 30s and follows up with referential phrasing.
-      if (cmd.kind === 'direct_chat') {
-        if (!quoteId && !rootQuoteId && this.debouncer?.hasPending?.(debounceKey)) {
-          this.debouncer.push(debounceKey, msg, { hasMedia: false });
-          return;
-        }
-        if (!quoteId && !rootQuoteId && chatId && isReferentialMediaFollowup(cmd.text)) {
-          const recentMedia = this._recentDmMediaByChat.get(chatId);
-          if (recentMedia && Date.now() - recentMedia.ts <= DM_RECENT_MEDIA_TTL_MS) {
-            this._recentDmMediaByChat.delete(chatId);
-            if (messageId) {
-              const reactionId = await this._addReceiptReaction(messageId, 'OK');
-              if (reactionId) {
-                this._pendingReceiptReactions.set(messageId, reactionId);
-              }
-            }
-            this.debouncer.push(debounceKey, recentMedia.msg, { hasMedia: true });
-            this.debouncer.push(debounceKey, msg, { hasMedia: false });
-            return;
-          }
-          // Record referential direct-chat text so a pure media DM arriving within 30s auto-links it
-          this._recentDmRefTextByChat.set(chatId, { msg, text: cmd.text, ts: Date.now() });
-        }
-        await this._handleDirectChat(msg, cmd.text);
-        return;
-      }
-      // cmd.kind === 'media_triage' falls through to debouncer -> original triage pipeline
-    } else if (chatType === 'p2p') {
-      // Quoted media/attachment reply (e.g. screenshot/log file) on an existing Case card binds automatically
-      if (quoteId || rootQuoteId) {
-        const linkedCase =
-          (quoteId && this.db.getCaseByInboxCardMsgId?.(quoteId)) ||
-          (rootQuoteId && this.db.getCaseByInboxCardMsgId?.(rootQuoteId)) ||
-          null;
-        if (linkedCase) {
-          await this._withMessageReaction(messageId, () =>
-            this._handleQuotedCaseReply(msg, linkedCase, rawText, { hasMedia: true })
-          );
-          return;
-        }
-      }
-
-      // Media `post` with explicit command prefix (# / ! / ~ / @) respects the explicit prefix
-      // while preserving attached images/files in the created case.
-      if (msgType === 'post' && rawText && /^[#＃!！~～@＠]/.test(rawText)) {
-        const repos = this._reloadReposSafe();
-        const postCmd = parseDmCommand(rawText, repos);
-        if (postCmd.kind === 'lookup' && typeof this.larkCli?.searchUsers === 'function') {
-          await this._trackTask(
-            this._withMessageReaction(messageId, () => this.handleLookupQuery(msg, postCmd.query))
-          );
-          return;
-        }
-        if (
-          postCmd.kind === 'code_qa_direct' ||
-          postCmd.kind === 'code_qa_auto' ||
-          postCmd.kind === 'task_quick' ||
-          postCmd.kind === 'handoff_direct'
-        ) {
-          await this._withMessageReaction(messageId, async () => {
-            const mediaEnriched = await enrichIncomingBatch({
-              batch: [msg],
-              larkCli: this.larkCli,
-              uatQueue: this.uatQueue,
-              resourceDir: this.resourceDir,
-              maxAttachmentBytes: this.config.lookup?.maxAttachmentBytes ?? 15728640,
-            }).catch(() => null);
-            const quotedText = quoteId ? await this._resolveQuotedMessageText(quoteId) : '';
-            const extraText = quotedText ? `\n\n引用背景：${quotedText}` : '';
-            if (postCmd.kind === 'code_qa_direct') {
-              await this._handleHashCodeQaDirect(msg, postCmd.repo, `${postCmd.question}${extraText}`, {
-                branchHint: postCmd.branchHint || '',
-                preEnriched: mediaEnriched,
-              });
-            } else if (postCmd.kind === 'code_qa_auto') {
-              await this._handleHashCodeQaAuto(msg, `${postCmd.question}${extraText}`, {
-                branchHint: postCmd.branchHint || '',
-                preEnriched: mediaEnriched,
-              });
-            } else if (postCmd.kind === 'task_quick') {
-              await this._handleBangQuickTask(msg, postCmd.text, {
-                quotedText,
-                preEnriched: mediaEnriched,
-              });
-            } else if (postCmd.kind === 'handoff_direct') {
-              await this._handleTildeDirectHandoff(msg, postCmd.repo, `${postCmd.question}${extraText}`, {
-                branchHint: postCmd.branchHint || '',
-                preEnriched: mediaEnriched,
-              });
-            }
-          });
-          return;
-        }
-      }
     }
 
-    // 4. Push to debouncer (forwards, media/attachments, Feishu doc/sheet links, group @Joey)
-    // Attach lightweight receipt reaction immediately for owner DM messages entering debounce
-    if (chatType === 'p2p' && messageId) {
-      const reactionId = await this._addReceiptReaction(messageId, 'OK');
-      if (reactionId) {
-        this._pendingReceiptReactions.set(messageId, reactionId);
-      }
+    const chatText = rawText || (!isPlainText ? `[${msgType}]` : '');
+    if (!chatText) {
+      return;
     }
-    const hasMedia = MEDIA_MESSAGE_TYPES.has(msgType);
-    if (chatType === 'p2p' && hasMedia && chatId && (msgType === 'image' || msgType === 'media' || msgType === 'file')) {
-      const isPureMedia = !rawText || /^\[(?:image|file|media|audio|video)\]$/i.test(rawText);
-      if (isPureMedia) {
-        const recentRefText = this._recentDmRefTextByChat.get(chatId);
-        if (recentRefText && Date.now() - recentRefText.ts <= DM_RECENT_MEDIA_TTL_MS) {
-          this._recentDmRefTextByChat.delete(chatId);
-          this.debouncer.push(debounceKey, recentRefText.msg, { hasMedia: false });
-        }
-      }
-      this._recentDmMediaByChat.set(chatId, { msg, ts: Date.now() });
-    }
-
-    this.debouncer.push(debounceKey, msg, { hasMedia });
+    await this._handleDirectChat(msg, chatText);
   }
 
   async _handleDirectChat(msg, userText, { quotedText: explicitQuotedText } = {}) {
@@ -1648,7 +1431,7 @@ export class CopilotOrchestrator {
 
       const repos = Array.isArray(this.config.repos) ? this.config.repos : [];
       if (typeof this.agyRunner?.directChat !== 'function') {
-        await this._sendPlainTextToOwner('直聊模式暂不可用，请检查服务配置或使用 # / ! / @ 指令。');
+        await this._sendPlainTextToOwner('直聊模式暂不可用，请检查服务配置或通过底部菜单使用结构化功能。');
         return null;
       }
 
@@ -1678,17 +1461,6 @@ export class CopilotOrchestrator {
       );
       if (sent?.messageId) {
         this._cacheChatMessage(sent.messageId, replyText);
-      }
-
-      const upgradeIntent = detectDirectChatUpgradeIntent(userText, repos);
-      if (upgradeIntent) {
-        await this._sendCardToOwner(
-          buildDirectChatUpgradeCard({
-            kind: upgradeIntent.kind,
-            question: userText,
-            repo: upgradeIntent.repo,
-          })
-        );
       }
 
       return { reply: replyText, messageId: sent?.messageId || null, turns: res?.turns ?? 0 };
@@ -1721,11 +1493,30 @@ export class CopilotOrchestrator {
     return await this._sendCardToOwner(card);
   }
 
+  _getLastSelectedRepoId() {
+    try {
+      return String(this.db?.getKv?.('last_selected_repo_id') || '').trim();
+    } catch {
+      return '';
+    }
+  }
+
+  _setLastSelectedRepoId(repoId) {
+    const clean = typeof repoId === 'string' ? repoId.trim() : '';
+    if (!clean || clean === '__auto__') return;
+    try {
+      this.db?.setKv?.('last_selected_repo_id', clean);
+    } catch {
+      // Non-fatal persistence failure
+    }
+  }
+
   async _openQuickCodeQaPanel({ preselectedRepoId = '', prefilledQuestion = '', notice = '' } = {}) {
     const repos = this._reloadReposSafe();
+    const effectivePreselect = preselectedRepoId || this._getLastSelectedRepoId();
     const card = buildQuickCodeQaCard({
       repos,
-      preselectedRepoId,
+      preselectedRepoId: effectivePreselect,
       prefilledQuestion,
       notice,
     });
@@ -1747,9 +1538,10 @@ export class CopilotOrchestrator {
 
   async _openQuickHandoffPanel({ preselectedRepoId = '', prefilledQuestion = '', notice = '' } = {}) {
     const repos = this._reloadReposSafe();
+    const effectivePreselect = preselectedRepoId || this._getLastSelectedRepoId();
     const card = buildQuickHandoffCard({
       repos,
-      preselectedRepoId,
+      preselectedRepoId: effectivePreselect,
       prefilledQuestion,
       notice,
     });
@@ -3004,25 +2796,15 @@ export class CopilotOrchestrator {
     }
 
     const helpMarkdown = [
-      '**私聊极速交互（兼容全角 ＠＃！～）**',
-      '- **直接发文字**：极速直聊 Joey（多轮记忆、纯文本回复，不扫本地代码）',
-      '- **`@` / `@同事名 [关键词]` / `@群:群名`**：单发 `@` 弹最近同事快捷选择卡；带名直接查同事或群的近期诉求',
-      '- **`#` / `#仓库名 问题` / `#问题`**：`#仓库名 问题` 命中仓库直接排查；`#问题` 自动推荐仓库；单发 `#` 弹选仓库提问卡',
-      '- **`!` / `!事项`**：一句话速建待办预览卡；单发 `!` 弹快速新建飞书任务卡',
-      '- **`~` / `~仓库名 问题`**：直转本机 Antigravity IDE 深度排查；单发 `~` 弹选仓库深查卡',
-      '- **引用回复**：在任意卡片上点「回复」可补充上下文或继续追问；处理中引用会先暂存，完成后可一键带入',
-      '',
-      '**常用系统指令**',
-      '- `/new`（或 `/clear`、`/reset`）：清空直聊记忆，开启新对话',
-      '- `/status`：查看在线状态、直聊记忆与近期记录（同时刷新仓库配置）',
-      '- `/repos`：刷新并列出已配置的全部仓库与知识库',
-      '- `/auth`：检查飞书机器人与个人授权是否有效',
-      '- `/help`：查看本使用指南',
-      '',
-      '**自动分拣入口（零额外命令）**',
-      '1. 转发 / **合并转发**聊天记录、发图片/文件附件或飞书文档链接给 Joey',
-      '2. 在群聊中 **`@Joey`** 提问（结果仅私发给你，无关闲聊静默不打扰）',
-      '3. 在任意消息上点击 **收藏 / Flag**（自动进入静默分拣）',
+      '**极简入口边界**',
+      '- **输入框直接发消息**：任何未引用的消息（纯文本、`@`/`#`/`!`/`~`、转发、图片/文件）全部进入纯直聊模式，不触发自动分拣或误弹卡片',
+      '- **底部菜单栏**：100% 的结构化工作流统一从飞书底部菜单栏发起',
+      '  - `找同事`：查看最近同事/群聊记录并提取最新诉求',
+      '  - `查代码`：手动选择目标仓库（自动记住上次所选仓库）直接快速查代码',
+      '  - `记待办`：快速新建个人飞书任务',
+      '  - `IDE深查`：生成交接文件并写入剪贴板，切回本机 Antigravity IDE 深查',
+      '  - `新对话` / `运行状态` / `仓库列表` / `授权检查` / `使用帮助`',
+      '- **卡片引用回复**：在 Joey 发出的任务/查代码/澄清卡片上点「回复」，可继续补充文字、截图或文件',
     ].join('\n');
 
     await this._sendCardToOwner(
@@ -5060,16 +4842,28 @@ export class CopilotOrchestrator {
             message_type: 'text',
             content: question,
           };
-          const matchedRepo =
-            repoId && repoId !== '__auto__' ? repos.find((r) => r.id === repoId) : null;
-          if (matchedRepo) {
-            return await this._handleHashCodeQaDirect(syntheticMsg, matchedRepo, question, {
-              branchHint,
-              cardMsgId: quickCardId || null,
-              syncContext,
-            });
+          const matchedRepo = repos.find((r) => r.id === repoId);
+          if (!matchedRepo) {
+            const card = ensureCardWithinSizeLimit(
+              buildQuickCodeQaCard({
+                repos,
+                preselectedRepoId: this._getLastSelectedRepoId(),
+                prefilledQuestion: question,
+                prefilledBranchHint: branchHint,
+                notice: '⚠️ 请选择有效的目标仓库。',
+              })
+            );
+            if (!syncContext?.tryConsume(card, { type: 'warning', content: '请先选择目标仓库' })) {
+              if (quickCardId) {
+                await this.larkCli.patchInteractiveCard({ messageId: quickCardId, card });
+              } else {
+                await this._sendCardToOwner(card);
+              }
+            }
+            return null;
           }
-          return await this._handleHashCodeQaAuto(syntheticMsg, question, {
+          this._setLastSelectedRepoId(matchedRepo.id);
+          return await this._handleHashCodeQaDirect(syntheticMsg, matchedRepo, question, {
             branchHint,
             cardMsgId: quickCardId || null,
             syncContext,
@@ -5130,6 +4924,7 @@ export class CopilotOrchestrator {
             message_type: 'text',
             content: question,
           };
+          this._setLastSelectedRepoId(matchedRepo.id);
           return await this._handleTildeDirectHandoff(syntheticMsg, matchedRepo, question, {
             branchHint,
             cardMsgId: quickCardId || null,
@@ -6531,18 +6326,18 @@ export class CopilotOrchestrator {
             textToCopy = `${originalDraft}\n\n补充备注：${rawFormReply}`;
           }
 
-          // Non-destructive copy: keep PENDING_REPLY_REVIEW, write clipboard with fallback to plain text on failure
+          // Non-destructive unified copy: simultaneously write Windows clipboard AND send 1 clean plain-text bubble
           let clipboardOk = false;
           try {
             await this.writeClipboard(textToCopy);
             clipboardOk = true;
           } catch (clipErr) {
             this.logger.warn?.(
-              `[Orchestrator] writeClipboard failed for ${caseId}, falling back to plain text:`,
+              `[Orchestrator] writeClipboard failed for ${caseId}:`,
               clipErr?.message || clipErr
             );
-            await this._sendPlainTextToOwner(textToCopy, `copy-reply-fb-${caseId}-${Date.now()}`);
           }
+          await this._sendPlainTextToOwner(textToCopy, `copy-reply-${caseId}-${Date.now()}`);
 
           const updatedAnalysis = {
             ...(caseData.analysis || {}),
@@ -6590,15 +6385,15 @@ export class CopilotOrchestrator {
               followupQuestions: Array.isArray(updatedAnalysis.followup_questions)
                 ? updatedAnalysis.followup_questions
                 : [],
-              copiedToClipboard: clipboardOk,
+              copiedToClipboard: true,
               showHandoffButton: repoObj ? Boolean(getSourceAdapter(repoObj).supportsIdeHandoff) : true,
               pendingFollowupsCount,
             }),
             {
               syncContext,
               toast: clipboardOk
-                ? { type: 'success', content: '已复制到剪贴板，可直接粘贴发送' }
-                : { type: 'warning', content: '剪贴板写入失败，已改为发送纯文本供复制' },
+                ? { type: 'success', content: '已写入剪贴板并发送纯文本，可直接粘贴或长按复制' }
+                : { type: 'warning', content: '剪贴板写入失败，已发送纯文本供复制' },
             }
           );
           break;
@@ -6627,14 +6422,14 @@ export class CopilotOrchestrator {
             clipboardOk = true;
           } catch (clipErr) {
             this.logger.warn?.(
-              `[Orchestrator] writeClipboard followup failed for ${caseId}, falling back to plain text:`,
+              `[Orchestrator] writeClipboard followup failed for ${caseId}:`,
               clipErr?.message || clipErr
             );
-            await this._sendPlainTextToOwner(
-              followupText,
-              `copy-followup-fb-${caseId}-${Date.now()}`
-            );
           }
+          await this._sendPlainTextToOwner(
+            followupText,
+            `copy-followup-${caseId}-${Date.now()}`
+          );
 
           const updatedTriage = {
             ...(caseData.triage || {}),
@@ -6663,7 +6458,7 @@ export class CopilotOrchestrator {
               summary: updatedTriage.summary || '',
               missingInfo: updatedTriage.missing_info || [],
               suggestedFollowup: followupText,
-              copiedToClipboard: clipboardOk,
+              copiedToClipboard: true,
               sourceAppLink,
               sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
               pendingFollowupsCount,
@@ -6671,8 +6466,8 @@ export class CopilotOrchestrator {
             {
               syncContext,
               toast: clipboardOk
-                ? { type: 'success', content: '已复制追问，发给同事后引用本卡回复即可续接' }
-                : { type: 'warning', content: '剪贴板写入失败，已改为发送纯文本供复制' },
+                ? { type: 'success', content: '已写入剪贴板并发送纯文本，发给同事后引用本卡回复即可续接' }
+                : { type: 'warning', content: '剪贴板写入失败，已发送纯文本供复制' },
             }
           );
           break;

@@ -36,7 +36,7 @@ const DEFAULT_CONFIG = Object.freeze({
   agyBin: '',
   larkCliBin: '',
   flagPoller: Object.freeze({
-    enabled: true,
+    enabled: false,
     intervalMs: 60000,
     flagDebounceMs: 4000,
   }),

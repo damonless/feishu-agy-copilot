@@ -211,10 +211,11 @@ export function buildKnowledgeBaseQaPrompt({
   sections.push(
     '',
     'Output requirements:',
-    '- Put concise 3-part internal findings in "internal_analysis" (<= 300 Chinese chars: 结论 / 依据 / 边界) and list referenced relative document paths in "evidence_files".',
+    '- Put concise 3-part internal findings in "internal_analysis" (<= 300 Chinese chars: 结论 / 依据 / 边界) using 100% plain-spoken Chinese engineering/business language. STRICTLY FORBID raw file paths, line numbers, code/variable names, and macro names in "internal_analysis", "followup_questions", and "external_reply_draft"; list referenced relative document paths only in "evidence_files".',
+    '- Capability boundary for "external_reply_draft": if a question (or sub-question) cannot be verified in the knowledge base, NEVER write "没找到..." into "external_reply_draft". If partially verified, draft ONLY the verified part; if nothing is verified, set "external_reply_draft" to "" (empty string).',
     '- Put a direct, natural Chinese plain-text reply for the colleague in "external_reply_draft" (40–150 Chinese chars for simple lookups, max 650 for detailed tables/specs).',
     '- STRICTLY FORBIDDEN in "external_reply_draft": Markdown headings/bold asterisks (**), customer-service boilerplate ("您好"/"很高兴为您服务"), "[置信度:...]", "[HIGH]/[MID]/[LOW]/[VERY LOW]/[UNKNOWN]", "file:///", or Windows local paths.',
-    '- Set "checked_macros" to [] when not applicable. If key info is missing, set "needs_more_info" to true and list specific questions in "followup_questions".'
+    '- Set "checked_macros" to [] when not applicable. If key info is missing, set "needs_more_info" to true and list specific questions in "followup_questions" in plain Chinese.'
   );
 
   if (focusHint && String(focusHint).trim()) {

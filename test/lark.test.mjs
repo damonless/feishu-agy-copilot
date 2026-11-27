@@ -160,7 +160,7 @@ test('All 8 card builders pass validateCard2Schema', () => {
   }
 });
 
-test('buildReplyReviewCard handles >900 char externalReplyDraft overflow cleanly', () => {
+test('buildReplyReviewCard renders long >900 char externalReplyDraft directly as readable markdown without form edit box', () => {
   const longDraft = '这是一个很长的回复草稿内容。'.repeat(80); // > 900 chars
   assert.ok(longDraft.length > 900);
 
@@ -174,23 +174,18 @@ test('buildReplyReviewCard handles >900 char externalReplyDraft overflow cleanly
   });
 
   assert.equal(validateCard2Schema(card), true);
+  assert.equal(card.body.elements.some((el) => el.tag === 'form'), false);
 
-  const formIdx = card.body.elements.findIndex((el) => el.tag === 'form');
-  assert.ok(formIdx > 0, 'form should be a top-level element after markdown');
-
-  const mdAbove = card.body.elements
-    .slice(0, formIdx)
-    .find((el) => el.tag === 'markdown' && el.content.includes(longDraft));
-  assert.ok(mdAbove, 'full draft must be rendered in markdown block above form');
-
-  const form = card.body.elements[formIdx];
-  const input = form.elements.find((el) => el.tag === 'input');
-  assert.ok(input);
-  assert.equal(input.default_value, '');
-  assert.equal(
-    input.placeholder.content,
-    '此处输入将追加到文末的补充内容（留空则直接采用上方正文）'
+  const draftMd = card.body.elements.find(
+    (el) => el.tag === 'markdown' && el.content.includes(longDraft)
   );
+  assert.ok(draftMd, 'full draft must be rendered in readable markdown block');
+
+  const copyBtn = card.body.elements.find(
+    (el) => el.tag === 'button' && el.behaviors?.[0]?.value?.action === CARD_ACTIONS.CONFIRM_COPY_REPLY
+  );
+  assert.ok(copyBtn);
+  assert.equal(copyBtn.text.content, '📋 获取可复制回复');
 });
 
 test('validateCard2Schema rejects invalid Card 2.0 structures', () => {
@@ -1117,7 +1112,8 @@ test('New and upgraded Card 2.0 builders pass validateCard2Schema and enforce si
   const rrJson = JSON.stringify(reviewCard);
   assert.ok(rrJson.includes('高把握'));
   assert.equal(rrJson.includes('`HIGH`'), false);
-  assert.ok(rrJson.includes('ENABLE_OVP_FILTER=1'));
+  assert.equal(rrJson.includes('ENABLE_OVP_FILTER=1'), false);
+  assert.equal(rrJson.includes('collapsible_panel'), false);
   assert.ok(rrJson.includes('请确认主板版本号'));
 
   // TaskPreview uses native date_picker + CONVERT_TO_CODE_QA
@@ -1858,7 +1854,8 @@ test('buildDemandApprovalCard supports unified platform switcher, branch select/
   assert.equal(preselected.header.title.content, '聊天诉求已提取 · 请确认仓库与分支');
 
   const preJson = JSON.stringify(preselected);
-  assert.ok(preJson.includes('Platform 1 [推荐]'));
+  assert.equal(preJson.includes('[推荐]'), false);
+  assert.equal(preJson.includes('推荐仓库'), false);
   assert.ok(preJson.includes('当前选中仓库'));
   assert.ok(preJson.includes('Platform 2'));
 
@@ -1965,14 +1962,14 @@ test('buildDemandApprovalCard supports unified platform switcher, branch select/
   assert.ok(JSON.stringify(noPlatform).includes('请先点击上方目标仓库按钮'));
 });
 
-test('buildReplyReviewCard displays branchLabel, commitSha, collapsible evidence/macros, IDE handoff, and opt-in plain text', () => {
+test('buildReplyReviewCard omits commitSha, evidence/macros panel, edit box, and handles empty draft boundary', () => {
   const card = buildReplyReviewCard({
     caseId: 'case_rr_branch',
     repoLabel: '6-10k-ups-hv-single',
     branchLabel: 'origin/Dev_zy',
     commitSha: '1234567890abcdef',
     confidence: 'HIGH',
-    internalAnalysis: '在 `src/ovp.c:88` 触发保护。',
+    internalAnalysis: '过压保护阈值已核实为 600V。',
     evidenceFiles: ['src/ovp.c:80-110'],
     checkedMacros: ['ENABLE_OVP_600V'],
     externalReplyDraft: '经核查，该分支过压阈值为 600V。',
@@ -1981,20 +1978,39 @@ test('buildReplyReviewCard displays branchLabel, commitSha, collapsible evidence
   assert.equal(validateCard2Schema(card), true);
   assert.equal(
     card.body.elements[0].content,
-    '**目标仓库**：`6-10k-ups-hv-single`  |  **分支**：`origin/Dev_zy @ 1234567`  |  **把握度**：`高把握`'
+    '**目标仓库**：`6-10k-ups-hv-single`  |  **分支**：`origin/Dev_zy`  |  **把握度**：`高把握`'
   );
-  const panel = card.body.elements.find((el) => el.tag === 'collapsible_panel');
-  assert.ok(panel);
-  assert.equal(panel.expanded, false);
-  const panelJson = JSON.stringify(panel);
-  assert.ok(panelJson.includes('src/ovp.c:80-110'));
-  assert.ok(panelJson.includes('ENABLE_OVP_600V'));
+  assert.equal(card.body.elements.some((el) => el.tag === 'collapsible_panel'), false);
+  assert.equal(card.body.elements.some((el) => el.tag === 'form'), false);
 
   const json = JSON.stringify(card);
+  assert.equal(json.includes('src/ovp.c:80-110'), false);
+  assert.equal(json.includes('ENABLE_OVP_600V'), false);
+  assert.equal(json.includes('1234567'), false);
+  assert.ok(json.includes('📋 获取可复制回复'));
   assert.ok(json.includes('切换仓库/分支'));
   assert.ok(json.includes(`"action":"${CARD_ACTIONS.SWITCH_REPO}"`));
   assert.ok(json.includes(`"action":"${CARD_ACTIONS.HANDOFF_DEEP_QA}"`));
-  assert.ok(json.includes(`"action":"${CARD_ACTIONS.SEND_PLAIN_TEXT_REPLY}"`));
+  assert.equal(json.includes(`"action":"${CARD_ACTIONS.SEND_PLAIN_TEXT_REPLY}"`), false);
+
+  // Empty externalReplyDraft hides draft + copy button and promotes IDE handoff to primary_filled
+  const emptyDraftCard = buildReplyReviewCard({
+    caseId: 'case_rr_empty',
+    repoLabel: '6-10k-ups-hv-single',
+    internalAnalysis: '快速查代码未能定位到飞行时间相关配置。',
+    externalReplyDraft: '',
+    showHandoffButton: true,
+  });
+  assert.equal(validateCard2Schema(emptyDraftCard), true);
+  const emptyJson = JSON.stringify(emptyDraftCard);
+  assert.equal(emptyJson.includes('拟对外回复草稿'), false);
+  assert.equal(emptyJson.includes(`"action":"${CARD_ACTIONS.CONFIRM_COPY_REPLY}"`), false);
+  assert.ok(emptyJson.includes('快速查代码边界提示'));
+  const primaryHandoff = emptyDraftCard.body.elements.find(
+    (el) => el.tag === 'button' && el.behaviors?.[0]?.value?.action === CARD_ACTIONS.HANDOFF_DEEP_QA
+  );
+  assert.ok(primaryHandoff);
+  assert.equal(primaryHandoff.type, 'primary_filled');
 });
 
 test('getMessagePosition and sortMessagesChronologically handle positions, indexOrderMap, auto order, and ties', () => {
@@ -3796,17 +3812,17 @@ test('Quick-action Card 2.0 builders (@, #, ~) pass validateCard2Schema across e
   assert.ok(pickerJson.includes('🔍 搜索最近聊天'));
   assert.equal(pickerJson.includes('拉取近期诉求'), false);
 
-  // Quick Code QA form has select_static with __auto__ + deduped repos and preselected initial_option
+  // Quick Code QA form has select_static with ONLY clean short repo labels (no __auto__, no hint truncation)
   const codeQaForm = cards[3].body.elements.find((el) => el.tag === 'form');
   const codeQaSelect = codeQaForm.elements.find((el) => el.tag === 'select_static');
-  assert.equal(codeQaSelect.options.length, 3); // __auto__ + 2 unique repos
+  assert.equal(codeQaSelect.options.length, 2); // 2 unique repos, no __auto__
   assert.equal(codeQaSelect.initial_option, 'INV3KU');
-  assert.equal(codeQaSelect.options[0].text.content, '✨ 自动推荐最匹配仓库（先看确认卡再查）');
-  assert.equal(codeQaSelect.options[0].text.content.includes('审批卡'), false);
+  assert.equal(codeQaSelect.options[0].text.content, 'UPS1-3K');
+  assert.equal(codeQaSelect.options[1].text.content, 'INV3KU');
+  assert.equal(codeQaSelect.options.some((o) => o.value === '__auto__'), false);
   const codeQaJson = JSON.stringify(cards[3]);
   assert.ok(codeQaJson.includes('直接开始排查'));
-  assert.ok(codeQaJson.includes('会先发送确认卡'));
-  assert.equal(codeQaJson.includes('免审批'), false);
+  assert.equal(codeQaJson.includes('自动推荐'), false);
 
   // Overflow prefilled question moves full text above form and sets required=false on input
   const codeQaOverflow = cards[4];
@@ -3899,7 +3915,7 @@ test('Batch 1 UX cards & LarkEventBus CLI degradation: ISO due date slicing, sta
   assert.equal(quickTaskJson.includes(CARD_ACTIONS.CONVERT_TO_CODE_QA), false);
   assert.ok(quickTaskJson.includes(CARD_ACTIONS.SUBMIT_QUICK_TASK));
 
-  // 3. Clarify card uses editable followup_reply + COPY_FOLLOWUP primary button + SEND_PLAIN_TEXT_REPLY
+  // 3. Clarify card displays readable followup text + single unified COPY_FOLLOWUP button (no form, no SEND_PLAIN_TEXT_REPLY)
   const clarifyCard = buildClarifyCard({
     caseId: 'case_cl_1',
     summary: '缺版本号',
@@ -3908,11 +3924,14 @@ test('Batch 1 UX cards & LarkEventBus CLI degradation: ISO due date slicing, sta
     copiedToClipboard: true,
   });
   assert.equal(validateCard2Schema(clarifyCard), true);
-  const clForm = clarifyCard.body.elements.find((e) => e.tag === 'form');
-  assert.equal(clForm.elements[0].name, 'followup_reply');
-  assert.equal(clForm.elements[1].name, CARD_ACTIONS.COPY_FOLLOWUP);
-  assert.ok(JSON.stringify(clarifyCard).includes('追问话术已复制到剪贴板'));
-  assert.ok(JSON.stringify(clarifyCard).includes(CARD_ACTIONS.SEND_PLAIN_TEXT_REPLY));
+  assert.equal(clarifyCard.body.elements.some((e) => e.tag === 'form'), false);
+  const clCopyBtn = clarifyCard.body.elements.find(
+    (e) => e.tag === 'button' && e.behaviors?.[0]?.value?.action === CARD_ACTIONS.COPY_FOLLOWUP
+  );
+  assert.ok(clCopyBtn);
+  assert.equal(clCopyBtn.text.content, '📋 获取可复制追问');
+  assert.ok(JSON.stringify(clarifyCard).includes('追问话术已写入剪贴板并发送纯文本'));
+  assert.equal(JSON.stringify(clarifyCard).includes(CARD_ACTIONS.SEND_PLAIN_TEXT_REPLY), false);
 
   // 4. Task completed card uses primaryActionUrl for 查看飞书任务
   const taskDone = buildCompletedCard({

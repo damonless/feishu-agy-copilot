@@ -353,22 +353,7 @@ export function buildDemandApprovalCard({
     });
   }
 
-  if (recommendedRepo) {
-    const recLabel = recommendedRepo.label || recommendedRepo.id;
-    const altText =
-      Array.isArray(alternativeRepos) && alternativeRepos.length > 0
-        ? `\n备选仓库：${alternativeRepos.map((r) => `\`${r.label || r.id}\``).join('、')}`
-        : '';
-    const reasonText = recommendationReason ? `\n> ${recommendationReason}` : '';
-    const selectedText =
-      activeRepo && activeRepo.id !== recommendedRepo.id
-        ? `\n**当前选中仓库**：\`${activeRepo.label || activeRepo.id}\``
-        : '';
-    elements.push({
-      tag: 'markdown',
-      content: `**推荐仓库**：\`${recLabel}\`${reasonText}${altText}${selectedText}`,
-    });
-  } else if (activeRepo) {
+  if (activeRepo) {
     elements.push({
       tag: 'markdown',
       content: `**当前选中仓库**：\`${activeRepo.label || activeRepo.id}\``,
@@ -376,7 +361,7 @@ export function buildDemandApprovalCard({
   } else {
     elements.push({
       tag: 'markdown',
-      content: '**目标仓库**：暂未自动匹配到唯一推荐，请先在下方点击选择目标仓库。',
+      content: '**目标仓库**：请先在下方点击选择目标仓库。',
     });
   }
 
@@ -391,7 +376,7 @@ export function buildDemandApprovalCard({
   if (repoList.length > 0) {
     const repoButtons = repoList.map((r) =>
       callbackButton({
-        text: `${r.label || r.id}${recommendedRepo?.id === r.id ? ' [推荐]' : ''}`,
+        text: r.label || r.id,
         type: activeRepo?.id === r.id ? 'primary_filled' : 'default',
         value: { action: CARD_ACTIONS.SELECT_REPO, caseId, repoId: r.id },
       })
@@ -665,38 +650,26 @@ export function buildClarifyCard({
     elements.push({
       tag: 'markdown',
       content:
-        '✅ **追问话术已复制到剪贴板**，发给同事后直接「引用回复」本卡片即可自动继续分析。',
+        '✅ **追问话术已写入剪贴板并发送纯文本**，发给同事后直接「引用回复」本卡片即可自动继续分析。',
     });
   }
 
   elements.push({ tag: 'hr' });
 
-  const { aboveElements, inputElement: followupInput } = buildMultilineInputWithOverflow({
-    name: 'followup_reply',
-    label: '建议追问话术（可直接编辑后复制）',
-    draft: suggestedFollowup || '方便补充一下具体机型、固件版本和报错现场信息吗？',
-    overflowHeading: '建议追问话术',
-    placeholder: '编辑要发给同事的追问话术',
-    rows: 4,
-    required: false,
-  });
-  elements.push(...aboveElements);
-
-  elements.push({
-    tag: 'form',
-    name: 'form_clarify_copy',
-    elements: [
-      followupInput,
-      {
-        tag: 'button',
-        name: CARD_ACTIONS.COPY_FOLLOWUP,
-        text: { tag: 'plain_text', content: '📋 复制追问话术' },
-        type: 'primary_filled',
-        width: 'fill',
-        form_action_type: 'submit',
-      },
-    ],
-  });
+  const followupText =
+    String(suggestedFollowup || '').trim() || '方便补充一下具体机型、固件版本和报错现场信息吗？';
+  elements.push(
+    {
+      tag: 'markdown',
+      content: `**建议追问话术**\n${followupText}`,
+    },
+    callbackButton({
+      text: '📋 获取可复制追问',
+      type: 'primary_filled',
+      width: 'fill',
+      value: { action: CARD_ACTIONS.COPY_FOLLOWUP, caseId },
+    })
+  );
 
   if (pendingFollowupsCount > 0 && caseId) {
     elements.push(
@@ -714,11 +687,6 @@ export function buildClarifyCard({
   }
 
   const actionButtons = [
-    callbackButton({
-      text: '📱 发纯文本',
-      type: 'default',
-      value: { action: ACTION_SEND_PLAIN_TEXT_REPLY, caseId, mode: 'followup' },
-    }),
     callbackButton({
       text: '直接查仓库',
       type: 'default',
@@ -838,7 +806,7 @@ export function buildReplyReviewCard({
     typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
   const confidenceLabel = formatConfidenceLabel(confidence);
   const headerMeta = branchLabel
-    ? `**目标仓库**：\`${repoLabel || '未知仓库'}\`  |  **分支**：\`${branchLabel}${commitSha ? ` @ ${String(commitSha).slice(0, 7)}` : ''}\`${confidenceLabel ? `  |  **把握度**：\`${confidenceLabel}\`` : ''}`
+    ? `**目标仓库**：\`${repoLabel || '未知仓库'}\`  |  **分支**：\`${branchLabel}\`${confidenceLabel ? `  |  **把握度**：\`${confidenceLabel}\`` : ''}`
     : confidenceLabel
       ? `**目标仓库**：\`${repoLabel || '未知仓库'}\`  |  **把握度**：\`${confidenceLabel}\``
       : `**目标仓库**：\`${repoLabel || '未知仓库'}\``;
@@ -865,74 +833,48 @@ export function buildReplyReviewCard({
     });
   }
 
-  const macroList = Array.isArray(checkedMacros) ? checkedMacros.filter(Boolean) : [];
-  const fileList = Array.isArray(evidenceFiles) ? evidenceFiles.filter(Boolean) : [];
-  if (fileList.length > 0 || macroList.length > 0) {
-    const panelElements = [];
-    if (fileList.length > 0) {
-      panelElements.push({
-        tag: 'markdown',
-        content: `**参考位置（${fileList.length}）**\n${fileList.map((file) => `- \`${file}\``).join('\n')}`,
-      });
-    }
-    if (macroList.length > 0) {
-      panelElements.push({
-        tag: 'markdown',
-        content: `**已核对宏/配置开关（${macroList.length}）**\n${macroList.map((m) => `- \`${m}\``).join('\n')}`,
-      });
-    }
-    const titleParts = [];
-    if (fileList.length > 0) titleParts.push(`${showHandoffButton ? '源码依据' : '参考文档'} ${fileList.length}`);
-    if (macroList.length > 0) titleParts.push(`宏开关 ${macroList.length}`);
-    elements.push({
-      tag: 'collapsible_panel',
-      expanded: false,
-      header: {
-        title: {
-          tag: 'plain_text',
-          content: `查看排查依据（${titleParts.join(' · ')}）`,
-        },
-      },
-      elements: panelElements,
-    });
-  }
+  const cleanDraft = String(externalReplyDraft ?? '').trim();
 
-  if (copiedToClipboard) {
+  if (copiedToClipboard && cleanDraft) {
     elements.push({
       tag: 'markdown',
       content:
-        '✅ **已复制到剪贴板**（可直接粘贴发送，也可继续修改草稿、点「发纯文本」或直接引用本卡追问）',
+        '✅ **已写入剪贴板并发送纯文本**（可直接粘贴或长按复制，也可直接引用本卡继续追问）',
     });
   }
 
   elements.push({ tag: 'hr' });
 
-  const { aboveElements, inputElement } = buildMultilineInputWithOverflow({
-    name: 'reply_draft',
-    label: '拟对外回复草稿（可编辑）',
-    draft: externalReplyDraft,
-    overflowHeading: '拟对外回复草稿',
-    placeholder: '可编辑最终发给同事的回复内容',
-    rows: 6,
-  });
-
-  elements.push(...aboveElements);
-
-  elements.push({
-    tag: 'form',
-    name: 'form_reply_review',
-    elements: [
-      inputElement,
+  if (cleanDraft) {
+    elements.push(
       {
-        tag: 'button',
-        name: CARD_ACTIONS.CONFIRM_COPY_REPLY,
-        text: { tag: 'plain_text', content: '📋 复制回复到剪贴板' },
+        tag: 'markdown',
+        content: `**拟对外回复草稿**\n${cleanDraft}`,
+      },
+      callbackButton({
+        text: '📋 获取可复制回复',
         type: 'primary_filled',
         width: 'fill',
-        form_action_type: 'submit',
-      },
-    ],
-  });
+        value: { action: CARD_ACTIONS.CONFIRM_COPY_REPLY, caseId },
+      })
+    );
+  } else {
+    elements.push({
+      tag: 'markdown',
+      content:
+        '**快速查代码边界提示**\n本次快速查代码未能核实该问题，暂不生成对外回复草稿；建议直接转本机 IDE 进行深度排查。',
+    });
+    if (showHandoffButton) {
+      elements.push(
+        callbackButton({
+          text: '🚀 转本机 IDE 深查',
+          type: 'primary_filled',
+          width: 'fill',
+          value: { action: ACTION_HANDOFF_DEEP_QA, caseId },
+        })
+      );
+    }
+  }
 
   if (pendingFollowupsCount > 0 && caseId) {
     elements.push(
@@ -950,7 +892,7 @@ export function buildReplyReviewCard({
   }
 
   const actionButtons = [];
-  if (showHandoffButton) {
+  if (showHandoffButton && cleanDraft) {
     actionButtons.push(
       callbackButton({
         text: '🚀 转本机 IDE 深查',
@@ -960,11 +902,6 @@ export function buildReplyReviewCard({
     );
   }
   actionButtons.push(
-    callbackButton({
-      text: '📱 发纯文本',
-      type: 'default',
-      value: { action: ACTION_SEND_PLAIN_TEXT_REPLY, caseId, mode: 'reply' },
-    }),
     callbackButton({
       text: '重新分析',
       type: 'default',
@@ -1468,30 +1405,36 @@ export function buildQuickCodeQaCard({
   }
 
   const repoList = Array.isArray(repos) ? repos : [];
-  const opts = [
-    {
-      text: { tag: 'plain_text', content: '✨ 自动推荐最匹配仓库（先看确认卡再查）' },
-      value: '__auto__',
-    },
-  ];
-  const seen = new Set(['__auto__']);
+  const opts = [];
+  const seen = new Set();
   for (const r of repoList) {
     if (opts.length >= 20) break;
     const id = typeof r?.id === 'string' ? r.id.trim() : '';
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const labelBase = r.label || id;
-    const hintPart = r.hint ? ` — ${String(r.hint).slice(0, 26)}` : '';
     opts.push({
-      text: { tag: 'plain_text', content: `${labelBase}${hintPart}`.slice(0, 64) },
+      text: { tag: 'plain_text', content: String(labelBase).slice(0, 64) },
       value: id,
     });
   }
 
+  if (opts.length === 0) {
+    elements.push({
+      tag: 'markdown',
+      content: '暂未配置任何仓库，请先在 `config/repos.json` 中添加仓库后再使用查代码功能。',
+    });
+    return baseCard({
+      title: '💻 快速查代码',
+      template: 'blue',
+      tagText: '查代码',
+      elements,
+    });
+  }
+
+  const trimmedPreselect = typeof preselectedRepoId === 'string' ? preselectedRepoId.trim() : '';
   const initialOption =
-    typeof preselectedRepoId === 'string' && seen.has(preselectedRepoId.trim())
-      ? preselectedRepoId.trim()
-      : '__auto__';
+    trimmedPreselect && seen.has(trimmedPreselect) ? trimmedPreselect : opts[0].value;
 
   const { aboveElements, inputElement: questionInput, isOverflow } = buildMultilineInputWithOverflow({
     name: 'question',
@@ -1506,7 +1449,7 @@ export function buildQuickCodeQaCard({
 
   elements.push({
     tag: 'markdown',
-    content: '选定具体仓库后将**直接开始排查**；选「自动推荐」会先发送确认卡。',
+    content: '选择目标仓库并填写问题后，将**直接开始排查**。',
   });
   elements.push(...aboveElements);
 
@@ -1517,9 +1460,9 @@ export function buildQuickCodeQaCard({
       {
         tag: 'select_static',
         name: 'repo_id',
-        required: false,
+        required: true,
         width: 'fill',
-        placeholder: { tag: 'plain_text', content: '选择目标仓库或自动推荐' },
+        placeholder: { tag: 'plain_text', content: '请选择目标仓库' },
         options: opts,
         initial_option: initialOption,
       },
@@ -1582,9 +1525,8 @@ export function buildQuickHandoffCard({
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const labelBase = r.label || id;
-    const hintPart = r.hint ? ` — ${String(r.hint).slice(0, 26)}` : '';
     opts.push({
-      text: { tag: 'plain_text', content: `${labelBase}${hintPart}`.slice(0, 64) },
+      text: { tag: 'plain_text', content: String(labelBase).slice(0, 64) },
       value: id,
     });
   }
@@ -1592,12 +1534,12 @@ export function buildQuickHandoffCard({
   if (opts.length === 0) {
     elements.push({
       tag: 'markdown',
-      content: '暂未配置任何代码仓库（知识库无需转交 IDE，可直接发 `#` 快速检索；请先在 `config/repos.json` 中添加代码仓库后再使用 IDE 深查交接）。',
+      content: '暂未配置任何代码仓库（知识库无需转交 IDE，可通过底部菜单「查代码」直接检索；请先在 `config/repos.json` 中添加代码仓库后再使用 IDE 深查交接）。',
     });
     return baseCard({
       title: '🚀 转交本机 IDE 深度排查',
       template: 'purple',
-      tagText: '~IDE深查',
+      tagText: 'IDE深查',
       elements,
     });
   }
@@ -1613,7 +1555,7 @@ export function buildQuickHandoffCard({
   const trimmedPreselect = typeof preselectedRepoId === 'string' ? preselectedRepoId.trim() : '';
   if (trimmedPreselect && seen.has(trimmedPreselect)) {
     selectEl.initial_option = trimmedPreselect;
-  } else if (opts.length === 1) {
+  } else {
     selectEl.initial_option = opts[0].value;
   }
 
