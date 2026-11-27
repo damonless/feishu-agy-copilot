@@ -190,6 +190,7 @@ export class LarkEventBus extends EventEmitter {
     appId = '',
     appSecret = '',
     useNativeWs,
+    consumeBotMenuInCli,
     sdkModule = null,
     cardActionHandler = null,
     syncCardTimeoutMs = DEFAULT_SYNC_CARD_TIMEOUT_MS,
@@ -204,7 +205,15 @@ export class LarkEventBus extends EventEmitter {
     this.appSecret = typeof appSecret === 'string' ? appSecret.trim() : String(appSecret ?? '').trim();
     this.useNativeWs =
       useNativeWs !== undefined ? Boolean(useNativeWs) : Boolean(this.appId && this.appSecret);
+    this.consumeBotMenuInCli =
+      consumeBotMenuInCli !== undefined ? Boolean(consumeBotMenuInCli) : Boolean(this.appId);
     this.mode = this.useNativeWs ? 'native_ws' : 'cli';
+    this.degradedReason =
+      !this.useNativeWs && this.appId && !this.appSecret
+        ? 'missing_app_secret'
+        : !this.useNativeWs
+          ? 'cli_mode'
+          : '';
     this.sdkModule = sdkModule;
     this._cardActionHandler = typeof cardActionHandler === 'function' ? cardActionHandler : null;
     const parsedTimeout = Number(syncCardTimeoutMs);
@@ -233,8 +242,19 @@ export class LarkEventBus extends EventEmitter {
       void this.#startNativeWs();
       return;
     }
+    if (this.degradedReason === 'missing_app_secret') {
+      this.logger.warn?.(
+        '[LarkEventBus] ⚠️ 未配置 appSecret，已降级为 CLI 事件消费模式：卡片同步回执与快速更新不可用；已尝试通过 CLI 监听底部菜单（application.bot.menu_v6）。建议在 config/repos.json 中配置 appSecret（或设置 FEISHU_APP_SECRET）以启用原生 WS 长连接。'
+      );
+    }
     this.#spawnConsumer('im.message.receive_v1', 'message');
     this.#spawnConsumer('card.action.trigger', 'card_action');
+    if (this.consumeBotMenuInCli) {
+      this.#spawnConsumer('application.bot.menu_v6', 'bot_menu', 0, {
+        optional: true,
+        normalize: normalizeSdkBotMenuEvent,
+      });
+    }
   }
 
   async #startNativeWs() {
@@ -352,7 +372,7 @@ export class LarkEventBus extends EventEmitter {
     }
   }
 
-  #spawnConsumer(eventKey, emitName, attempt = 0) {
+  #spawnConsumer(eventKey, emitName, attempt = 0, { optional = false, normalize = null } = {}) {
     if (this.stopping) return;
 
     const existing = this.consumers.get(eventKey);
@@ -364,6 +384,9 @@ export class LarkEventBus extends EventEmitter {
       eventKey,
       emitName,
       attempt,
+      optional,
+      normalize,
+      everReady: false,
       child: null,
       ready: false,
       restartTimer: null,
@@ -382,7 +405,9 @@ export class LarkEventBus extends EventEmitter {
       });
     } catch (err) {
       this.logger.error?.(`[LarkEventBus] failed to spawn ${eventKey}:`, err?.message || err);
-      this.#scheduleRestart(state);
+      if (!optional) {
+        this.#scheduleRestart(state);
+      }
       return;
     }
 
@@ -393,6 +418,12 @@ export class LarkEventBus extends EventEmitter {
       // Ignore EPIPE when child exits unexpectedly
     });
 
+    const emitParsed = (parsed) => {
+      if (parsed === null) return;
+      const payload = typeof normalize === 'function' ? normalize(parsed) : parsed;
+      this.emit(emitName, payload);
+    };
+
     let stdoutBuffer = '';
     const stdoutDecoder = new StringDecoder('utf8');
     child.stdout?.on('data', (chunk) => {
@@ -401,10 +432,7 @@ export class LarkEventBus extends EventEmitter {
       while ((newlineIdx = stdoutBuffer.indexOf('\n')) !== -1) {
         const line = stdoutBuffer.slice(0, newlineIdx);
         stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1);
-        const parsed = parseNdjsonLine(line);
-        if (parsed !== null) {
-          this.emit(emitName, parsed);
-        }
+        emitParsed(parseNdjsonLine(line));
       }
     });
 
@@ -415,6 +443,7 @@ export class LarkEventBus extends EventEmitter {
       if (!line) return;
       if (line.includes('[event] ready')) {
         state.ready = true;
+        state.everReady = true;
         state.attempt = 0;
         this.logger.info?.(`[LarkEventBus] ${line}`);
         this.emit('ready', { eventKey, emitName });
@@ -452,10 +481,7 @@ export class LarkEventBus extends EventEmitter {
         stdoutBuffer += stdoutDecoder.end();
         if (stdoutBuffer.trim()) {
           for (const line of stdoutBuffer.split('\n')) {
-            const parsed = parseNdjsonLine(line);
-            if (parsed !== null) {
-              this.emit(emitName, parsed);
-            }
+            emitParsed(parseNdjsonLine(line));
           }
           stdoutBuffer = '';
         }
@@ -476,6 +502,12 @@ export class LarkEventBus extends EventEmitter {
 
         this.emit('consumer_exit', { eventKey, code, signal, stopping: this.stopping });
         if (!this.stopping && isCurrentState) {
+          if (state.optional && !state.everReady) {
+            this.logger.warn?.(
+              `[LarkEventBus] ⚠️ 可选 CLI 事件监听 ${eventKey} 未能就绪即退出（code=${code}），底部菜单在无 appSecret 的 CLI 模式下不可用；请配置 appSecret 启用原生 WS 长连接。`
+            );
+            return;
+          }
           this.logger.warn?.(
             `[LarkEventBus] ${eventKey} exited unexpectedly (code=${code}, signal=${signal}); scheduling restart`
           );
@@ -493,7 +525,10 @@ export class LarkEventBus extends EventEmitter {
     state.restartTimer = setTimeout(() => {
       state.restartTimer = null;
       if (!this.stopping) {
-        this.#spawnConsumer(state.eventKey, state.emitName, nextAttempt);
+        this.#spawnConsumer(state.eventKey, state.emitName, nextAttempt, {
+          optional: state.optional,
+          normalize: state.normalize,
+        });
       }
     }, delayMs);
     if (typeof state.restartTimer.unref === 'function') {

@@ -36,6 +36,7 @@ import {
 } from '../src/agy/ide-handoff.mjs';
 import { writeClipboardWindows } from '../src/actions/clipboard.mjs';
 import { buildTaskIdempotencyKey, createFeishuTask } from '../src/actions/task-writer.mjs';
+import { formatUserError } from '../src/core/user-errors.mjs';
 
 function createMockChild() {
   const child = new EventEmitter();
@@ -2595,4 +2596,42 @@ test('AgyRunner directChat uses isolated _chatSlot with multi-turn memory, idle 
   } finally {
     runner.dispose();
   }
+});
+
+test('writeClipboardWindows retries transient failure and formatUserError maps errors into safe Chinese', async () => {
+  let attempts = 0;
+  let capturedStdin = '';
+  await writeClipboardWindows('测试剪贴板重试', {
+    retries: 2,
+    retryDelayMs: 5,
+    spawnFn: () => {
+      attempts += 1;
+      const child = createMockChild();
+      child.stdin.on('data', (chunk) => {
+        capturedStdin += chunk.toString('utf8');
+      });
+      queueMicrotask(() => {
+        if (attempts === 1) {
+          child.stderr.write('OpenClipboard failed: access denied');
+          child.emit('close', 1, null);
+        } else {
+          child.emit('close', 0, null);
+        }
+      });
+      return child;
+    },
+  });
+  assert.equal(attempts, 2);
+  assert.ok(capturedStdin.includes('测试剪贴板重试'));
+
+  const timeoutMsg = formatUserError(new AgyTimeoutError('timed out after 180s'));
+  assert.match(timeoutMsg, /超时/);
+  assert.doesNotMatch(timeoutMsg, /C:\\/);
+
+  const authMsg = formatUserError(new Error('invalid_grant: token expired in C:\\Users\\secret\\auth.json'));
+  assert.match(authMsg, /授权|auth:login/);
+  assert.doesNotMatch(authMsg, /C:\\Users/);
+
+  const deniedMsg = formatUserError(new DeniedActionsError([{ display_name: 'edit_file' }]));
+  assert.match(deniedMsg, /只读/);
 });

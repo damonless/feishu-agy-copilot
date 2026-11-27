@@ -1040,7 +1040,26 @@ test('New and upgraded Card 2.0 builders pass validateCard2Schema and enforce si
     canLoadMore: true,
   });
   assert.equal(validateCard2Schema(demandCard), true);
-  const demandForm = demandCard.body.elements.find((el) => el.tag === 'form');
+  // First screen hides dual inputs by default; both Quick QA and IDE Handoff are shared form-free callbacks
+  assert.equal(demandCard.body.elements.some((el) => el.tag === 'form'), false);
+  const approveBtn = demandCard.body.elements.find(
+    (el) => el.tag === 'button' && el.behaviors?.[0]?.value?.action === CARD_ACTIONS.APPROVE_RECOMMENDED_REPO
+  );
+  assert.ok(approveBtn);
+  const demandJson = JSON.stringify(demandCard);
+  assert.ok(demandJson.includes(CARD_ACTIONS.TOGGLE_APPROVAL_ADVANCED));
+  assert.ok(demandJson.includes(CARD_ACTIONS.LOAD_MORE_HISTORY || 'load_more_history'));
+  assert.ok(demandJson.includes(CARD_ACTIONS.CONVERT_TO_TASK || 'convert_to_task'));
+
+  // Expanded advanced options renders form_demand_approval with APPLY_APPROVAL_OPTIONS submit
+  const demandExpanded = buildDemandApprovalCard({
+    caseId: 'case_demand',
+    targetLabel: '张三',
+    recommendedRepo: { id: 'repo-a', label: '6-10k-ups-hv-single' },
+    showAdvancedOptions: true,
+  });
+  assert.equal(validateCard2Schema(demandExpanded), true);
+  const demandForm = demandExpanded.body.elements.find((el) => el.tag === 'form');
   assert.ok(demandForm);
   assert.ok(demandForm.elements.some((el) => el.name === 'extra_guidance'));
   assert.ok(
@@ -1048,12 +1067,9 @@ test('New and upgraded Card 2.0 builders pass validateCard2Schema and enforce si
       (el) =>
         el.tag === 'button' &&
         el.form_action_type === 'submit' &&
-        el.name === (CARD_ACTIONS.APPROVE_RECOMMENDED_REPO || 'approve_recommended_repo')
+        el.name === CARD_ACTIONS.APPLY_APPROVAL_OPTIONS
     )
   );
-  const demandJson = JSON.stringify(demandCard);
-  assert.ok(demandJson.includes(CARD_ACTIONS.LOAD_MORE_HISTORY || 'load_more_history'));
-  assert.ok(demandJson.includes(CARD_ACTIONS.CONVERT_TO_TASK || 'convert_to_task'));
 
   // Without recommendedRepo -> no form, still valid Card 2.0
   const demandNoRec = buildDemandApprovalCard({
@@ -1633,7 +1649,7 @@ test('FlagPoller.stop() clears timer and awaits in-flight tick() (bounded by tim
   assert.ok(Date.now() - t0 < 1000, 'stop() must bound wait by timeout');
 });
 
-test('Cards render sourceLabel provenance and custom NO_ACTIVE_DEMAND tag/template while passing validateCard2Schema', () => {
+test('Cards render sourceLabel provenance without 36-char Case UUID noise and enforce terminal colors', () => {
   const progressCard = buildProgressCard({
     title: '正在处理新消息',
     stageText: '⏳ 正在拉取消息上下文...',
@@ -1641,63 +1657,35 @@ test('Cards render sourceLabel provenance and custom NO_ACTIVE_DEMAND tag/templa
     sourceLabel: '群聊 @Joey：张三',
   });
   assert.equal(validateCard2Schema(progressCard), true);
-  assert.equal(progressCard.header.subtitle.content, '群聊 @Joey：张三 · Case: case_src_1');
-  assert.ok(progressCard.body.elements[0].content.startsWith('**来源**：群聊 @Joey：张三'));
-
-  const repoPickerCard = buildRepoPickerCard({
-    caseId: 'case_src_2',
-    summary: 'MPPT 追踪异常',
-    repos: [{ id: 'repo-a', label: '6-10k-ups-hv-single' }],
-    sourceLabel: '收藏 Flag：李四（2026-11-24 10:30）',
-  });
-  assert.equal(validateCard2Schema(repoPickerCard), true);
-  assert.equal(
-    repoPickerCard.header.subtitle.content,
-    '收藏 Flag：李四（2026-11-24 10:30） · Case: case_src_2'
-  );
-  assert.equal(repoPickerCard.body.elements[0].content, '**来源**：收藏 Flag：李四（2026-11-24 10:30）');
-  assert.ok(repoPickerCard.body.elements[1].content.startsWith('**问题摘要**'));
+  assert.equal(progressCard.header.subtitle.content, '群聊 @Joey：张三');
+  assert.equal(progressCard.body.elements[0].content, '⏳ 正在拉取消息上下文...');
+  assert.equal(JSON.stringify(progressCard).includes('Case: case_src_1'), false);
 
   const errorCard = buildErrorCard({
     caseId: 'case_src_3',
     title: '分析失败',
-    errorMessage: 'agy 超时',
+    errorMessage: '处理超时',
     sourceLabel: '私聊合并转发',
   });
   assert.equal(validateCard2Schema(errorCard), true);
-  assert.equal(errorCard.header.subtitle.content, '私聊合并转发 · Case: case_src_3');
-  assert.equal(errorCard.body.elements[0].content, '**来源**：私聊合并转发');
-  assert.ok(errorCard.body.elements[1].content.startsWith('**错误信息**'));
+  assert.equal(errorCard.header.subtitle.content, '私聊合并转发');
+  assert.ok(errorCard.body.elements[0].content.startsWith('**异常说明**'));
+  assert.equal(JSON.stringify(errorCard).includes('Case: case_src_3'), false);
 
   const noDemandCard = buildCompletedCard({
     title: '未发现待处理的有效需求',
-    subtitle: 'Case: case_src_4',
     detailMarkdown: '近期聊天仅日常寒暄。',
     sourceLabel: '查找：张峰（2026-11-24 10:49 ~ 10:51）',
-    tagText: '无需处理',
-    template: 'wathet',
+    tagText: '无结果',
+    template: 'orange',
   });
   assert.equal(validateCard2Schema(noDemandCard), true);
-  assert.equal(noDemandCard.header.template, 'wathet');
-  assert.equal(noDemandCard.header.subtitle.content, 'Case: case_src_4');
-  assert.equal(noDemandCard.header.text_tag_list[0].text.content, '无需处理');
-  assert.equal(noDemandCard.header.text_tag_list[0].color, 'wathet');
-  assert.equal(
-    noDemandCard.body.elements[0].content,
-    '**来源**：查找：张峰（2026-11-24 10:49 ~ 10:51）'
-  );
-  assert.equal(noDemandCard.body.elements[1].content, '近期聊天仅日常寒暄。');
+  assert.equal(noDemandCard.header.template, 'orange');
+  assert.equal(noDemandCard.header.subtitle.content, '查找：张峰（2026-11-24 10:49 ~ 10:51）');
+  assert.equal(noDemandCard.header.text_tag_list[0].text.content, '无结果');
+  assert.equal(noDemandCard.body.elements[0].content, '近期聊天仅日常寒暄。');
 
-  // Does not duplicate **来源**： if detailMarkdown already starts with it
-  const dedupCompleted = buildCompletedCard({
-    title: '已完成',
-    detailMarkdown: '**来源**：私聊转发\n已处理完成',
-    sourceLabel: '私聊转发',
-  });
-  assert.equal(validateCard2Schema(dedupCompleted), true);
-  assert.equal(dedupCompleted.body.elements.length, 1);
-
-  // Whitespace sourceLabel is ignored cleanly and sourceLabel without caseId avoids dangling separator
+  // Whitespace sourceLabel is ignored cleanly without dangling Case UUID
   const wsProgress = buildProgressCard({
     title: '处理中',
     stageText: '步骤 1',
@@ -1705,16 +1693,8 @@ test('Cards render sourceLabel provenance and custom NO_ACTIVE_DEMAND tag/templa
     sourceLabel: '   ',
   });
   assert.equal(validateCard2Schema(wsProgress), true);
-  assert.equal(wsProgress.header.subtitle.content, 'Case: case_ws');
+  assert.equal(wsProgress.header.subtitle, undefined);
   assert.equal(wsProgress.body.elements[0].content, '步骤 1');
-
-  const noCaseRepo = buildRepoPickerCard({
-    summary: '无 caseId 选仓库',
-    repos: [{ id: 'r1', label: 'repo-1' }],
-    sourceLabel: '私聊转发',
-  });
-  assert.equal(validateCard2Schema(noCaseRepo), true);
-  assert.equal(noCaseRepo.header.subtitle.content, '私聊转发');
 
   const noCaseErr = buildErrorCard({
     title: '异常',
@@ -1728,10 +1708,14 @@ test('Cards render sourceLabel provenance and custom NO_ACTIVE_DEMAND tag/templa
   const sourceOnlyCompleted = buildCompletedCard({
     title: '完成',
     sourceLabel: '私聊转发',
+    undoIgnoreCaseId: 'case_undo_1',
+    tagText: '已忽略',
+    template: 'grey',
   });
   assert.equal(validateCard2Schema(sourceOnlyCompleted), true);
-  assert.equal(sourceOnlyCompleted.body.elements.length, 1);
-  assert.equal(sourceOnlyCompleted.body.elements[0].content, '**来源**：私聊转发');
+  assert.equal(sourceOnlyCompleted.header.subtitle.content, '私聊转发');
+  assert.equal(sourceOnlyCompleted.header.template, 'grey');
+  assert.ok(JSON.stringify(sourceOnlyCompleted).includes(CARD_ACTIONS.UNDO_IGNORE));
 });
 
 test('validateCard2Schema validates select_static option uniqueness and initial_option matching', () => {
@@ -1870,11 +1854,11 @@ test('buildDemandApprovalCard supports unified platform switcher, branch select/
     canLoadMore: true,
   });
   assert.equal(validateCard2Schema(preselected), true);
-  assert.equal(preselected.header.title.content, '聊天诉求已提取 · 请确认平台与分支');
+  assert.equal(preselected.header.title.content, '聊天诉求已提取 · 请确认仓库与分支');
 
   const preJson = JSON.stringify(preselected);
   assert.ok(preJson.includes('Platform 1 [推荐]'));
-  assert.ok(preJson.includes('当前选中平台'));
+  assert.ok(preJson.includes('当前选中仓库'));
   assert.ok(preJson.includes('Platform 2'));
 
   const platformRow = preselected.body.elements.find(
@@ -1889,52 +1873,39 @@ test('buildDemandApprovalCard supports unified platform switcher, branch select/
   const noticeIdx = preselected.body.elements.findIndex(
     (el) => el.tag === 'markdown' && el.content.includes('Dev_missing')
   );
-  const formIdx = preselected.body.elements.findIndex((el) => el.tag === 'form');
-  assert.ok(noticeIdx > 0 && formIdx > noticeIdx);
+  const selectIdx = preselected.body.elements.findIndex((el) => el.tag === 'select_static');
+  assert.ok(noticeIdx > 0 && selectIdx > noticeIdx);
 
-  const selectEl = preselected.body.elements.find((el) => el.tag === 'select_static');
+  const selectEl = preselected.body.elements[selectIdx];
   assert.ok(selectEl);
   assert.equal(selectEl.name, 'branch_select');
   assert.equal(selectEl.initial_option, 'refs/remotes/origin/Dev_zy');
   assert.equal(selectEl.behaviors?.[0]?.value?.action, CARD_ACTIONS.SELECT_BRANCH);
   assert.equal(selectEl.behaviors?.[0]?.value?.repoId, 'p2');
-  assert.equal(
-    selectEl.placeholder.content,
-    '选择工作区/常用分支（其他分支请在下方输入搜索）'
-  );
-  const selectIdx = preselected.body.elements.findIndex((el) => el.tag === 'select_static');
-  assert.ok(selectIdx > noticeIdx && formIdx > selectIdx);
 
-  const form = preselected.body.elements[formIdx];
-  assert.equal(form.elements.some((el) => el.tag === 'select_static'), false);
-  const branchInput = form.elements.find((el) => el.name === 'branch_input');
-  assert.ok(branchInput);
-  assert.equal(branchInput.input_type, 'text');
-  assert.equal(branchInput.max_length, 200);
-  assert.equal(branchInput.label.content, '搜索或指定其他分支（可选，优先于下拉）');
-  assert.equal(
-    branchInput.placeholder.content,
-    '输入分支名或关键词，如 Dev_zy、天科纳能、V156（留空用上方下拉）'
+  // Collapsed by default: no form on initial screen; both Quick QA and IDE Handoff are form-free callbacks
+  assert.equal(preselected.body.elements.some((el) => el.tag === 'form'), false);
+  const quickQaBtn = preselected.body.elements.find(
+    (el) => el.tag === 'button' && el.behaviors?.[0]?.value?.action === CARD_ACTIONS.APPROVE_RECOMMENDED_REPO
   );
-  const submitButtons = form.elements.filter((el) => el.tag === 'button' && el.form_action_type === 'submit');
-  assert.equal(submitButtons.length, 1);
-  assert.equal(submitButtons[0].name, CARD_ACTIONS.APPROVE_RECOMMENDED_REPO);
-  assert.equal(submitButtons[0].text.content, '⚡ 快速查代码（~1-3分钟）：Platform 2');
-  assert.equal(submitButtons[0].behaviors, undefined);
+  assert.ok(quickQaBtn);
+  assert.equal(quickQaBtn.text.content, '⚡ 快速查代码（~1-3分钟）：Platform 2');
+  assert.equal(quickQaBtn.behaviors?.[0]?.value?.repoId, 'p2');
 
-  const handoffBtn = preselected.body.elements[formIdx + 1];
+  const handoffBtn = preselected.body.elements.find(
+    (el) => el.tag === 'button' && el.behaviors?.[0]?.value?.action === CARD_ACTIONS.HANDOFF_DEEP_QA
+  );
   assert.ok(handoffBtn);
   assert.equal(handoffBtn.tag, 'button');
-  assert.equal(handoffBtn.text.content, '🚀 转交 Antigravity 深度排查：Platform 2');
+  assert.equal(handoffBtn.text.content, '🚀 转本机 IDE 深度排查：Platform 2');
   assert.equal(handoffBtn.width, 'fill');
   assert.equal(handoffBtn.behaviors?.[0]?.type, 'callback');
-  assert.equal(handoffBtn.behaviors?.[0]?.value?.action, CARD_ACTIONS.HANDOFF_DEEP_QA);
   assert.equal(handoffBtn.behaviors?.[0]?.value?.repoId, 'p2');
 
   // Footer should not have standalone SWITCH_REPO button
   assert.equal(preJson.includes(`"action":"${CARD_ACTIONS.SWITCH_REPO}"`), false);
 
-  // 2. Unselected branch + deduplicated & capped (>20) branchOptions + branchInputDefault
+  // 2. Unselected branch + deduplicated & capped (>20) branchOptions + branchInputDefault auto-expands form
   const manyBranches = Array.from({ length: 25 }, (_, i) => ({
     label: `origin/br_${i}`,
     value: i === 2 ? 'refs/remotes/origin/br_0' : `refs/remotes/origin/br_${i}`,
@@ -1950,17 +1921,15 @@ test('buildDemandApprovalCard supports unified platform switcher, branch select/
     branchInputDefault: '天科纳能',
   });
   assert.equal(validateCard2Schema(unselected), true);
-  assert.equal(unselected.header.title.content, '请确认目标平台与分支');
-  assert.equal(unselected.header.subtitle.content, '群聊 @Joey：李四 · Case: case_u2');
-  assert.ok(
-    unselected.body.elements.some((el) => el.tag === 'markdown' && el.content === '**来源**：群聊 @Joey：李四')
-  );
+  assert.equal(unselected.header.title.content, '请确认目标仓库与分支');
+  assert.equal(unselected.header.subtitle.content, '群聊 @Joey：李四');
   // problemSummary === '' && demandSummary non-empty -> omits empty 问题背景 block
   assert.equal(
     unselected.body.elements.some((el) => el.tag === 'markdown' && el.content.includes('**问题背景**')),
     false
   );
   const unselForm = unselected.body.elements.find((el) => el.tag === 'form');
+  assert.ok(unselForm);
   const unselSelect = unselected.body.elements.find((el) => el.tag === 'select_static');
   assert.equal(unselSelect.options.length, 20);
   assert.equal(unselSelect.initial_option, undefined);
@@ -1976,12 +1945,15 @@ test('buildDemandApprovalCard supports unified platform switcher, branch select/
   );
   const unselInput = unselForm.elements.find((el) => el.name === 'branch_input');
   assert.equal(unselInput.default_value, '天科纳能');
+  const submitButtons = unselForm.elements.filter((el) => el.tag === 'button' && el.form_action_type === 'submit');
+  assert.equal(submitButtons.length, 1);
+  assert.equal(submitButtons[0].name, CARD_ACTIONS.APPLY_APPROVAL_OPTIONS);
 
-  // 3. No selected platform -> no form, prompt shown
+  // 3. No selected repo -> no form, prompt shown
   const noPlatform = buildDemandApprovalCard({
     caseId: 'case_u3',
     sourceLabel: '私聊转发',
-    demandSummary: '需人工选平台',
+    demandSummary: '需人工选仓库',
     allRepos: repos,
   });
   assert.equal(validateCard2Schema(noPlatform), true);
@@ -1989,10 +1961,10 @@ test('buildDemandApprovalCard supports unified platform switcher, branch select/
     noPlatform.body.elements.some((el) => el.tag === 'form'),
     false
   );
-  assert.ok(JSON.stringify(noPlatform).includes('请先点击上方目标平台按钮'));
+  assert.ok(JSON.stringify(noPlatform).includes('请先点击上方目标仓库按钮'));
 });
 
-test('buildReplyReviewCard displays branchLabel and commitSha and renames switch button', () => {
+test('buildReplyReviewCard displays branchLabel, commitSha, collapsible evidence/macros, IDE handoff, and opt-in plain text', () => {
   const card = buildReplyReviewCard({
     caseId: 'case_rr_branch',
     repoLabel: '6-10k-ups-hv-single',
@@ -2000,17 +1972,28 @@ test('buildReplyReviewCard displays branchLabel and commitSha and renames switch
     commitSha: '1234567890abcdef',
     confidence: 'HIGH',
     internalAnalysis: '在 `src/ovp.c:88` 触发保护。',
+    evidenceFiles: ['src/ovp.c:80-110'],
+    checkedMacros: ['ENABLE_OVP_600V'],
     externalReplyDraft: '经核查，该分支过压阈值为 600V。',
   });
 
   assert.equal(validateCard2Schema(card), true);
   assert.equal(
     card.body.elements[0].content,
-    '**目标平台**：`6-10k-ups-hv-single`  |  **分支快照**：`origin/Dev_zy @ 1234567`  |  **置信度**：`HIGH`'
+    '**目标仓库**：`6-10k-ups-hv-single`  |  **分支**：`origin/Dev_zy @ 1234567`  |  **把握度**：`HIGH`'
   );
+  const panel = card.body.elements.find((el) => el.tag === 'collapsible_panel');
+  assert.ok(panel);
+  assert.equal(panel.expanded, false);
+  const panelJson = JSON.stringify(panel);
+  assert.ok(panelJson.includes('src/ovp.c:80-110'));
+  assert.ok(panelJson.includes('ENABLE_OVP_600V'));
+
   const json = JSON.stringify(card);
-  assert.ok(json.includes('切换平台/分支'));
+  assert.ok(json.includes('切换仓库/分支'));
   assert.ok(json.includes(`"action":"${CARD_ACTIONS.SWITCH_REPO}"`));
+  assert.ok(json.includes(`"action":"${CARD_ACTIONS.HANDOFF_DEEP_QA}"`));
+  assert.ok(json.includes(`"action":"${CARD_ACTIONS.SEND_PLAIN_TEXT_REPLY}"`));
 });
 
 test('getMessagePosition and sortMessagesChronologically handle positions, indexOrderMap, auto order, and ties', () => {
@@ -2495,7 +2478,7 @@ test('buildProgressCard renders cancel button by default and respects showCancel
   });
   assert.equal(validateCard2Schema(progressWithCancel), true);
   assert.ok(JSON.stringify(progressWithCancel).includes(`"action":"${CARD_ACTIONS.IGNORE}"`));
-  assert.ok(JSON.stringify(progressWithCancel).includes('忽略 / 取消'));
+  assert.ok(JSON.stringify(progressWithCancel).includes('取消本次处理'));
 
   const progressNoCancel = buildProgressCard({
     title: '分析中',
@@ -2504,7 +2487,7 @@ test('buildProgressCard renders cancel button by default and respects showCancel
     showCancelButton: false,
   });
   assert.equal(validateCard2Schema(progressNoCancel), true);
-  assert.equal(JSON.stringify(progressNoCancel).includes('忽略 / 取消'), false);
+  assert.equal(JSON.stringify(progressNoCancel).includes('取消本次处理'), false);
 
   const demandCard = buildDemandApprovalCard({
     caseId: 'case_dual',
@@ -2512,16 +2495,17 @@ test('buildProgressCard renders cancel button by default and respects showCancel
     allRepos: [{ id: 'r1', label: '6-10k-ups' }],
   });
   assert.equal(validateCard2Schema(demandCard), true);
-  const form = demandCard.body.elements.find((el) => el.tag === 'form');
-  const submitBtns = form.elements.filter((el) => el.tag === 'button');
-  assert.equal(submitBtns.length, 1);
-  assert.equal(submitBtns[0].name, CARD_ACTIONS.APPROVE_RECOMMENDED_REPO);
-  assert.equal(submitBtns[0].text.content, '⚡ 快速查代码（~1-3分钟）：6-10k-ups');
+  const quickBtn = demandCard.body.elements.find(
+    (el) => el.tag === 'button' && el.behaviors?.[0]?.value?.action === CARD_ACTIONS.APPROVE_RECOMMENDED_REPO
+  );
+  assert.ok(quickBtn);
+  assert.equal(quickBtn.text.content, '⚡ 快速查代码（~1-3分钟）：6-10k-ups');
+  assert.equal(quickBtn.behaviors?.[0]?.value?.repoId, 'r1');
   const handoffBtn = demandCard.body.elements.find(
     (el) => el.tag === 'button' && el.behaviors?.[0]?.value?.action === CARD_ACTIONS.HANDOFF_DEEP_QA
   );
   assert.ok(handoffBtn);
-  assert.equal(handoffBtn.text.content, '🚀 转交 Antigravity 深度排查：6-10k-ups');
+  assert.equal(handoffBtn.text.content, '🚀 转本机 IDE 深度排查：6-10k-ups');
   assert.equal(handoffBtn.behaviors?.[0]?.value?.repoId, 'r1');
 });
 
@@ -3878,4 +3862,99 @@ test('Quick-action Card 2.0 builders (@, #, ~) pass validateCard2Schema across e
     },
   });
   assert.ok(postWithFiles.content.includes('[file:ovp.log]'));
+});
+
+test('Batch 1 UX cards & LarkEventBus CLI degradation: ISO due date slicing, stateless quick task, clarify copy, and menu_v6 fallback', async () => {
+  // 1. ISO timestamp due_iso is cleanly sliced to YYYY-MM-DD in date_picker
+  const isoTaskCard = buildTaskPreviewCard({
+    caseId: 'case_iso_1',
+    taskDraft: {
+      summary: '核对升级包',
+      description: '确认版本',
+      due_iso: '2026-11-30T18:00:00+08:00',
+    },
+  });
+  assert.equal(validateCard2Schema(isoTaskCard), true);
+  const picker = isoTaskCard.body.elements
+    .find((e) => e.tag === 'form')
+    .elements.find((e) => e.tag === 'date_picker');
+  assert.equal(picker.initial_date, '2026-11-30');
+
+  // 2. Stateless empty ! quick task panel omits false auto-detected copy and CONVERT_TO_CODE_QA
+  const quickTaskCard = buildTaskPreviewCard({ isQuickPanel: true });
+  assert.equal(validateCard2Schema(quickTaskCard), true);
+  const quickTaskJson = JSON.stringify(quickTaskCard);
+  assert.equal(quickTaskJson.includes('识别为待办任务'), false);
+  assert.equal(quickTaskJson.includes(CARD_ACTIONS.CONVERT_TO_CODE_QA), false);
+  assert.ok(quickTaskJson.includes(CARD_ACTIONS.SUBMIT_QUICK_TASK));
+
+  // 3. Clarify card uses editable followup_reply + COPY_FOLLOWUP primary button + SEND_PLAIN_TEXT_REPLY
+  const clarifyCard = buildClarifyCard({
+    caseId: 'case_cl_1',
+    summary: '缺版本号',
+    missingInfo: ['固件版本号'],
+    suggestedFollowup: '请问一下固件版本是多少？',
+    copiedToClipboard: true,
+  });
+  assert.equal(validateCard2Schema(clarifyCard), true);
+  const clForm = clarifyCard.body.elements.find((e) => e.tag === 'form');
+  assert.equal(clForm.elements[0].name, 'followup_reply');
+  assert.equal(clForm.elements[1].name, CARD_ACTIONS.COPY_FOLLOWUP);
+  assert.ok(JSON.stringify(clarifyCard).includes('追问话术已复制到剪贴板'));
+  assert.ok(JSON.stringify(clarifyCard).includes(CARD_ACTIONS.SEND_PLAIN_TEXT_REPLY));
+
+  // 4. Task completed card uses primaryActionUrl for 查看飞书任务
+  const taskDone = buildCompletedCard({
+    title: '✅ 飞书任务已创建',
+    detailMarkdown: '**任务标题**：测试',
+    primaryActionUrl: 'https://applink.feishu.cn/client/todo/detail?guid=t1',
+    primaryActionText: '查看飞书任务',
+    sourceAppLink: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_1',
+  });
+  assert.equal(validateCard2Schema(taskDone), true);
+  const btnRow = taskDone.body.elements.find((e) => e.tag === 'column_set');
+  assert.equal(btnRow.columns[0].elements[0].text.content, '查看飞书任务');
+  assert.equal(btnRow.columns[0].elements[0].type, 'primary_filled');
+  assert.equal(btnRow.columns[1].elements[0].text.content, '打开原会话');
+
+  // 5. LarkEventBus with appId & empty appSecret warns explicitly and spawns optional menu_v6 fallback without infinite restart
+  const warnings = [];
+  const spawned = [];
+  const bus = new LarkEventBus({
+    binPath: 'mock-lark-cli.exe',
+    appId: 'cli_only_no_secret',
+    appSecret: '',
+    spawnFn: (bin, args) => {
+      const child = createFakeChild();
+      spawned.push({ bin, args, child });
+      return child;
+    },
+    logger: {
+      info() {},
+      warn: (m) => warnings.push(String(m)),
+      error() {},
+    },
+    backoffMs: [15],
+  });
+
+  const menuEvents = [];
+  bus.on('bot_menu', (ev) => menuEvents.push(ev));
+  bus.start();
+
+  assert.equal(bus.mode, 'cli');
+  assert.equal(bus.degradedReason, 'missing_app_secret');
+  assert.ok(warnings.some((w) => w.includes('appSecret')));
+  assert.equal(spawned.length, 3);
+  assert.deepEqual(spawned[2].args, ['event', 'consume', 'application.bot.menu_v6', '--as', 'bot']);
+
+  // Unready exit of optional menu_v6 warns and does NOT respawn
+  spawned[2].child.emit('close', 1, null);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(spawned.length, 3);
+  assert.ok(warnings.some((w) => w.includes('application.bot.menu_v6')));
+
+  const stopPromise = bus.stop();
+  spawned[0].child.emit('close', 0, null);
+  spawned[1].child.emit('close', 0, null);
+  await stopPromise;
 });

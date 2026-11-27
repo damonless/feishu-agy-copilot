@@ -530,15 +530,40 @@ export function rankBranchCandidates(
   }
   const autoSelectedRef = autoSelectedBranch ? autoSelectedBranch.ref : '';
 
+  // Default preselection priority for approval UI:
+  // 1) Unique hint match (autoSelectedBranch)
+  // 2) Checked-out workspace branch (isCheckedOut)
+  // 3) Most recent commit branch (branches[0] / scored[0])
+  let defaultSelectedBranch = autoSelectedBranch;
+  let defaultSelectedReason = autoSelectedBranch ? 'hint_match' : '';
+  if (!defaultSelectedBranch && Array.isArray(branches) && branches.length > 0) {
+    const checkedOut =
+      scored.find((item) => item.branch.isCheckedOut)?.branch ||
+      branches.find((b) => b.isCheckedOut) ||
+      null;
+    if (checkedOut) {
+      defaultSelectedBranch = checkedOut;
+      defaultSelectedReason = 'workspace';
+    } else if (scored.length > 0) {
+      defaultSelectedBranch = scored[0].branch;
+      defaultSelectedReason = 'recent';
+    }
+  }
+  const defaultSelectedRef = defaultSelectedBranch ? defaultSelectedBranch.ref : '';
+
   const cap = Number.isInteger(limit) && limit >= 0 ? limit : 20;
   const topScored = scored.slice(0, cap);
 
-  if (autoSelectedBranch && cap > 0 && !topScored.some((item) => item.branch.ref === autoSelectedRef)) {
-    const targetItem = scored.find((item) => item.branch.ref === autoSelectedRef);
-    if (targetItem) {
-      topScored[topScored.length - 1] = targetItem;
+  const ensureIncluded = (targetRef) => {
+    if (targetRef && cap > 0 && !topScored.some((item) => item.branch.ref === targetRef)) {
+      const targetItem = scored.find((item) => item.branch.ref === targetRef);
+      if (targetItem) {
+        topScored[topScored.length - 1] = targetItem;
+      }
     }
-  }
+  };
+  ensureIncluded(autoSelectedRef);
+  ensureIncluded(defaultSelectedRef);
 
   const options = topScored.map((item) => ({
     value: item.branch.ref,
@@ -551,6 +576,9 @@ export function rankBranchCandidates(
     ranked: scored.map((item) => item.branch),
     autoSelectedRef,
     autoSelectedBranch,
+    defaultSelectedRef,
+    defaultSelectedBranch,
+    defaultSelectedReason,
     matchedCount: strongHintMatches.length,
   };
 }

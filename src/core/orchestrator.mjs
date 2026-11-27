@@ -35,14 +35,17 @@ import {
   buildCompletedCard,
   buildDemandApprovalCard,
   buildErrorCard,
+  buildNewChatConfirmCard,
   buildProgressCard,
   buildQuickCodeQaCard,
   buildQuickHandoffCard,
   buildReplyReviewCard,
   buildTargetPickerCard,
   buildTaskPreviewCard,
+  buildWaitingMoreCard,
   ensureCardWithinSizeLimit,
 } from '../lark/cards.mjs';
+import { formatUserError } from './user-errors.mjs';
 import {
   buildCodeQaPrompt,
   buildDemandWindowPrompt,
@@ -77,6 +80,42 @@ const AUTH_ALERT_COOLDOWN_MS = 3600000;
 const REFRESH_EXPIRY_WARN_MS = 12 * 3600 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const STOP_DRAIN_TIMEOUT_MS = 5000;
+
+const PROGRESS_MIN_PATCH_INTERVAL_MS = 4000;
+const PROGRESS_SAME_STAGE_INTERVAL_MS = 12000;
+const AUTH_ALERT_CARD_KV_KEY = 'auth_alert_card_msg_id';
+
+function formatToolStageChinese(toolName, stage, target = '') {
+  const rawTool = String(toolName || '').trim().toLowerCase();
+  const rawStage = String(stage || '').trim().toLowerCase();
+  const rawTarget = typeof target === 'string' ? target.trim() : '';
+  const targetText = rawTarget ? (path.basename(rawTarget) || rawTarget).slice(0, 48) : '';
+
+  let category = rawStage || rawTool || 'analyzing';
+  let label = '正在排查代码';
+  if (/read_file|view_file|read/.test(rawTool)) {
+    category = 'read_source';
+    label = targetText ? `正在精读源码 ${targetText}` : '正在精读源码';
+  } else if (/codegraph/.test(rawTool)) {
+    category = 'codegraph';
+    label = targetText ? `正在检索代码调用链（${targetText}）` : '正在检索代码调用链';
+  } else if (/evo_search|evo_inspect|evo_/.test(rawTool)) {
+    category = 'evo_memory';
+    label = '正在检索历史排查经验';
+  } else if (/grep|search|find/.test(rawTool)) {
+    category = 'search_files';
+    label = '正在定位关键代码位置';
+  } else if (/list_dir|ls/.test(rawTool)) {
+    category = 'browse_tree';
+    label = '正在浏览仓库结构';
+  } else if (/step_update|analyz|plan/.test(rawStage)) {
+    category = 'analyze_logic';
+    label = '正在分析代码逻辑';
+  } else if (targetText) {
+    label = `正在排查 ${targetText}`;
+  }
+  return { category, label };
+}
 
 const NON_TERMINAL_STATES = Object.values(CASE_STATES).filter(
   (state) => !TERMINAL_CASE_STATES.has(state)
@@ -510,6 +549,8 @@ export class CopilotOrchestrator {
     this._recentChatMessages = new Map();
     this._quickCardDrafts = new Map();
     this._activeQuickCardIds = new Set();
+    this._pendingReactions = new Map();
+    this._pendingReceiptReactions = new Map();
 
     this.debouncer =
       debouncer ||
@@ -741,6 +782,7 @@ export class CopilotOrchestrator {
     this._recentChatMessages.clear();
     this._quickCardDrafts.clear();
     this._activeQuickCardIds.clear();
+    this._pendingReceiptReactions.clear();
     this.db?.close?.();
   }
 
@@ -1008,6 +1050,64 @@ export class CopilotOrchestrator {
     return docExcerpts;
   }
 
+  async _addReceiptReaction(messageId, emojiType = '') {
+    const cleanId = typeof messageId === 'string' ? messageId.trim() : '';
+    const effectiveEmoji =
+      typeof emojiType === 'string' && emojiType.trim()
+        ? emojiType.trim()
+        : typeof this.config?.directChat?.thinkingEmoji === 'string'
+          ? this.config.directChat.thinkingEmoji.trim()
+          : 'THINKING';
+    if (!cleanId || !effectiveEmoji || typeof this.larkCli?.addMessageReaction !== 'function') {
+      return '';
+    }
+    try {
+      const r = await this.larkCli.addMessageReaction({
+        messageId: cleanId,
+        emojiType: effectiveEmoji,
+      });
+      return r?.ok && r.reactionId ? r.reactionId : '';
+    } catch (err) {
+      this.logger.warn?.('[Orchestrator] addMessageReaction failed:', err?.message || err);
+      return '';
+    }
+  }
+
+  async _removeReceiptReaction(messageId, reactionId) {
+    const cleanId = typeof messageId === 'string' ? messageId.trim() : '';
+    const cleanReaction = typeof reactionId === 'string' ? reactionId.trim() : '';
+    if (!cleanId || !cleanReaction || typeof this.larkCli?.deleteMessageReaction !== 'function') {
+      return;
+    }
+    try {
+      await this.larkCli.deleteMessageReaction({ messageId: cleanId, reactionId: cleanReaction });
+    } catch (err) {
+      this.logger.warn?.('[Orchestrator] deleteMessageReaction failed:', err?.message || err);
+    }
+  }
+
+  async _withMessageReaction(messageId, fn, emojiType = '') {
+    const reactionId = await this._addReceiptReaction(messageId, emojiType);
+    try {
+      return await fn();
+    } finally {
+      if (reactionId) {
+        await this._removeReceiptReaction(messageId, reactionId);
+      }
+    }
+  }
+
+  async _clearPendingReactionsForMessages(messages = []) {
+    if (!Array.isArray(messages) || this._pendingReceiptReactions.size === 0) return;
+    for (const m of messages) {
+      const id = getMsgId(m);
+      if (!id || !this._pendingReceiptReactions.has(id)) continue;
+      const reactionId = this._pendingReceiptReactions.get(id);
+      this._pendingReceiptReactions.delete(id);
+      await this._removeReceiptReaction(id, reactionId);
+    }
+  }
+
   handleBotMenu(event) {
     return this._trackTask(this._handleBotMenuInternal(event));
   }
@@ -1041,7 +1141,7 @@ export class CopilotOrchestrator {
       case BOT_MENU_KEYS.IDE_HANDOFF:
         return await this._openQuickHandoffPanel();
       case BOT_MENU_KEYS.NEW_CHAT:
-        return await this._handleSlashCommand('/new');
+        return await this._handleSlashCommand('/new', { fromMenu: true });
       case BOT_MENU_KEYS.STATUS:
         return await this._handleSlashCommand('/status');
       case BOT_MENU_KEYS.REPOS:
@@ -1150,7 +1250,9 @@ export class CopilotOrchestrator {
       }
       if (cmd.kind === 'lookup') {
         if (typeof this.larkCli?.searchUsers === 'function') {
-          await this._trackTask(this.handleLookupQuery(msg, cmd.query));
+          await this._trackTask(
+            this._withMessageReaction(messageId, () => this.handleLookupQuery(msg, cmd.query))
+          );
           return;
         }
       }
@@ -1159,15 +1261,19 @@ export class CopilotOrchestrator {
         return;
       }
       if (cmd.kind === 'code_qa_direct') {
-        const quotedText = quoteId ? await this._resolveQuotedMessageText(quoteId) : '';
-        const question = quotedText ? `${cmd.question}\n\n引用背景：${quotedText}` : cmd.question;
-        await this._handleHashCodeQaDirect(msg, cmd.repo, question);
+        await this._withMessageReaction(messageId, async () => {
+          const quotedText = quoteId ? await this._resolveQuotedMessageText(quoteId) : '';
+          const question = quotedText ? `${cmd.question}\n\n引用背景：${quotedText}` : cmd.question;
+          await this._handleHashCodeQaDirect(msg, cmd.repo, question);
+        });
         return;
       }
       if (cmd.kind === 'code_qa_auto') {
-        const quotedText = quoteId ? await this._resolveQuotedMessageText(quoteId) : '';
-        const question = quotedText ? `${cmd.question}\n\n引用背景：${quotedText}` : cmd.question;
-        await this._handleHashCodeQaAuto(msg, question);
+        await this._withMessageReaction(messageId, async () => {
+          const quotedText = quoteId ? await this._resolveQuotedMessageText(quoteId) : '';
+          const question = quotedText ? `${cmd.question}\n\n引用背景：${quotedText}` : cmd.question;
+          await this._handleHashCodeQaAuto(msg, question);
+        });
         return;
       }
       if (cmd.kind === 'task_panel') {
@@ -1175,8 +1281,10 @@ export class CopilotOrchestrator {
         return;
       }
       if (cmd.kind === 'task_quick') {
-        const quotedText = quoteId ? await this._resolveQuotedMessageText(quoteId) : '';
-        await this._handleBangQuickTask(msg, cmd.text, { quotedText });
+        await this._withMessageReaction(messageId, async () => {
+          const quotedText = quoteId ? await this._resolveQuotedMessageText(quoteId) : '';
+          await this._handleBangQuickTask(msg, cmd.text, { quotedText });
+        });
         return;
       }
       if (cmd.kind === 'handoff_panel') {
@@ -1192,9 +1300,11 @@ export class CopilotOrchestrator {
         return;
       }
       if (cmd.kind === 'handoff_direct') {
-        const quotedText = quoteId ? await this._resolveQuotedMessageText(quoteId) : '';
-        const question = quotedText ? `${cmd.question}\n\n引用背景：${quotedText}` : cmd.question;
-        await this._handleTildeDirectHandoff(msg, cmd.repo, question);
+        await this._withMessageReaction(messageId, async () => {
+          const quotedText = quoteId ? await this._resolveQuotedMessageText(quoteId) : '';
+          const question = quotedText ? `${cmd.question}\n\n引用背景：${quotedText}` : cmd.question;
+          await this._handleTildeDirectHandoff(msg, cmd.repo, question);
+        });
         return;
       }
 
@@ -1205,7 +1315,9 @@ export class CopilotOrchestrator {
           (rootQuoteId && this.db.getCaseByInboxCardMsgId?.(rootQuoteId)) ||
           null;
         if (linkedCase) {
-          await this._handleQuotedCaseReply(msg, linkedCase, rawText);
+          await this._withMessageReaction(messageId, () =>
+            this._handleQuotedCaseReply(msg, linkedCase, rawText)
+          );
           return;
         }
       }
@@ -1228,12 +1340,21 @@ export class CopilotOrchestrator {
         (rootQuoteId && this.db.getCaseByInboxCardMsgId?.(rootQuoteId)) ||
         null;
       if (linkedCase) {
-        await this._handleQuotedCaseReply(msg, linkedCase, rawText, { hasMedia: true });
+        await this._withMessageReaction(messageId, () =>
+          this._handleQuotedCaseReply(msg, linkedCase, rawText, { hasMedia: true })
+        );
         return;
       }
     }
 
     // 4. Push to debouncer (forwards, media/attachments, Feishu doc/sheet links, group @Joey)
+    // Attach lightweight receipt reaction immediately for owner DM messages entering debounce
+    if (chatType === 'p2p' && messageId) {
+      const reactionId = await this._addReceiptReaction(messageId, 'OK');
+      if (reactionId) {
+        this._pendingReceiptReactions.set(messageId, reactionId);
+      }
+    }
     const hasMedia = MEDIA_MESSAGE_TYPES.has(msgType);
 
     this.debouncer.push(debounceKey, msg, { hasMedia });
@@ -1302,12 +1423,7 @@ export class CopilotOrchestrator {
         return null;
       }
       this.logger.error?.('[Orchestrator] Direct chat error:', err?.message || err);
-      const errDetail = err?.isTimeout
-        ? '响应超时了'
-        : '暂时开小差了';
-      await this._sendPlainTextToOwner(
-        `抱歉，Joey ${errDetail}，可以再发一次或发送 /new 开启新对话。`
-      );
+      await this._sendPlainTextToOwner(formatUserError(err, { context: 'direct_chat' }));
       return null;
     } finally {
       if (reactionId && messageId && typeof this.larkCli?.deleteMessageReaction === 'function') {
@@ -1347,40 +1463,12 @@ export class CopilotOrchestrator {
   }
 
   async _openQuickTaskPanel(msg = null) {
-    const chatId = msg?.chat_id || '';
-    const senderId = getSenderId(msg) || this.config.ownerOpenId;
-    const messageId = getMsgId(msg) || '';
     const emptyDraft = { summary: '', description: '', due_iso: '' };
-
-    let caseData = this.db.createCase({
-      state: CASE_STATES.PENDING_TASK_CONFIRM,
-      source_chat_id: chatId,
-      source_msg_id: messageId,
-      source_sender_open_id: senderId,
-      source_app_link: '',
-      triage_json: {
-        intent: INTENTS.READY_TASK,
-        summary: '',
-        task_draft: emptyDraft,
-      },
-      payload: {
-        trigger: 'bang_task',
-        messages: msg ? [msg] : [],
-        ownerNotes: '',
-      },
+    const card = buildTaskPreviewCard({
+      isQuickPanel: true,
+      taskDraft: emptyDraft,
     });
-    this.db.appendAudit(caseData.case_id, 'quick_task_panel_opened');
-
-    const sent = await this._sendCardToOwner(
-      buildTaskPreviewCard({
-        caseId: caseData.case_id,
-        taskDraft: emptyDraft,
-      })
-    );
-    if (sent?.messageId) {
-      caseData = this.db.updateCase(caseData.case_id, { inbox_card_msg_id: sent.messageId });
-    }
-    return caseData;
+    return await this._sendCardToOwner(card);
   }
 
   async _openQuickHandoffPanel({ preselectedRepoId = '', prefilledQuestion = '', notice = '' } = {}) {
@@ -2248,39 +2336,106 @@ export class CopilotOrchestrator {
     });
   }
 
-  async _sendAuthStatusCard() {
+  async _sendAuthStatusCard({ syncContext = null, messageId = '' } = {}) {
     const check = await this.checkAuthStatus({ alertOnFailure: false });
     const user = check.user || {};
     const bot = check.bot || {};
     const lines = [
-      `- **Bot 身份**：${bot.available && bot.verified !== false ? '✅ 正常' : '❌ 异常'}（${bot.appName || bot.status || 'unknown'}）`,
-      `- **User 身份（UAT）**：${check.ok ? '✅ 有效' : '⚠️ 需要重新授权'}`,
-      `- **Token 状态**：\`${user.tokenStatus || (check.ok ? 'valid' : 'invalid')}\``,
+      `- **机器人身份**：${bot.available && bot.verified !== false ? '✅ 正常' : '❌ 异常'}（${bot.appName || bot.status || '未知'}）`,
+      `- **个人飞书授权**：${check.ok ? '✅ 有效' : '⚠️ 需要重新授权'}`,
+      `- **凭证状态**：\`${user.tokenStatus || (check.ok ? 'valid' : 'invalid')}\``,
     ];
     if (user.expiresAt) {
-      lines.push(`- **Access Token 过期时间**：${user.expiresAt}`);
+      lines.push(`- **访问令牌有效期至**：${user.expiresAt}`);
     }
     if (user.refreshExpiresAt) {
-      lines.push(`- **Refresh Token 过期时间**：${user.refreshExpiresAt}`);
+      lines.push(`- **刷新令牌有效期至**：${user.refreshExpiresAt}`);
     }
     if (!check.ok) {
-      lines.push('\n请在本地终端运行：\n```powershell\nlark-cli auth login\n```');
+      lines.push('\n请在本地终端运行：\n```powershell\nnpm.cmd run auth:login\n```');
     }
-    const card = buildInfoCard({
-      title: '飞书鉴权状态',
-      template: check.ok ? 'green' : 'red',
-      tagText: '/auth',
-      markdown: lines.join('\n'),
-    });
+    const card = ensureCardWithinSizeLimit(
+      buildInfoCard({
+        title: check.ok ? '飞书授权状态正常' : '飞书授权需要重新登录',
+        template: check.ok ? 'green' : 'red',
+        tagText: '/auth',
+        markdown: lines.join('\n'),
+        elements: !check.ok
+          ? [
+              {
+                tag: 'column_set',
+                flex_mode: 'flow',
+                horizontal_spacing: 'small',
+                columns: [
+                  {
+                    tag: 'column',
+                    width: 'auto',
+                    elements: [
+                      {
+                        tag: 'button',
+                        text: { tag: 'plain_text', content: '重新检查授权状态' },
+                        type: 'primary_filled',
+                        behaviors: [
+                          { type: 'callback', value: { action: CARD_ACTIONS.RECHECK_AUTH } },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ]
+          : [],
+      })
+    );
+    const toast = {
+      type: check.ok ? 'success' : 'warning',
+      content: check.ok ? '飞书授权状态正常' : '个人飞书授权仍异常，请重新登录',
+    };
+    if (syncContext && syncContext.tryConsume(card, toast)) {
+      if (check.ok) {
+        this.db.setKv?.(AUTH_ALERT_CARD_KV_KEY, '');
+      }
+      return check;
+    }
+    const cleanMsgId = typeof messageId === 'string' ? messageId.trim() : '';
+    if (cleanMsgId) {
+      const patchRes = await this.larkCli.patchInteractiveCard({ messageId: cleanMsgId, card });
+      if (patchRes?.ok) {
+        if (check.ok) {
+          this.db.setKv?.(AUTH_ALERT_CARD_KV_KEY, '');
+        }
+        return check;
+      }
+    }
     await this._sendCardToOwner(card);
+    if (check.ok) {
+      this.db.setKv?.(AUTH_ALERT_CARD_KV_KEY, '');
+    }
     return check;
   }
 
-  async _handleSlashCommand(cmd) {
+  async _handleSlashCommand(cmd, { fromMenu = false } = {}) {
     if (cmd === '/new') {
+      const chatStatus = this.agyRunner?.getDirectChatStatus?.() || null;
+      const activeTurns = chatStatus ? Number(chatStatus.turns || 0) : null;
+      if (chatStatus && !chatStatus.active && activeTurns === 0 && this._recentChatMessages.size === 0) {
+        await this._sendPlainTextToOwner('当前本来就是全新对话，无需清空记忆。');
+        return;
+      }
+      if (fromMenu && chatStatus && activeTurns > 0) {
+        await this._sendCardToOwner(
+          buildNewChatConfirmCard({
+            turns: activeTurns,
+            maxTurns: chatStatus.maxTurns || 10,
+          })
+        );
+        return;
+      }
       this.agyRunner?.resetDirectChat?.();
       this._recentChatMessages.clear();
-      await this._sendPlainTextToOwner('已开启新对话，之前的直聊记忆已清空。');
+      const clearedNote =
+        activeTurns && activeTurns > 0 ? `（已清空之前的 ${activeTurns} 轮直聊记忆）` : '，之前的直聊记忆已清空';
+      await this._sendPlainTextToOwner(`已开启新对话${clearedNote}。`);
       return;
     }
 
@@ -2489,6 +2644,8 @@ export class CopilotOrchestrator {
           title: '未找到匹配的会话对象',
           detailMarkdown: `未能找到与「${parsed?.targetQuery || ''}」匹配的同事或群聊，请确认姓名或群名称后重试。`,
           sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
+          tagText: '无结果',
+          template: 'orange',
         }),
         { allowTerminal: true }
       );
@@ -2508,6 +2665,8 @@ export class CopilotOrchestrator {
           title: '暂无私聊会话记录',
           detailMarkdown: `已匹配到同事 **${label}**，但当前没有历史私聊会话，无法拉取聊天记录（如需查群请使用 \`@群:${parsed?.targetQuery || ''}\`）。`,
           sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
+          tagText: '无结果',
+          template: 'orange',
         }),
         { allowTerminal: true }
       );
@@ -2657,6 +2816,8 @@ export class CopilotOrchestrator {
             senderOpenId: target?.userId,
           }),
           sourceLabel: formatCaseSourceLabel(updated, this.config.ownerOpenId),
+          tagText: '无结果',
+          template: 'orange',
         }),
         { allowTerminal: true }
       );
@@ -2746,8 +2907,8 @@ export class CopilotOrchestrator {
             '近期聊天记录中未发现待处理的有效问题或需求。',
           sourceAppLink,
           sourceLabel: formatCaseSourceLabel(updated, this.config.ownerOpenId),
-          tagText: '无需处理',
-          template: 'wathet',
+          tagText: '无结果',
+          template: 'orange',
         }),
         { allowTerminal: true }
       );
@@ -2863,6 +3024,7 @@ export class CopilotOrchestrator {
       customBranchOptions = null,
       branchInputDefault = '',
       autoSelectOverride = undefined,
+      showAdvancedOptions = false,
       syncContext = null,
       toast = null,
     } = {}
@@ -2899,9 +3061,10 @@ export class CopilotOrchestrator {
     const contextText = enriched.combinedText || '';
     let branchOptions = [];
     let selectedBranchRef = '';
+    let selectedBranchSnapshot = payload.selectedBranch || null;
     let effectiveNotice = branchNotice || '';
 
-    if (selectedRepo) {
+    if (selectedRepo && selectedRepo.kind !== 'knowledge_base') {
       try {
         const branches = await this.gitManager.listRepoBranches(selectedRepo.path);
         const checkedOutCount = Array.isArray(branches)
@@ -2914,16 +3077,46 @@ export class CopilotOrchestrator {
           limit: defaultLimit,
         });
         branchOptions = Array.isArray(customBranchOptions) ? customBranchOptions : ranked.options;
+        const preservedRef =
+          !Array.isArray(customBranchOptions) &&
+          payload.selectedRepoId === selectedRepo.id &&
+          typeof payload.selectedBranchRef === 'string' &&
+          payload.selectedBranchRef.trim() &&
+          branchOptions.some((o) => o.value === payload.selectedBranchRef.trim())
+            ? payload.selectedBranchRef.trim()
+            : '';
+        const fallbackDefaultRef =
+          ranked.defaultSelectedRef || ranked.autoSelectedRef || '';
         selectedBranchRef =
           autoSelectOverride !== undefined
             ? autoSelectOverride
             : Array.isArray(customBranchOptions)
               ? ''
-              : ranked.autoSelectedRef;
+              : preservedRef || fallbackDefaultRef;
+
+        if (selectedBranchRef) {
+          const matched = (Array.isArray(branches) ? branches : []).find(
+            (b) => b.ref === selectedBranchRef
+          );
+          if (matched) {
+            selectedBranchSnapshot = {
+              ref: matched.ref,
+              shortName: matched.shortName || '',
+              refShort: matched.refShort || '',
+              shortSha: matched.shortSha || '',
+              fullSha: matched.fullSha || '',
+              source: matched.source || '',
+              hasDivergedPeer: Boolean(matched.hasDivergedPeer),
+              displayName: formatBranchDisplay(matched),
+            };
+          }
+        } else {
+          selectedBranchSnapshot = null;
+        }
       } catch (err) {
-        const warnMsg = `⚠️ 读取平台 ${selectedRepo.label || selectedRepo.id} 分支失败：${
-          err?.message || err
-        }（可在下方切换其他平台或手动重试）`;
+        const warnMsg = `⚠️ 读取仓库 ${selectedRepo.label || selectedRepo.id} 分支失败：${formatUserError(
+          err
+        )}（可在下方切换其他仓库或手动重试）`;
         effectiveNotice = effectiveNotice ? `${effectiveNotice}\n${warnMsg}` : warnMsg;
       }
     }
@@ -2937,6 +3130,7 @@ export class CopilotOrchestrator {
         ...payload,
         selectedRepoId: selectedRepo?.id || '',
         selectedBranchRef,
+        selectedBranch: selectedBranchSnapshot,
       },
     });
 
@@ -2976,6 +3170,8 @@ export class CopilotOrchestrator {
         selectedBranchRef,
         branchNotice: effectiveNotice,
         branchInputDefault,
+        ownerNotes: payload.ownerNotes || '',
+        showAdvancedOptions,
         sourceAppLink,
         canLoadMore,
       }),
@@ -3126,18 +3322,23 @@ export class CopilotOrchestrator {
 
     const caseId = caseData.case_id;
     this.db.appendAudit(caseId, 'batch_flushed', { count: combinedMessages.length, trigger });
+    const isPassiveIngress = trigger === 'flag' || firstMsg.chat_type === 'group';
 
     try {
-      const progressCard = buildProgressCard({
-        title: '正在处理新消息',
-        stageText: '⏳ 正在拉取消息上下文、附件与关联飞书文档...',
-        caseId,
-        sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
-      });
+      // Quiet passive ingress: for group @Joey and Flag entries without an existing card,
+      // stay completely silent during enrichment & triage so IGNORE produces zero interruptions.
+      if (!isPassiveIngress || caseData.inbox_card_msg_id) {
+        const progressCard = buildProgressCard({
+          title: '正在处理新消息',
+          stageText: '⏳ 正在整理消息上下文、附件与关联飞书文档...',
+          caseId,
+          sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
+        });
 
-      const cardMsgId = await this._sendOrPatchCaseCard(caseData, progressCard);
-      if (cardMsgId && cardMsgId !== caseData.inbox_card_msg_id) {
-        caseData = this.db.updateCase(caseId, { inbox_card_msg_id: cardMsgId });
+        const cardMsgId = await this._sendOrPatchCaseCard(caseData, progressCard);
+        if (cardMsgId && cardMsgId !== caseData.inbox_card_msg_id) {
+          caseData = this.db.updateCase(caseId, { inbox_card_msg_id: cardMsgId });
+        }
       }
 
       const enriched = await enrichIncomingBatch({
@@ -3183,12 +3384,14 @@ export class CopilotOrchestrator {
         buildErrorCard({
           caseId,
           title: '消息处理失败',
-          errorMessage: err?.message || String(err),
+          errorMessage: formatUserError(err),
           sourceAppLink: latest.source_app_link || '',
           sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
         })
       );
       return this.db.getCase(caseId);
+    } finally {
+      await this._clearPendingReactionsForMessages(combinedMessages);
     }
   }
 
@@ -3231,12 +3434,11 @@ export class CopilotOrchestrator {
     switch (triage.intent) {
       case INTENTS.WAIT_MORE: {
         caseData = this.db.updateCase(caseId, { state: CASE_STATES.WAITING_MORE });
-        const waitingCard = buildInfoCard({
-          title: '等待对方补充完整信息',
-          subtitle: `Case: ${caseId}`,
-          template: 'wathet',
-          tagText: '等待中',
-          markdown: `${triage.summary ? `**当前片段**：${triage.summary}\n\n` : ''}同事可能尚未发完，收到后续消息将自动合并继续分析。`,
+        const waitingCard = buildWaitingMoreCard({
+          caseId,
+          summary: triage.summary || '',
+          sourceAppLink,
+          sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
         });
         await this._sendOrPatchCaseCard(caseData, waitingCard);
         break;
@@ -3244,6 +3446,15 @@ export class CopilotOrchestrator {
 
       case INTENTS.IGNORE: {
         caseData = this.db.updateCase(caseId, { state: CASE_STATES.IGNORED });
+        const isPassiveSilent =
+          !caseData.inbox_card_msg_id &&
+          (payload.trigger === 'flag' || payload.messages?.[0]?.chat_type === 'group');
+        if (isPassiveSilent) {
+          this.db.appendAudit(caseId, 'passive_triage_ignored_silently', {
+            summary: triage.summary || '',
+          });
+          break;
+        }
         await this._sendOrPatchCaseCard(
           caseData,
           buildCompletedCard({
@@ -3251,6 +3462,8 @@ export class CopilotOrchestrator {
             detailMarkdown: triage.summary || '识别为闲聊或简单确认消息，无需处理。',
             sourceAppLink,
             sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
+            tagText: '已忽略',
+            template: 'grey',
           }),
           { allowTerminal: true }
         );
@@ -3267,6 +3480,7 @@ export class CopilotOrchestrator {
             missingInfo: triage.missing_info,
             suggestedFollowup: triage.suggested_followup_reply,
             sourceAppLink,
+            sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
           })
         );
         break;
@@ -3280,6 +3494,7 @@ export class CopilotOrchestrator {
             caseId,
             taskDraft: triage.task_draft,
             sourceAppLink,
+            sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
           })
         );
         break;
@@ -3615,9 +3830,10 @@ export class CopilotOrchestrator {
     }
 
     const repoLabel = repo.label || repo.id;
+    const canCancelRerun = Boolean(current.payload?.previousAnalysis);
     const initialStageText = sameBranch
-      ? `⏳ 正在当前工作区（${branchDisplay}）启用 CodeGraph/Evo 只读分析 ${repoLabel}...`
-      : `⏳ 正在创建分支快照并只读分析 ${repoLabel}（${branchDisplay}）...`;
+      ? `⏳ 正在仓库 **${repoLabel}**（当前工作区 \`${branchDisplay}\`）快速排查代码...`
+      : `⏳ 正在仓库 **${repoLabel}**（分支 \`${branchDisplay}\`）创建只读快照并排查代码...`;
 
     await this._sendOrPatchCaseCard(
       current,
@@ -3626,8 +3842,9 @@ export class CopilotOrchestrator {
         stageText: initialStageText,
         caseId,
         sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
+        canCancelRerun,
       }),
-      { syncContext }
+      { syncContext, toast: { type: 'info', content: '已开始排查代码' } }
     );
 
     const rawFocusHint = String(payload.lookupQuery?.focusHint || '').trim();
@@ -3648,17 +3865,28 @@ export class CopilotOrchestrator {
     const extraAddDirs = hasLocalAttachments ? [this.resourceDir] : [];
 
     let lastProgressPatchAt = 0;
-    let lastProgressStage = '';
+    let lastProgressCategory = '';
     let progressPatchInFlight = false;
     let progressPatchPromise = Promise.resolve();
+    const minProgressIntervalMs =
+      typeof this.config?.codeQa?.progressMinIntervalMs === 'number' &&
+      this.config.codeQa.progressMinIntervalMs >= 0
+        ? this.config.codeQa.progressMinIntervalMs
+        : PROGRESS_MIN_PATCH_INTERVAL_MS;
 
     const onProgress = ({ stage, toolName, target, stepCount = 0, elapsedMs = 0 } = {}) => {
       if (progressPatchInFlight) {
         return;
       }
       const now = Date.now();
-      const normalizedStage = String(stage || toolName || 'analyzing').trim();
-      if (normalizedStage === lastProgressStage && now - lastProgressPatchAt < 12000) {
+      const { category, label: stepLabel } = formatToolStageChinese(toolName, stage, target);
+      if (lastProgressPatchAt > 0 && now - lastProgressPatchAt < minProgressIntervalMs) {
+        return;
+      }
+      if (
+        category === lastProgressCategory &&
+        now - lastProgressPatchAt < PROGRESS_SAME_STAGE_INTERVAL_MS
+      ) {
         return;
       }
       const latest = this.db.getCase(caseId);
@@ -3666,17 +3894,12 @@ export class CopilotOrchestrator {
         return;
       }
 
-      const rawTarget = typeof target === 'string' ? target.trim() : '';
-      const targetText = rawTarget
-        ? (path.basename(rawTarget) || rawTarget).slice(0, 60)
-        : '';
-      const stepLabel = [toolName || stage || '正在排查代码', targetText].filter(Boolean).join(': ');
       const elapsedSec = Math.max(0, Math.round((Number(elapsedMs) || 0) / 1000));
       const steps = Number.isFinite(Number(stepCount)) ? Number(stepCount) : 0;
-      const stageText = `⏳ [${repoLabel} · ${branchDisplay}] ${stepLabel}（已执行 ${steps} 步 · ${elapsedSec}s）`;
+      const stageText = `⏳ [${repoLabel} · ${branchDisplay}] ${stepLabel}（第 ${steps} 步 · 已耗时 ${elapsedSec}s）`;
 
       lastProgressPatchAt = now;
-      lastProgressStage = normalizedStage;
+      lastProgressCategory = category;
       progressPatchInFlight = true;
       progressPatchPromise = this._sendOrPatchCaseCard(
         latest,
@@ -3685,6 +3908,7 @@ export class CopilotOrchestrator {
           stageText,
           caseId,
           sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
+          canCancelRerun,
         })
       )
         .catch(() => {})
@@ -3818,6 +4042,7 @@ export class CopilotOrchestrator {
           evidenceFiles: analysis?.evidence_files || [],
           externalReplyDraft: analysis?.external_reply_draft || '',
           sourceAppLink,
+          sourceLabel: formatCaseSourceLabel(updated, this.config.ownerOpenId),
           confidence: analysis?.confidence || '',
           checkedMacros: Array.isArray(analysis?.checked_macros) ? analysis.checked_macros : [],
           needsMoreInfo: Boolean(analysis?.needs_more_info),
@@ -3903,15 +4128,58 @@ export class CopilotOrchestrator {
 
     // Standalone auth alert card may not be bound to a case
     if (action === CARD_ACTIONS.RECHECK_AUTH) {
-      return await this._sendAuthStatusCard();
+      return await this._sendAuthStatusCard({ syncContext, messageId: event.message_id || '' });
     }
 
-    // Standalone quick-action panels (@, #, ~) are not bound to a pre-existing case
+    if (action === CARD_ACTIONS.CONFIRM_NEW_CHAT) {
+      this.agyRunner?.resetDirectChat?.();
+      this._recentChatMessages.clear();
+      const doneCard = ensureCardWithinSizeLimit(
+        buildCompletedCard({
+          title: '已开启新对话',
+          detailMarkdown: '之前的直聊记忆已清空，直接发送文字即可开始全新对话。',
+          tagText: '已清空',
+          template: 'green',
+        })
+      );
+      const toast = { type: 'success', content: '已开启新对话' };
+      if (!syncContext?.tryConsume(doneCard, toast)) {
+        if (event.message_id) {
+          await this.larkCli.patchInteractiveCard({ messageId: event.message_id, card: doneCard });
+        } else {
+          await this._sendCardToOwner(doneCard);
+        }
+      }
+      return null;
+    }
+
+    if (action === CARD_ACTIONS.CANCEL_NEW_CHAT) {
+      const keepCard = ensureCardWithinSizeLimit(
+        buildCompletedCard({
+          title: '已保留当前直聊记忆',
+          detailMarkdown: '未清空对话记忆，可以继续当前话题。',
+          tagText: '已取消',
+          template: 'grey',
+        })
+      );
+      const toast = { type: 'info', content: '已保留当前直聊记忆' };
+      if (!syncContext?.tryConsume(keepCard, toast)) {
+        if (event.message_id) {
+          await this.larkCli.patchInteractiveCard({ messageId: event.message_id, card: keepCard });
+        } else {
+          await this._sendCardToOwner(keepCard);
+        }
+      }
+      return null;
+    }
+
+    // Standalone quick-action panels (@, #, ~, !) are not bound to a pre-existing case
     const STANDALONE_QUICK_ACTIONS = new Set([
       CARD_ACTIONS.QUICK_PICK_RECENT_CONTACT,
       CARD_ACTIONS.SUBMIT_QUICK_LOOKUP,
       CARD_ACTIONS.SUBMIT_QUICK_CODE_QA,
       CARD_ACTIONS.SUBMIT_QUICK_HANDOFF,
+      CARD_ACTIONS.SUBMIT_QUICK_TASK,
     ]);
     if (STANDALONE_QUICK_ACTIONS.has(action)) {
       const quickCardId = typeof event.message_id === 'string' ? event.message_id.trim() : '';
@@ -4200,6 +4468,139 @@ export class CopilotOrchestrator {
             syncContext,
           });
         }
+
+        if (action === CARD_ACTIONS.SUBMIT_QUICK_TASK) {
+          const normalizedFormValues = { ...formValues };
+          const taskSummaryRaw = String(
+            normalizedFormValues.summary ?? normalizedFormValues.task_summary ?? ''
+          ).trim();
+          const taskDescRaw = String(
+            normalizedFormValues.description ?? normalizedFormValues.task_description ?? ''
+          ).trim();
+          for (const dueKey of ['due', 'task_due', 'due_iso']) {
+            if (normalizedFormValues[dueKey] !== undefined) {
+              normalizedFormValues[dueKey] = normalizeFormDueDate(normalizedFormValues[dueKey]);
+            }
+          }
+          const taskDueRaw = String(
+            normalizedFormValues.due ?? normalizedFormValues.due_iso ?? ''
+          ).trim();
+
+          if (!taskSummaryRaw) {
+            const card = ensureCardWithinSizeLimit(
+              buildTaskPreviewCard({
+                isQuickPanel: true,
+                taskDraft: { summary: '', description: taskDescRaw, due_iso: taskDueRaw },
+                notice: '⚠️ 请填写任务标题后再提交。',
+              })
+            );
+            if (!syncContext?.tryConsume(card, { type: 'warning', content: '请先填写任务标题' })) {
+              if (quickCardId) {
+                await this.larkCli.patchInteractiveCard({ messageId: quickCardId, card });
+              } else {
+                await this._sendCardToOwner(card);
+              }
+            }
+            return null;
+          }
+
+          const taskCase = this.db.createCase({
+            state: CASE_STATES.ENRICHING,
+            source_chat_id: event.chat_id || '',
+            source_msg_id: event.event_id || event.message_id || '',
+            source_sender_open_id: this.config.ownerOpenId,
+            source_app_link: '',
+            inbox_card_msg_id: quickCardId || null,
+            triage_json: {
+              intent: INTENTS.READY_TASK,
+              summary: taskSummaryRaw,
+              task_draft: { summary: taskSummaryRaw, description: taskDescRaw, due_iso: taskDueRaw },
+            },
+            payload: {
+              trigger: 'bang_task',
+              messages: [],
+              ownerNotes: '',
+            },
+          });
+
+          await this._sendOrPatchCaseCard(
+            taskCase,
+            buildProgressCard({
+              title: '正在创建飞书任务',
+              stageText: '⏳ 正在提交飞书待办任务...',
+              caseId: taskCase.case_id,
+              sourceLabel: formatCaseSourceLabel(taskCase, this.config.ownerOpenId),
+            }),
+            { syncContext, toast: { type: 'info', content: '正在创建飞书任务...' } }
+          );
+
+          try {
+            const taskRes = await this.createTask({
+              larkCli: this.larkCli,
+              uatQueue: this.uatQueue,
+              ownerOpenId: this.config.ownerOpenId,
+              defaultTasklistGuid: this.config.defaultTasklistGuid || '',
+              caseData: taskCase,
+              formValues: normalizedFormValues,
+            });
+            const nestedError = taskRes?.data?.data?.error;
+            if ((taskRes && taskRes.ok === false) || hasNestedTaskError(nestedError)) {
+              const errMsg =
+                (typeof nestedError === 'string' ? nestedError : nestedError?.message) ||
+                taskRes?.error?.message ||
+                taskRes?.stderr ||
+                '创建飞书任务失败';
+              throw new Error(errMsg);
+            }
+            const taskObj =
+              taskRes?.data?.data?.task ??
+              taskRes?.data?.task ??
+              taskRes?.data?.data ??
+              taskRes?.data ??
+              {};
+            const taskGuid = taskObj.guid || taskObj.task_id || '';
+            const taskUrl = taskObj.url || '';
+            const detailParts = [`**任务标题**：${taskSummaryRaw}`];
+            if (taskDueRaw) detailParts.push(`**截止日期**：${taskDueRaw}`);
+            if (taskGuid) detailParts.push(`**任务编号**：\`${taskGuid}\``);
+
+            const completedTaskCase = this.db.updateCase(taskCase.case_id, {
+              state: CASE_STATES.COMPLETED,
+              payload: {
+                ...(taskCase.payload || {}),
+                createdTask: taskObj,
+              },
+            });
+            this.db.appendAudit(taskCase.case_id, 'task_created', {
+              guid: taskGuid,
+              summary: taskSummaryRaw,
+            });
+            await this._sendOrPatchCaseCard(
+              completedTaskCase,
+              buildCompletedCard({
+                title: '✅ 飞书任务已创建',
+                detailMarkdown: detailParts.join('\n'),
+                primaryActionUrl: taskUrl,
+                primaryActionText: taskUrl ? '查看飞书任务' : '',
+                sourceLabel: formatCaseSourceLabel(completedTaskCase, this.config.ownerOpenId),
+              }),
+              { allowTerminal: true }
+            );
+            return completedTaskCase;
+          } catch (err) {
+            this.db.updateCase(taskCase.case_id, { state: CASE_STATES.ERROR });
+            await this._sendOrPatchCaseCard(
+              taskCase,
+              buildErrorCard({
+                caseId: taskCase.case_id,
+                title: '创建飞书任务失败',
+                errorMessage: formatUserError(err),
+                sourceLabel: formatCaseSourceLabel(taskCase, this.config.ownerOpenId),
+              })
+            );
+            return this.db.getCase(taskCase.case_id);
+          }
+        }
       } finally {
         if (quickCardId) {
           this._activeQuickCardIds.delete(quickCardId);
@@ -4210,10 +4611,85 @@ export class CopilotOrchestrator {
     let caseData = this._resolveCaseForCardAction(actionValue, event);
     if (!caseData) {
       this.logger.warn?.('[Orchestrator] card_action could not resolve target case:', event.message_id);
+      syncContext?.tryConsume(null, { type: 'warning', content: '该卡片已过期或记录不存在' });
       return null;
     }
 
     const caseId = caseData.case_id;
+
+    // Reversible ignore: allow UNDO_IGNORE on IGNORED cases before terminal guard
+    if (action === CARD_ACTIONS.UNDO_IGNORE) {
+      if (caseData.state !== CASE_STATES.IGNORED) {
+        syncContext?.tryConsume(null, { type: 'info', content: '该卡片当前未处于忽略状态' });
+        return caseData;
+      }
+      const prevPayload = caseData.payload || {};
+      let targetState = prevPayload.previousState || CASE_STATES.PENDING_APPROVAL;
+      if (IN_FLIGHT_CASE_STATES.has(targetState) || TERMINAL_CASE_STATES.has(targetState)) {
+        if (caseData.analysis) {
+          targetState = CASE_STATES.PENDING_REPLY_REVIEW;
+        } else if (caseData.triage?.intent === INTENTS.NEED_CLARIFICATION) {
+          targetState = CASE_STATES.PENDING_CLARIFY;
+        } else if (caseData.triage?.intent === INTENTS.READY_TASK) {
+          targetState = CASE_STATES.PENDING_TASK_CONFIRM;
+        } else {
+          targetState = CASE_STATES.PENDING_APPROVAL;
+        }
+      }
+      const { ok, caseData: restored } = this.db.transitionCase(caseId, [CASE_STATES.IGNORED], {
+        state: targetState,
+      });
+      if (!ok) {
+        syncContext?.tryConsume(null, { type: 'info', content: '卡片状态已变更' });
+        return this.db.getCase(caseId);
+      }
+      this.db.appendAudit(caseId, 'undo_ignore', { restoredState: targetState });
+      await this._renderCaseCardForState(restored, {
+        syncContext,
+        toast: { type: 'success', content: '已撤销忽略，恢复处理' },
+      });
+      return restored;
+    }
+
+    // Preemptive CANCEL_RERUN: abort in-flight re-analysis and restore previous analysis card
+    if (action === CARD_ACTIONS.CANCEL_RERUN) {
+      const prevAnalysis = caseData.payload?.previousAnalysis;
+      if (caseData.state !== CASE_STATES.ANALYZING_CODE || !prevAnalysis) {
+        syncContext?.tryConsume(null, { type: 'info', content: '当前没有可取消的重跑任务' });
+        return caseData;
+      }
+      const prevPayload = caseData.payload || {};
+      const restoredRepoId = prevPayload.previousRepoId || caseData.repo_id;
+      const restoredBranch = prevPayload.previousBranch || prevPayload.selectedBranch || null;
+      const { ok, caseData: restored } = this.db.transitionCase(
+        caseId,
+        [CASE_STATES.ANALYZING_CODE],
+        {
+          state: CASE_STATES.PENDING_REPLY_REVIEW,
+          repo_id: restoredRepoId || null,
+          analysis_json: prevAnalysis,
+          payload: {
+            ...prevPayload,
+            ...(restoredBranch
+              ? { selectedBranch: restoredBranch, selectedBranchRef: restoredBranch.ref || '' }
+              : {}),
+            previousAnalysis: null,
+          },
+        }
+      );
+      if (!ok) {
+        syncContext?.tryConsume(null, { type: 'info', content: '当前卡片状态已变更' });
+        return this.db.getCase(caseId);
+      }
+      this.agyRunner?.cancelByKey?.(caseId);
+      this.db.appendAudit(caseId, 'cancel_rerun_restored');
+      await this._renderCaseCardForState(restored, {
+        syncContext,
+        toast: { type: 'info', content: '已取消重跑，恢复上一版分析结果' },
+      });
+      return restored;
+    }
+
     if (TERMINAL_CASE_STATES.has(caseData.state)) {
       this.logger.info?.(
         `[Orchestrator] Ignored card_action ${action} for terminal case ${caseId} (${caseData.state})`
@@ -4223,19 +4699,27 @@ export class CopilotOrchestrator {
     }
 
     if (action === CARD_ACTIONS.IGNORE) {
+      const prevState = caseData.state;
       const { ok, caseData: current } = this.db.transitionCase(
         caseId,
         NON_TERMINAL_STATES,
-        { state: CASE_STATES.IGNORED }
+        {
+          state: CASE_STATES.IGNORED,
+          payload: {
+            ...(caseData.payload || {}),
+            previousState: prevState,
+          },
+        }
       );
       if (!ok) {
+        syncContext?.tryConsume(null, { type: 'info', content: '该卡片状态已变更' });
         return this.db.getCase(caseId);
       }
 
       this._pendingSelectRepo.delete(caseId);
       this._pendingBranchOrSubmit.delete(caseId);
       this.agyRunner?.cancelByKey?.(caseId);
-      this.db.appendAudit(caseId, 'ignored_by_owner');
+      this.db.appendAudit(caseId, 'ignored_by_owner', { previousState: prevState });
 
       const payload = current.payload || {};
       const enriched = payload.enriched || {};
@@ -4244,14 +4728,17 @@ export class CopilotOrchestrator {
         current,
         buildCompletedCard({
           title: '已忽略',
-          detailMarkdown: '该会话已标记为忽略。',
+          detailMarkdown: '该会话已标记为忽略，如系误碰可点击下方按钮撤销。',
           sourceAppLink,
           sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
+          undoIgnoreCaseId: caseId,
+          tagText: '已忽略',
+          template: 'grey',
         }),
         {
           allowTerminal: true,
           syncContext,
-          toast: { type: 'info', content: '已忽略' },
+          toast: { type: 'info', content: '已忽略，可随时撤销' },
         }
       );
       return current;
@@ -4566,6 +5053,140 @@ export class CopilotOrchestrator {
           break;
         }
 
+        case CARD_ACTIONS.TOGGLE_APPROVAL_ADVANCED: {
+          if (
+            caseData.state !== CASE_STATES.PENDING_APPROVAL &&
+            caseData.state !== CASE_STATES.PENDING_REPO_SELECT
+          ) {
+            syncContext?.tryConsume(null, {
+              type: 'info',
+              content: '当前卡片状态已变更，请查看最新卡片',
+            });
+            break;
+          }
+          const expanded = Boolean(actionValue.expanded);
+          await this._renderPlatformBranchApprovalCard(caseData, {
+            showAdvancedOptions: expanded,
+            syncContext,
+            toast: {
+              type: 'info',
+              content: expanded ? '已展开分支搜索与补充说明' : '已收起高级选项',
+            },
+          });
+          break;
+        }
+
+        case CARD_ACTIONS.APPLY_APPROVAL_OPTIONS: {
+          if (
+            caseData.state !== CASE_STATES.PENDING_APPROVAL &&
+            caseData.state !== CASE_STATES.PENDING_REPO_SELECT
+          ) {
+            syncContext?.tryConsume(null, {
+              type: 'info',
+              content: '当前卡片状态已变更，请查看最新卡片',
+            });
+            break;
+          }
+          const branchInput = String(formValues.branch_input ?? '').trim();
+          const guidance = String(formValues.extra_guidance ?? '').trim();
+          const targetRepoId =
+            payload.selectedRepoId ||
+            payload.recommendedRepoId ||
+            caseData.repo_id ||
+            '';
+          const repos = this._reloadReposSafe();
+          const repo = repos.find((r) => r.id === targetRepoId) || null;
+
+          let workingCase = this.db.updateCase(caseId, {
+            payload: {
+              ...payload,
+              ownerNotes: guidance,
+            },
+          });
+
+          if (branchInput && repo && repo.kind !== 'knowledge_base') {
+            let branches = await this.gitManager.listRepoBranches(repo.path);
+            let resolved = this.gitManager.resolveManualBranchInput(branches, branchInput);
+            if (resolved.status === 'not_found') {
+              branches = await this.gitManager.listRepoBranches(repo.path, { bypassCache: true });
+              resolved = this.gitManager.resolveManualBranchInput(branches, branchInput);
+            }
+            if (resolved.status === 'exact' || resolved.status === 'unique') {
+              const matched = resolved.branch;
+              const branchDisplay = formatBranchDisplay(matched);
+              const snapshot = {
+                ref: matched.ref,
+                shortName: matched.shortName || '',
+                refShort: matched.refShort || '',
+                shortSha: matched.shortSha || '',
+                fullSha: matched.fullSha || '',
+                source: matched.source || '',
+                hasDivergedPeer: Boolean(matched.hasDivergedPeer),
+                displayName: branchDisplay,
+              };
+              workingCase = this.db.updateCase(caseId, {
+                payload: {
+                  ...(workingCase.payload || {}),
+                  selectedRepoId: repo.id,
+                  selectedBranchRef: matched.ref,
+                  selectedBranch: snapshot,
+                },
+              });
+              await this._renderPlatformBranchApprovalCard(workingCase, {
+                selectedRepoId: repo.id,
+                autoSelectOverride: matched.ref,
+                showAdvancedOptions: false,
+                branchNotice: `✅ 已定位分支 \`${branchDisplay}\`${guidance ? ' 并保存补充提示' : ''}，可直接点击下方按钮开始。`,
+                syncContext,
+                toast: { type: 'success', content: `已定位分支：${branchDisplay}` },
+              });
+              break;
+            }
+            if (resolved.status === 'ambiguous') {
+              const customOptions = resolved.matches.map((b) => ({
+                value: b.ref,
+                text: formatBranchOptionLabel(b, { matchedHint: true }),
+                branch: b,
+              }));
+              await this._renderPlatformBranchApprovalCard(workingCase, {
+                selectedRepoId: repo.id,
+                customBranchOptions: customOptions,
+                autoSelectOverride: '',
+                branchInputDefault: '',
+                showAdvancedOptions: false,
+                branchNotice: `⚠️ 关键词 \`${branchInput}\` 命中 ${resolved.totalMatches} 个分支，请在上方下拉列表中选择。`,
+                syncContext,
+                toast: {
+                  type: 'warning',
+                  content: `命中 ${resolved.totalMatches} 个分支，请从下拉列表选择`,
+                },
+              });
+              break;
+            }
+            const errNotice =
+              resolved.status === 'invalid'
+                ? `⚠️ 分支名称格式不合法（${resolved.reason}），请重新输入。`
+                : `⚠️ 未找到与 \`${branchInput}\` 匹配的分支，请核对名称或从下拉列表选择。`;
+            await this._renderPlatformBranchApprovalCard(workingCase, {
+              selectedRepoId: repo.id,
+              branchInputDefault: branchInput,
+              showAdvancedOptions: true,
+              branchNotice: errNotice,
+              syncContext,
+              toast: { type: 'warning', content: '未找到匹配分支，请核对后重试' },
+            });
+            break;
+          }
+
+          await this._renderPlatformBranchApprovalCard(workingCase, {
+            showAdvancedOptions: false,
+            branchNotice: guidance ? '✅ 已保存补充分析提示（快速查代码与 IDE 深查均生效）。' : '',
+            syncContext,
+            toast: { type: 'success', content: '已保存设置' },
+          });
+          break;
+        }
+
         case CARD_ACTIONS.APPROVE_RECOMMENDED_REPO: {
           if (
             caseData.state !== CASE_STATES.PENDING_APPROVAL &&
@@ -4601,10 +5222,12 @@ export class CopilotOrchestrator {
         }
 
         case CARD_ACTIONS.HANDOFF_DEEP_QA: {
-          if (
-            caseData.state !== CASE_STATES.PENDING_APPROVAL &&
-            caseData.state !== CASE_STATES.PENDING_REPO_SELECT
-          ) {
+          const allowedHandoffStates = [
+            CASE_STATES.PENDING_APPROVAL,
+            CASE_STATES.PENDING_REPO_SELECT,
+            CASE_STATES.PENDING_REPLY_REVIEW,
+          ];
+          if (!allowedHandoffStates.includes(caseData.state)) {
             this.logger.info?.(
               `[Orchestrator] Ignored HANDOFF_DEEP_QA for case ${caseId} in state ${caseData.state}`
             );
@@ -4615,16 +5238,59 @@ export class CopilotOrchestrator {
             break;
           }
 
-          const resolved = await this._resolveApprovalRepoAndBranch(caseData, {
-            actionValue,
-            formValues,
-            syncContext,
-          });
-          if (!resolved.ok || this.db.getCase(caseId)?.state === CASE_STATES.IGNORED) {
-            break;
+          const fromReplyReview = caseData.state === CASE_STATES.PENDING_REPLY_REVIEW;
+          let workingCase = caseData;
+          let repo = null;
+          let targetBranch = null;
+          let nextNotes = String(payload.ownerNotes || '').trim();
+
+          if (fromReplyReview) {
+            const targetRepoId =
+              actionValue.repoId || caseData.repo_id || payload.selectedRepoId || '';
+            const repos = this._reloadReposSafe();
+            repo = repos.find((r) => r.id === targetRepoId) || null;
+            targetBranch = payload.selectedBranch || null;
+            if (repo && (!targetBranch || !targetBranch.ref)) {
+              const branches = await this.gitManager.listRepoBranches(repo.path).catch(() => []);
+              const checkedOut = branches.find((b) => b.isCheckedOut) || branches[0] || null;
+              targetBranch = checkedOut;
+            }
+            if (!repo || !targetBranch?.ref) {
+              const resolved = await this._resolveApprovalRepoAndBranch(caseData, {
+                actionValue,
+                formValues,
+                syncContext,
+              });
+              if (!resolved.ok || this.db.getCase(caseId)?.state === CASE_STATES.IGNORED) {
+                break;
+              }
+              workingCase = resolved.workingCase;
+              repo = resolved.repo;
+              targetBranch = resolved.targetBranch;
+              nextNotes = resolved.nextNotes;
+            } else {
+              const prelim = String(caseData.analysis?.internal_analysis || '').trim();
+              if (prelim) {
+                nextNotes = [nextNotes, `[快速排查初步线索]\n${prelim.slice(0, 1000)}`]
+                  .filter(Boolean)
+                  .join('\n\n');
+              }
+            }
+          } else {
+            const resolved = await this._resolveApprovalRepoAndBranch(caseData, {
+              actionValue,
+              formValues,
+              syncContext,
+            });
+            if (!resolved.ok || this.db.getCase(caseId)?.state === CASE_STATES.IGNORED) {
+              break;
+            }
+            workingCase = resolved.workingCase;
+            repo = resolved.repo;
+            targetBranch = resolved.targetBranch;
+            nextNotes = resolved.nextNotes;
           }
 
-          const { workingCase, repo, targetBranch, nextNotes } = resolved;
           const branchDisplay = formatBranchDisplay(targetBranch);
           const repoLabel = repo.label || repo.id;
           const selectedBranchSnapshot = {
@@ -4640,7 +5306,7 @@ export class CopilotOrchestrator {
 
           const progressCardPayload = buildProgressCard({
             title: '正在生成深度排查交接',
-            stageText: '⏳ 正在生成 Antigravity 深度排查上下文...',
+            stageText: '⏳ 正在生成本机 IDE 深度排查上下文...',
             caseId,
             sourceLabel: formatCaseSourceLabel(workingCase, this.config.ownerOpenId),
           });
@@ -4758,7 +5424,7 @@ export class CopilotOrchestrator {
 
           const { ok: handoffSaved, caseData: completedCase } = this.db.transitionCase(
             caseId,
-            [CASE_STATES.PENDING_APPROVAL, CASE_STATES.PENDING_REPO_SELECT],
+            allowedHandoffStates,
             {
               state: CASE_STATES.COMPLETED,
               repo_id: repo.id,
@@ -4795,7 +5461,7 @@ export class CopilotOrchestrator {
               : '本地文件 + 剪贴板交接（`clipboard_file`）';
           const detailLines = [
             `- **交接模式**：${modeLabel}`,
-            `- **目标平台 / 子目录**：\`${repoLabel}\`（\`${projectSubdir}\`）`,
+            `- **目标仓库 / 子目录**：\`${repoLabel}\`（\`${projectSubdir}\`）`,
             `- **目标分支**：\`${branchDisplay}${targetBranch.shortSha ? ` @ ${targetBranch.shortSha}` : ''}\``,
             `- **交接文件路径**：\`${handoffRes.filePath}\``,
             `- **剪贴板状态**：${handoffRes.copiedToClipboard ? '✅ 已复制到剪贴板' : '⚠️ 未复制到剪贴板，请直接读取上方文件'}`,
@@ -4914,8 +5580,20 @@ export class CopilotOrchestrator {
 
           const savedBranch = payload.selectedBranch;
           if (savedBranch?.ref) {
+            // Snapshot previous analysis before re-running so user can cancel and restore
+            let caseForReanalyze = caseData;
+            if (caseData.state === CASE_STATES.PENDING_REPLY_REVIEW && caseData.analysis) {
+              caseForReanalyze = this.db.updateCase(caseId, {
+                payload: {
+                  ...payload,
+                  previousAnalysis: caseData.analysis,
+                  previousRepoId: caseData.repo_id || targetRepoId,
+                  previousBranch: savedBranch,
+                },
+              });
+            }
             await this._analyzeCaseRepo(
-              caseData,
+              caseForReanalyze,
               targetRepoId,
               undefined,
               [CASE_STATES.PENDING_REPLY_REVIEW, CASE_STATES.ERROR],
@@ -5054,13 +5732,50 @@ export class CopilotOrchestrator {
           break;
         }
 
-        case CARD_ACTIONS.CONFIRM_COPY_REPLY: {
-          const { ok, caseData: current } = this.db.transitionCase(
+        case CARD_ACTIONS.FORCE_ANALYZE_WAITING: {
+          const { ok, caseData: resumed } = this.db.transitionCase(
             caseId,
-            [CASE_STATES.PENDING_REPLY_REVIEW],
-            { state: CASE_STATES.COMPLETED }
+            [CASE_STATES.WAITING_MORE],
+            {
+              state: CASE_STATES.ENRICHING,
+              payload: {
+                ...payload,
+                ownerNotes: [
+                  payload.ownerNotes,
+                  '负责人要求立即基于当前已收到的消息开始分析，请勿再返回 WAIT_MORE。',
+                ]
+                  .filter(Boolean)
+                  .join('\n'),
+              },
+            }
           );
-          if (!ok) break;
+          if (!ok) {
+            syncContext?.tryConsume(null, { type: 'info', content: '当前卡片状态已变更' });
+            break;
+          }
+          this.db.appendAudit(caseId, 'force_analyze_waiting');
+          await this._sendOrPatchCaseCard(
+            resumed,
+            buildProgressCard({
+              title: '正在立即分析',
+              stageText: '⏳ 已按你的要求基于当前消息立即分拣分析...',
+              caseId,
+              sourceLabel: formatCaseSourceLabel(resumed, this.config.ownerOpenId),
+            }),
+            { syncContext, toast: { type: 'info', content: '正在立即分析...' } }
+          );
+          await this._triageAndRoute(resumed);
+          break;
+        }
+
+        case CARD_ACTIONS.CONFIRM_COPY_REPLY: {
+          if (caseData.state !== CASE_STATES.PENDING_REPLY_REVIEW) {
+            syncContext?.tryConsume(null, {
+              type: 'info',
+              content: '当前卡片状态已变更，请查看最新卡片',
+            });
+            break;
+          }
 
           const rawFormReply =
             typeof formValues.reply_draft === 'string'
@@ -5071,58 +5786,165 @@ export class CopilotOrchestrator {
           const originalDraft = String(caseData.analysis?.external_reply_draft ?? '');
 
           let textToCopy = rawFormReply || originalDraft;
-          let detailMarkdown = '对外回复草稿已复制到 Windows 剪贴板，请直接粘贴发送给同事。';
-
           if (originalDraft.length > 900 && rawFormReply) {
             textToCopy = `${originalDraft}\n\n补充备注：${rawFormReply}`;
-            detailMarkdown = '超长原文草稿已与补充修改意见合并，并复制到 Windows 剪贴板。';
           }
 
-          await this.writeClipboard(textToCopy);
-          this.db.appendAudit(caseId, 'reply_copied', { length: textToCopy.length });
+          // Non-destructive copy: keep PENDING_REPLY_REVIEW, write clipboard with fallback to plain text on failure
+          let clipboardOk = false;
+          try {
+            await this.writeClipboard(textToCopy);
+            clipboardOk = true;
+          } catch (clipErr) {
+            this.logger.warn?.(
+              `[Orchestrator] writeClipboard failed for ${caseId}, falling back to plain text:`,
+              clipErr?.message || clipErr
+            );
+            await this._sendPlainTextToOwner(textToCopy, `copy-reply-fb-${caseId}-${Date.now()}`);
+          }
+
+          const updatedAnalysis = {
+            ...(caseData.analysis || {}),
+            external_reply_draft: textToCopy,
+          };
+          const current = this.db.updateCase(caseId, {
+            analysis_json: updatedAnalysis,
+            payload: {
+              ...payload,
+              lastCopiedReply: textToCopy,
+              copiedReplyAt: Date.now(),
+            },
+          });
+          this.db.appendAudit(caseId, 'reply_copied', {
+            length: textToCopy.length,
+            clipboardOk,
+          });
+
+          const repos = Array.isArray(this.config.repos) ? this.config.repos : [];
+          const repoObj = repos.find((r) => r.id === (current.repo_id || payload.selectedRepoId));
+          const repoLabel = repoObj?.label || current.repo_id || payload.selectedRepoId || '未知仓库';
+          const branchDisplay = payload.selectedBranch?.displayName || '';
+          const shortSha = payload.selectedBranch?.shortSha || '';
 
           await this._sendOrPatchCaseCard(
             current,
-            buildCompletedCard({
-              title: '✅ 已复制到剪贴板',
-              detailMarkdown,
-              copyableText: textToCopy,
+            buildReplyReviewCard({
+              caseId,
+              repoLabel,
+              branchLabel: branchDisplay,
+              commitSha: shortSha,
+              internalAnalysis: String(updatedAnalysis.internal_analysis || ''),
+              evidenceFiles: updatedAnalysis.evidence_files || [],
+              externalReplyDraft: textToCopy,
               sourceAppLink,
               sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
+              confidence: updatedAnalysis.confidence || '',
+              checkedMacros: Array.isArray(updatedAnalysis.checked_macros)
+                ? updatedAnalysis.checked_macros
+                : [],
+              needsMoreInfo: Boolean(updatedAnalysis.needs_more_info),
+              followupQuestions: Array.isArray(updatedAnalysis.followup_questions)
+                ? updatedAnalysis.followup_questions
+                : [],
+              copiedToClipboard: clipboardOk,
             }),
-            { syncContext }
+            {
+              syncContext,
+              toast: clipboardOk
+                ? { type: 'success', content: '已复制到剪贴板，可直接粘贴发送' }
+                : { type: 'warning', content: '剪贴板写入失败，已改为发送纯文本供复制' },
+            }
           );
-          await this._sendPlainTextToOwner(textToCopy, `copy-reply-${caseId}`);
           break;
         }
 
         case CARD_ACTIONS.COPY_FOLLOWUP: {
-          const { ok, caseData: current } = this.db.transitionCase(
-            caseId,
-            [CASE_STATES.PENDING_CLARIFY],
-            { state: CASE_STATES.COMPLETED }
-          );
-          if (!ok) break;
+          if (caseData.state !== CASE_STATES.PENDING_CLARIFY) {
+            syncContext?.tryConsume(null, {
+              type: 'info',
+              content: '当前卡片状态已变更，请查看最新卡片',
+            });
+            break;
+          }
 
           const followupText =
             (typeof formValues.followup_reply === 'string' && formValues.followup_reply.trim()) ||
             String(caseData.triage?.suggested_followup_reply ?? '');
 
-          await this.writeClipboard(followupText);
-          this.db.appendAudit(caseId, 'followup_copied', { length: followupText.length });
+          let clipboardOk = false;
+          try {
+            await this.writeClipboard(followupText);
+            clipboardOk = true;
+          } catch (clipErr) {
+            this.logger.warn?.(
+              `[Orchestrator] writeClipboard followup failed for ${caseId}, falling back to plain text:`,
+              clipErr?.message || clipErr
+            );
+            await this._sendPlainTextToOwner(
+              followupText,
+              `copy-followup-fb-${caseId}-${Date.now()}`
+            );
+          }
+
+          const updatedTriage = {
+            ...(caseData.triage || {}),
+            suggested_followup_reply: followupText,
+          };
+          const current = this.db.updateCase(caseId, {
+            triage_json: updatedTriage,
+            payload: {
+              ...payload,
+              lastCopiedFollowup: followupText,
+              copiedFollowupAt: Date.now(),
+            },
+          });
+          this.db.appendAudit(caseId, 'followup_copied', {
+            length: followupText.length,
+            clipboardOk,
+          });
 
           await this._sendOrPatchCaseCard(
             current,
-            buildCompletedCard({
-              title: '✅ 已复制到剪贴板',
-              detailMarkdown: '追问话术已复制到 Windows 剪贴板，请直接粘贴发送给同事。',
-              copyableText: followupText,
+            buildClarifyCard({
+              caseId,
+              summary: updatedTriage.summary || '',
+              missingInfo: updatedTriage.missing_info || [],
+              suggestedFollowup: followupText,
+              copiedToClipboard: clipboardOk,
               sourceAppLink,
               sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
             }),
-            { syncContext }
+            {
+              syncContext,
+              toast: clipboardOk
+                ? { type: 'success', content: '已复制追问，发给同事后引用本卡回复即可续接' }
+                : { type: 'warning', content: '剪贴板写入失败，已改为发送纯文本供复制' },
+            }
           );
-          await this._sendPlainTextToOwner(followupText, `copy-followup-${caseId}`);
+          break;
+        }
+
+        case CARD_ACTIONS.SEND_PLAIN_TEXT_REPLY: {
+          const mode = actionValue.mode === 'followup' ? 'followup' : 'reply';
+          const textToSend =
+            mode === 'followup'
+              ? String(
+                  payload.lastCopiedFollowup || caseData.triage?.suggested_followup_reply || ''
+                ).trim()
+              : String(
+                  payload.lastCopiedReply || caseData.analysis?.external_reply_draft || ''
+                ).trim();
+
+          if (!textToSend) {
+            syncContext?.tryConsume(null, { type: 'warning', content: '暂无可发送的草稿内容' });
+            break;
+          }
+          await this._sendPlainTextToOwner(textToSend, `plain-${mode}-${caseId}-${Date.now()}`);
+          this.db.appendAudit(caseId, 'plain_text_sent', { mode, length: textToSend.length });
+          syncContext?.tryConsume(null, {
+            type: 'success',
+            content: '已发送纯文本到私聊，长按即可复制',
+          });
           break;
         }
 
@@ -5240,8 +6062,7 @@ export class CopilotOrchestrator {
           const taskUrl = taskObj.url || '';
 
           const detailParts = [`**任务标题**：${taskSummary}`];
-          if (taskGuid) detailParts.push(`**任务 ID**：\`${taskGuid}\``);
-          if (taskUrl) detailParts.push(`[在飞书中查看任务](${taskUrl})`);
+          if (taskGuid) detailParts.push(`**任务编号**：\`${taskGuid}\``);
 
           const current = this.db.updateCase(caseId, {
             state: CASE_STATES.COMPLETED,
@@ -5257,15 +6078,19 @@ export class CopilotOrchestrator {
             buildCompletedCard({
               title: '✅ 飞书任务已创建',
               detailMarkdown: detailParts.join('\n'),
+              primaryActionUrl: taskUrl,
+              primaryActionText: taskUrl ? '查看飞书任务' : '',
               sourceAppLink,
               sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
-            })
+            }),
+            { allowTerminal: true, toast: { type: 'success', content: '飞书任务已创建' } }
           );
           break;
         }
 
         default:
           this.logger.warn?.(`[Orchestrator] Unknown card action: ${action}`);
+          syncContext?.tryConsume(null, { type: 'warning', content: '暂不支持该卡片操作' });
       }
     } catch (err) {
       const latest = this.db.getCase(caseId) || caseData;
@@ -5286,11 +6111,11 @@ export class CopilotOrchestrator {
         buildErrorCard({
           caseId,
           title: '操作执行失败',
-          errorMessage: err?.message || String(err),
+          errorMessage: formatUserError(err),
           sourceAppLink,
           sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
         }),
-        { syncContext }
+        { syncContext, toast: { type: 'error', content: '操作未能完成，请查看卡片说明' } }
       );
     } finally {
       this._activeCaseActions.delete(caseId);
@@ -5332,6 +6157,105 @@ export class CopilotOrchestrator {
     return this.db.getCase(caseId);
   }
 
+  async _renderCaseCardForState(caseData, { syncContext = null, toast = null } = {}) {
+    if (!caseData) return null;
+    const caseId = caseData.case_id;
+    const payload = caseData.payload || {};
+    const enriched = payload.enriched || {};
+    const sourceAppLink = caseData.source_app_link || enriched.sourceAppLink || '';
+    const sourceLabel = formatCaseSourceLabel(caseData, this.config.ownerOpenId);
+
+    switch (caseData.state) {
+      case CASE_STATES.PENDING_TARGET_PICK:
+        return await this._sendOrPatchCaseCard(
+          caseData,
+          buildTargetPickerCard({
+            caseId,
+            query: payload.lookupQuery?.targetQuery || '',
+            candidates: payload.lookupCandidates || [],
+          }),
+          { syncContext, toast }
+        );
+      case CASE_STATES.PENDING_CLARIFY:
+        return await this._sendOrPatchCaseCard(
+          caseData,
+          buildClarifyCard({
+            caseId,
+            summary: caseData.triage?.summary || payload.demand?.demand_summary || '',
+            missingInfo: caseData.triage?.missing_info || [],
+            suggestedFollowup: caseData.triage?.suggested_followup_reply || '',
+            sourceAppLink,
+            sourceLabel,
+          }),
+          { syncContext, toast }
+        );
+      case CASE_STATES.PENDING_TASK_CONFIRM:
+        return await this._sendOrPatchCaseCard(
+          caseData,
+          buildTaskPreviewCard({
+            caseId,
+            taskDraft: caseData.triage?.task_draft || {},
+            sourceAppLink,
+            sourceLabel,
+          }),
+          { syncContext, toast }
+        );
+      case CASE_STATES.WAITING_MORE:
+        return await this._sendOrPatchCaseCard(
+          caseData,
+          buildWaitingMoreCard({
+            caseId,
+            summary: caseData.triage?.summary || '',
+            sourceAppLink,
+            sourceLabel,
+          }),
+          { syncContext, toast }
+        );
+      case CASE_STATES.PENDING_REPLY_REVIEW: {
+        const repos = Array.isArray(this.config.repos) ? this.config.repos : [];
+        const repoObj = repos.find((r) => r.id === (caseData.repo_id || payload.selectedRepoId));
+        const repoLabel =
+          repoObj?.label || caseData.repo_id || payload.selectedRepoId || '未知仓库';
+        const analysis = caseData.analysis || {};
+        return await this._sendOrPatchCaseCard(
+          caseData,
+          buildReplyReviewCard({
+            caseId,
+            repoLabel,
+            branchLabel: payload.selectedBranch?.displayName || '',
+            commitSha: payload.selectedBranch?.shortSha || '',
+            internalAnalysis: String(analysis.internal_analysis || ''),
+            evidenceFiles: analysis.evidence_files || [],
+            externalReplyDraft: analysis.external_reply_draft || '',
+            sourceAppLink,
+            sourceLabel,
+            confidence: analysis.confidence || '',
+            checkedMacros: Array.isArray(analysis.checked_macros) ? analysis.checked_macros : [],
+            needsMoreInfo: Boolean(analysis.needs_more_info),
+            followupQuestions: Array.isArray(analysis.followup_questions)
+              ? analysis.followup_questions
+              : [],
+          }),
+          { syncContext, toast }
+        );
+      }
+      case CASE_STATES.ERROR:
+        return await this._sendOrPatchCaseCard(
+          caseData,
+          buildErrorCard({
+            caseId,
+            title: '处理待重试',
+            errorMessage: '已恢复该记录，点击「重试分析」即可继续。',
+            sourceAppLink,
+            sourceLabel,
+          }),
+          { syncContext, toast }
+        );
+      default:
+        return await this._renderPlatformBranchApprovalCard(caseData, { syncContext, toast });
+    }
+  }
+
   async checkAuthStatus({ alertOnFailure = true } = {}) {
     const res = await this._runUat(() => this.larkCli.authStatus());
     const data = res?.data || {};
@@ -5341,21 +6265,21 @@ export class CopilotOrchestrator {
 
     let reason = '';
     if (!res?.ok) {
-      reason = res?.error?.message || res?.stderr || 'auth status 命令执行失败';
+      reason = res?.error?.message || res?.stderr || '授权检测命令执行失败';
     } else if (!bot.available || bot.verified === false || (bot.status && bot.status !== 'ready')) {
-      reason = bot.message || '飞书 Bot 授权不可用或未验证';
+      reason = bot.message || '飞书机器人授权不可用或未验证';
     } else if (!user.available || user.verified === false || (user.status && user.status !== 'ready')) {
-      reason = user.message || '飞书 User 授权不可用或未验证';
+      reason = user.message || '个人飞书授权不可用或未验证';
     } else if (
       user.tokenStatus &&
       user.tokenStatus !== 'valid' &&
       user.tokenStatus !== 'needs_refresh'
     ) {
-      reason = `飞书 User Token 状态异常: ${user.tokenStatus}`;
+      reason = `个人飞书授权状态异常（${user.tokenStatus}）`;
     } else if (user.refreshExpiresAt) {
       const refreshMs = Date.parse(user.refreshExpiresAt);
       if (Number.isFinite(refreshMs) && refreshMs - Date.now() < REFRESH_EXPIRY_WARN_MS) {
-        reason = `飞书 User Refresh Token 即将过期（${user.refreshExpiresAt}）`;
+        reason = `个人飞书刷新令牌即将过期（${user.refreshExpiresAt}）`;
       }
     }
 
@@ -5364,7 +6288,22 @@ export class CopilotOrchestrator {
       this._lastAuthAlertAt = 0;
     } else if (alertOnFailure && Date.now() - this._lastAuthAlertAt >= AUTH_ALERT_COOLDOWN_MS) {
       this._lastAuthAlertAt = Date.now();
-      await this._sendCardToOwner(buildAuthAlertCard({ message: reason }));
+      const alertCard = ensureCardWithinSizeLimit(buildAuthAlertCard({ message: reason }));
+      const existingAlertMsgId = this.db.getKv?.(AUTH_ALERT_CARD_KV_KEY) || '';
+      let patchedExisting = false;
+      if (existingAlertMsgId) {
+        const patchRes = await this.larkCli.patchInteractiveCard({
+          messageId: existingAlertMsgId,
+          card: alertCard,
+        });
+        patchedExisting = Boolean(patchRes?.ok);
+      }
+      if (!patchedExisting) {
+        const sent = await this._sendCardToOwner(alertCard);
+        if (sent?.messageId) {
+          this.db.setKv?.(AUTH_ALERT_CARD_KV_KEY, sent.messageId);
+        }
+      }
     }
 
     return { ok, reason, user, bot, raw: res };

@@ -3,9 +3,7 @@ import { spawn } from 'node:child_process';
 const CLIPBOARD_PS_COMMAND =
   '[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); $t = [Console]::In.ReadToEnd(); Set-Clipboard -Value $t';
 
-export async function writeClipboardWindows(text, { spawnFn = spawn, timeoutMs = 10000 } = {}) {
-  const payload = String(text ?? '');
-
+function writeClipboardOnce(payload, { spawnFn = spawn, timeoutMs = 10000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawnFn(
       'powershell.exe',
@@ -89,4 +87,28 @@ export async function writeClipboardWindows(text, { spawnFn = spawn, timeoutMs =
       finishErr(err);
     }
   });
+}
+
+export async function writeClipboardWindows(
+  text,
+  { spawnFn = spawn, timeoutMs = 10000, retries = 2, retryDelayMs = 80 } = {}
+) {
+  const payload = String(text ?? '');
+  const maxAttempts = 1 + Math.max(0, Number(retries) || 0);
+  let lastErr = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      await writeClipboardOnce(payload, { spawnFn, timeoutMs });
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt + 1 < maxAttempts) {
+        const waitMs = Math.max(10, Number(retryDelayMs) || 80) * (attempt + 1);
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+    }
+  }
+
+  throw lastErr;
 }

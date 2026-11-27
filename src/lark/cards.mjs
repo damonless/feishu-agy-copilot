@@ -7,6 +7,10 @@ const MAX_CARD_SCHEMA_BYTES = 30720;
 
 const ACTION_PICK_LOOKUP_TARGET = CARD_ACTIONS.PICK_LOOKUP_TARGET || 'pick_lookup_target';
 const ACTION_SELECT_BRANCH = CARD_ACTIONS.SELECT_BRANCH || 'select_branch';
+const ACTION_TOGGLE_APPROVAL_ADVANCED =
+  CARD_ACTIONS.TOGGLE_APPROVAL_ADVANCED || 'toggle_approval_advanced';
+const ACTION_APPLY_APPROVAL_OPTIONS =
+  CARD_ACTIONS.APPLY_APPROVAL_OPTIONS || 'apply_approval_options';
 const ACTION_APPROVE_RECOMMENDED_REPO =
   CARD_ACTIONS.APPROVE_RECOMMENDED_REPO || 'approve_recommended_repo';
 const ACTION_HANDOFF_DEEP_QA = CARD_ACTIONS.HANDOFF_DEEP_QA || 'handoff_deep_qa';
@@ -14,11 +18,34 @@ const ACTION_LOAD_MORE_HISTORY = CARD_ACTIONS.LOAD_MORE_HISTORY || 'load_more_hi
 const ACTION_CONVERT_TO_TASK = CARD_ACTIONS.CONVERT_TO_TASK || 'convert_to_task';
 const ACTION_CONVERT_TO_CODE_QA = CARD_ACTIONS.CONVERT_TO_CODE_QA || 'convert_to_code_qa';
 const ACTION_RECHECK_AUTH = CARD_ACTIONS.RECHECK_AUTH || 'recheck_auth';
+const ACTION_SEND_PLAIN_TEXT_REPLY =
+  CARD_ACTIONS.SEND_PLAIN_TEXT_REPLY || 'send_plain_text_reply';
+const ACTION_CANCEL_RERUN = CARD_ACTIONS.CANCEL_RERUN || 'cancel_rerun';
+const ACTION_UNDO_IGNORE = CARD_ACTIONS.UNDO_IGNORE || 'undo_ignore';
+const ACTION_SUBMIT_QUICK_TASK = CARD_ACTIONS.SUBMIT_QUICK_TASK || 'submit_quick_task';
+const ACTION_FORCE_ANALYZE_WAITING =
+  CARD_ACTIONS.FORCE_ANALYZE_WAITING || 'force_analyze_waiting';
+const ACTION_CONFIRM_NEW_CHAT = CARD_ACTIONS.CONFIRM_NEW_CHAT || 'confirm_new_chat';
+const ACTION_CANCEL_NEW_CHAT = CARD_ACTIONS.CANCEL_NEW_CHAT || 'cancel_new_chat';
 const ACTION_QUICK_PICK_RECENT_CONTACT =
   CARD_ACTIONS.QUICK_PICK_RECENT_CONTACT || 'quick_pick_recent_contact';
 const ACTION_SUBMIT_QUICK_LOOKUP = CARD_ACTIONS.SUBMIT_QUICK_LOOKUP || 'submit_quick_lookup';
 const ACTION_SUBMIT_QUICK_CODE_QA = CARD_ACTIONS.SUBMIT_QUICK_CODE_QA || 'submit_quick_code_qa';
 const ACTION_SUBMIT_QUICK_HANDOFF = CARD_ACTIONS.SUBMIT_QUICK_HANDOFF || 'submit_quick_handoff';
+
+function normalizeIsoDateOnly(rawVal) {
+  const str = String(rawVal ?? '').trim();
+  if (!str) return '';
+  const m = str.match(/^(\d{4}-\d{2}-\d{2})(?:$|[T\s])/);
+  return m ? m[1] : '';
+}
+
+function quoteReplyHintElement(text = '💬 直接「引用回复」本卡片即可补充说明或继续追问') {
+  return {
+    tag: 'markdown',
+    content: `<font color='grey'>${text}</font>`,
+  };
+}
 
 function baseCard({ title, subtitle, template = 'blue', tagText, elements = [] }) {
   const header = {
@@ -137,57 +164,83 @@ export function buildProgressCard({
   caseId,
   sourceLabel = '',
   showCancelButton = true,
+  canCancelRerun = false,
 } = {}) {
-  const cleanSource = typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
+  const cleanSource =
+    typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
   const bodyText = stageText || '正在处理中，请稍候...';
   const elements = [
     {
       tag: 'markdown',
-      content: cleanSource ? `**来源**：${cleanSource}\n${bodyText}` : bodyText,
+      content: bodyText,
     },
   ];
-  if (caseId && showCancelButton) {
-    const footerRow = buttonRow([
-      callbackButton({
-        text: '忽略 / 取消',
-        type: 'danger',
-        value: { action: CARD_ACTIONS.IGNORE, caseId },
-      }),
-    ]);
+  if (caseId && (showCancelButton || canCancelRerun)) {
+    const buttons = [];
+    if (canCancelRerun) {
+      buttons.push(
+        callbackButton({
+          text: '取消重跑（恢复上版）',
+          type: 'default',
+          value: { action: ACTION_CANCEL_RERUN, caseId },
+        })
+      );
+    }
+    if (showCancelButton) {
+      buttons.push(
+        callbackButton({
+          text: '取消本次处理',
+          type: 'default',
+          value: { action: CARD_ACTIONS.IGNORE, caseId },
+        })
+      );
+    }
+    const footerRow = buttonRow(buttons);
     if (footerRow) elements.push(footerRow);
   }
-  const subtitle =
-    [cleanSource, caseId ? `Case: ${caseId}` : ''].filter(Boolean).join(' · ') || undefined;
   return baseCard({
     title: title || '正在处理',
-    subtitle,
+    subtitle: cleanSource || undefined,
     template: 'blue',
     tagText: '处理中',
     elements,
   });
 }
 
-export function buildTargetPickerCard({ caseId, query, candidates = [] } = {}) {
+export function buildTargetPickerCard({ caseId, query, candidates = [], notice = '' } = {}) {
   const list = Array.isArray(candidates) ? candidates.slice(0, 8) : [];
-  const elements = [
+  const elements = [];
+  const cleanNotice = typeof notice === 'string' ? notice.trim() : String(notice ?? '').trim();
+  if (cleanNotice) {
+    elements.push({
+      tag: 'markdown',
+      content: cleanNotice,
+    });
+  }
+  elements.push(
     {
       tag: 'markdown',
-      content: `**搜索关键词**：\`${query || ''}\`\n找到 ${list.length} 个匹配对象，请选择要抓取近期聊天记录的目标：`,
+      content: `**搜索关键词**：\`${query || ''}\`\n找到 ${list.length} 个匹配对象，请选择要查看近期消息的目标：`,
     },
-    { tag: 'hr' },
-  ];
+    { tag: 'hr' }
+  );
 
+  let hasPrimary = false;
   list.forEach((c, idx) => {
     const kindPrefix = c.kind === 'group' ? '[群] ' : '';
     const deptSuffix = c.department ? ` · ${c.department}` : '';
-    const labelText = `${kindPrefix}${c.label || c.chatId || c.userId || `候选 ${idx + 1}`}${deptSuffix}`.slice(
+    const noP2pSuffix = c.kind !== 'group' && !c.chatId ? ' (无私聊记录)' : '';
+    const labelText = `${kindPrefix}${c.label || c.chatId || c.userId || `候选 ${idx + 1}`}${deptSuffix}${noP2pSuffix}`.slice(
       0,
       60
     );
+    const selectable = c.kind === 'group' || Boolean(c.chatId);
+    const isPrimary = !hasPrimary && selectable;
+    if (isPrimary) hasPrimary = true;
     elements.push(
       callbackButton({
         text: labelText,
-        type: idx === 0 ? 'primary_filled' : 'default',
+        type: isPrimary ? 'primary_filled' : 'default',
         width: 'fill',
         value: {
           action: ACTION_PICK_LOOKUP_TARGET,
@@ -205,7 +258,7 @@ export function buildTargetPickerCard({ caseId, query, candidates = [] } = {}) {
   const footerRow = buttonRow([
     callbackButton({
       text: '忽略',
-      type: 'danger',
+      type: 'default',
       value: { action: CARD_ACTIONS.IGNORE, caseId },
     }),
   ]);
@@ -213,7 +266,6 @@ export function buildTargetPickerCard({ caseId, query, candidates = [] } = {}) {
 
   return baseCard({
     title: '请选择查找对象',
-    subtitle: caseId ? `Case: ${caseId}` : undefined,
     template: 'blue',
     tagText: '选对象',
     elements,
@@ -240,12 +292,18 @@ export function buildDemandApprovalCard({
   selectedBranchRef = '',
   branchNotice = '',
   branchInputDefault = '',
+  ownerNotes = '',
+  showAdvancedOptions = false,
   sourceAppLink = '',
   canLoadMore = false,
 } = {}) {
   const activeRepo = selectedRepo !== undefined ? selectedRepo : recommendedRepo;
   const cleanSource =
     typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
+  const cleanOwnerNotes =
+    typeof ownerNotes === 'string' ? ownerNotes.trim() : String(ownerNotes ?? '').trim();
+  const cleanBranchInputDefault = String(branchInputDefault || '').trim().slice(0, 200);
+  const advancedVisible = Boolean(showAdvancedOptions || cleanBranchInputDefault);
 
   const elements = [];
 
@@ -262,11 +320,6 @@ export function buildDemandApprovalCard({
     elements.push({
       tag: 'markdown',
       content: metaParts.join('\n'),
-    });
-  } else if (cleanSource) {
-    elements.push({
-      tag: 'markdown',
-      content: `**来源**：${cleanSource}`,
     });
   }
 
@@ -299,47 +352,47 @@ export function buildDemandApprovalCard({
     const recLabel = recommendedRepo.label || recommendedRepo.id;
     const altText =
       Array.isArray(alternativeRepos) && alternativeRepos.length > 0
-        ? `\n备选平台：${alternativeRepos.map((r) => `\`${r.label || r.id}\``).join('、')}`
+        ? `\n备选仓库：${alternativeRepos.map((r) => `\`${r.label || r.id}\``).join('、')}`
         : '';
     const reasonText = recommendationReason ? `\n> ${recommendationReason}` : '';
     const selectedText =
       activeRepo && activeRepo.id !== recommendedRepo.id
-        ? `\n**当前选中平台**：\`${activeRepo.label || activeRepo.id}\``
+        ? `\n**当前选中仓库**：\`${activeRepo.label || activeRepo.id}\``
         : '';
     elements.push({
       tag: 'markdown',
-      content: `**推荐目标平台**：\`${recLabel}\`${reasonText}${altText}${selectedText}`,
+      content: `**推荐仓库**：\`${recLabel}\`${reasonText}${altText}${selectedText}`,
     });
   } else if (activeRepo) {
     elements.push({
       tag: 'markdown',
-      content: `**当前选中平台**：\`${activeRepo.label || activeRepo.id}\``,
+      content: `**当前选中仓库**：\`${activeRepo.label || activeRepo.id}\``,
     });
   } else {
     elements.push({
       tag: 'markdown',
-      content: '**目标平台**：暂未自动匹配到唯一推荐，请先在下方点击选择目标平台。',
+      content: '**目标仓库**：暂未自动匹配到唯一推荐，请先在下方点击选择目标仓库。',
     });
   }
 
   elements.push({ tag: 'hr' });
 
-  const platformList =
+  const repoList =
     Array.isArray(allRepos) && allRepos.length > 0
       ? allRepos
       : activeRepo
         ? [activeRepo]
         : [];
-  if (platformList.length > 0) {
-    const platformButtons = platformList.map((r) =>
+  if (repoList.length > 0) {
+    const repoButtons = repoList.map((r) =>
       callbackButton({
         text: `${r.label || r.id}${recommendedRepo?.id === r.id ? ' [推荐]' : ''}`,
         type: activeRepo?.id === r.id ? 'primary_filled' : 'default',
         value: { action: CARD_ACTIONS.SELECT_REPO, caseId, repoId: r.id },
       })
     );
-    const platformRow = buttonRow(platformButtons);
-    if (platformRow) elements.push(platformRow);
+    const repoRow = buttonRow(repoButtons);
+    if (repoRow) elements.push(repoRow);
   }
 
   if (branchNotice) {
@@ -351,8 +404,9 @@ export function buildDemandApprovalCard({
 
   if (activeRepo) {
     const activeLabel = activeRepo.label || activeRepo.id;
+    const supportsBranches = activeRepo.kind !== 'knowledge_base';
 
-    if (Array.isArray(branchOptions) && branchOptions.length > 0) {
+    if (supportsBranches && Array.isArray(branchOptions) && branchOptions.length > 0) {
       const opts = [];
       const seenValues = new Set();
       for (const o of branchOptions) {
@@ -372,7 +426,7 @@ export function buildDemandApprovalCard({
           tag: 'select_static',
           name: 'branch_select',
           width: 'fill',
-          placeholder: { tag: 'plain_text', content: '选择工作区/常用分支（其他分支请在下方输入搜索）' },
+          placeholder: { tag: 'plain_text', content: '选择目标分支（已默认预选，可按需展开搜索其他分支）' },
           options: opts,
           behaviors: [
             {
@@ -396,72 +450,116 @@ export function buildDemandApprovalCard({
       }
     }
 
-    const formElements = [
-      {
-        tag: 'input',
-        name: 'branch_input',
-        required: false,
-        input_type: 'text',
-        width: 'fill',
-        max_length: 200,
-        label: { tag: 'plain_text', content: '搜索或指定其他分支（可选，优先于下拉）' },
-        placeholder: {
-          tag: 'plain_text',
-          content: '输入分支名或关键词，如 Dev_zy、天科纳能、V156（留空用上方下拉）',
-        },
-        default_value: String(branchInputDefault || '').slice(0, 200),
-      },
-      {
-        tag: 'input',
-        name: 'extra_guidance',
-        required: false,
-        input_type: 'multiline_text',
-        rows: 2,
-        width: 'fill',
-        max_length: INPUT_MAX_LENGTH,
-        label: { tag: 'plain_text', content: '补充分析提示（可选）' },
-        placeholder: {
-          tag: 'plain_text',
-          content: '可补充排查重点、机型差异或忽略项（留空直接开始分析）',
-        },
-        default_value: '',
-      },
-      {
-        tag: 'button',
-        name: ACTION_APPROVE_RECOMMENDED_REPO,
-        text: { tag: 'plain_text', content: `⚡ 快速查代码（~1-3分钟）：${activeLabel}` },
-        type: 'primary_filled',
-        width: 'fill',
-        form_action_type: 'submit',
-      },
-    ];
+    if (cleanOwnerNotes) {
+      elements.push({
+        tag: 'markdown',
+        content: `**已补充分析提示**：${cleanOwnerNotes.slice(0, 200)}`,
+      });
+    }
 
-    elements.push({
-      tag: 'form',
-      name: 'form_demand_approval',
-      elements: formElements,
-    });
+    if (advancedVisible) {
+      const formElements = [];
+      if (supportsBranches) {
+        formElements.push({
+          tag: 'input',
+          name: 'branch_input',
+          required: false,
+          input_type: 'text',
+          width: 'fill',
+          max_length: 200,
+          label: { tag: 'plain_text', content: '搜索或指定其他分支（可选）' },
+          placeholder: {
+            tag: 'plain_text',
+            content: '输入分支名或客户关键词，如 Dev_zy、天科纳能（留空保持当前分支）',
+          },
+          default_value: cleanBranchInputDefault,
+        });
+      }
+      formElements.push(
+        {
+          tag: 'input',
+          name: 'extra_guidance',
+          required: false,
+          input_type: 'multiline_text',
+          rows: 2,
+          width: 'fill',
+          max_length: INPUT_MAX_LENGTH,
+          label: { tag: 'plain_text', content: '补充分析提示（可选，对快速排查与 IDE 深查均生效）' },
+          placeholder: {
+            tag: 'plain_text',
+            content: '可补充排查重点、机型差异或忽略项',
+          },
+          default_value: cleanOwnerNotes.slice(0, INPUT_PREFILL_LIMIT),
+        },
+        {
+          tag: 'button',
+          name: ACTION_APPLY_APPROVAL_OPTIONS,
+          text: { tag: 'plain_text', content: '保存分支与补充说明' },
+          type: 'default',
+          width: 'fill',
+          form_action_type: 'submit',
+        }
+      );
 
+      elements.push({
+        tag: 'form',
+        name: 'form_demand_approval',
+        elements: formElements,
+      });
+    }
+
+    const qaActionLabel =
+      activeRepo.kind === 'knowledge_base'
+        ? `⚡ 开始检索知识库：${activeLabel}`
+        : `⚡ 快速查代码（~1-3分钟）：${activeLabel}`;
     elements.push(
       callbackButton({
-        text: `🚀 转交 Antigravity 深度排查：${activeLabel}`,
-        type: 'default',
+        text: qaActionLabel,
+        type: 'primary_filled',
         width: 'fill',
         value: {
-          action: ACTION_HANDOFF_DEEP_QA,
+          action: ACTION_APPROVE_RECOMMENDED_REPO,
           caseId,
           repoId: activeRepo.id,
         },
       })
     );
+
+    if (activeRepo.kind !== 'knowledge_base') {
+      elements.push(
+        callbackButton({
+          text: `🚀 转本机 IDE 深度排查：${activeLabel}`,
+          type: 'default',
+          width: 'fill',
+          value: {
+            action: ACTION_HANDOFF_DEEP_QA,
+            caseId,
+            repoId: activeRepo.id,
+          },
+        })
+      );
+    }
   } else {
     elements.push({
       tag: 'markdown',
-      content: '请先点击上方目标平台按钮，再选择或输入目标分支。',
+      content: '请先点击上方目标仓库按钮，再开始排查。',
     });
   }
 
   const actionButtons = [];
+  if (activeRepo) {
+    actionButtons.push(
+      callbackButton({
+        text: advancedVisible ? '收起高级选项' : '🔎 搜索分支 / 补充说明',
+        type: 'default',
+        value: {
+          action: ACTION_TOGGLE_APPROVAL_ADVANCED,
+          caseId,
+          expanded: !advancedVisible,
+        },
+      })
+    );
+  }
   if (canLoadMore) {
     actionButtons.push(
       callbackButton({
@@ -484,20 +582,18 @@ export function buildDemandApprovalCard({
   actionButtons.push(
     callbackButton({
       text: '忽略',
-      type: 'danger',
+      type: 'default',
       value: { action: CARD_ACTIONS.IGNORE, caseId },
     })
   );
 
   const row = buttonRow(actionButtons);
   if (row) elements.push(row);
-
-  const subtitle =
-    [cleanSource, caseId ? `Case: ${caseId}` : ''].filter(Boolean).join(' · ') || undefined;
+  elements.push(quoteReplyHintElement());
 
   return baseCard({
-    title: targetLabel ? '聊天诉求已提取 · 请确认平台与分支' : '请确认目标平台与分支',
-    subtitle,
+    title: targetLabel ? '聊天诉求已提取 · 请确认仓库与分支' : '请确认目标仓库与分支',
+    subtitle: cleanSource || undefined,
     template: 'blue',
     tagText: '待确认',
     elements,
@@ -509,8 +605,12 @@ export function buildClarifyCard({
   summary,
   missingInfo = [],
   suggestedFollowup = '',
+  copiedToClipboard = false,
   sourceAppLink,
+  sourceLabel = '',
 } = {}) {
+  const cleanSource =
+    typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
   const missingBullets =
     Array.isArray(missingInfo) && missingInfo.length > 0
       ? missingInfo.map((item) => `- ${item}`).join('\n')
@@ -527,35 +627,36 @@ export function buildClarifyCard({
     },
   ];
 
-  if (suggestedFollowup) {
+  if (copiedToClipboard) {
     elements.push({
       tag: 'markdown',
-      content: `**建议追问话术**\n> ${String(suggestedFollowup).replace(/\n/g, '\n> ')}`,
+      content:
+        '✅ **追问话术已复制到剪贴板**，发给同事后直接「引用回复」本卡片即可自动继续分析。',
     });
   }
 
   elements.push({ tag: 'hr' });
 
+  const { aboveElements, inputElement: followupInput } = buildMultilineInputWithOverflow({
+    name: 'followup_reply',
+    label: '建议追问话术（可直接编辑后复制）',
+    draft: suggestedFollowup || '方便补充一下具体机型、固件版本和报错现场信息吗？',
+    overflowHeading: '建议追问话术',
+    placeholder: '编辑要发给同事的追问话术',
+    rows: 4,
+    required: false,
+  });
+  elements.push(...aboveElements);
+
   elements.push({
     tag: 'form',
-    name: 'form_clarify_rerun',
+    name: 'form_clarify_copy',
     elements: [
-      {
-        tag: 'input',
-        name: 'extra_context',
-        required: true,
-        input_type: 'multiline_text',
-        rows: 4,
-        width: 'fill',
-        max_length: INPUT_MAX_LENGTH,
-        label: { tag: 'plain_text', content: '补充上下文后重新分析' },
-        placeholder: { tag: 'plain_text', content: '输入同事回复或额外型号/日志上下文' },
-        default_value: '',
-      },
+      followupInput,
       {
         tag: 'button',
-        name: CARD_ACTIONS.RERUN_WITH_CONTEXT,
-        text: { tag: 'plain_text', content: '带上下文重跑' },
+        name: CARD_ACTIONS.COPY_FOLLOWUP,
+        text: { tag: 'plain_text', content: '📋 复制追问话术' },
         type: 'primary_filled',
         width: 'fill',
         form_action_type: 'submit',
@@ -563,40 +664,38 @@ export function buildClarifyCard({
     ],
   });
 
-  const actionButtons = [];
-  if (suggestedFollowup) {
-    actionButtons.push(
-      callbackButton({
-        text: '生成可复制追问',
-        type: 'default',
-        value: { action: CARD_ACTIONS.COPY_FOLLOWUP, caseId },
-      })
-    );
-  }
-  actionButtons.push(
+  const actionButtons = [
     callbackButton({
-      text: '直接代码排查',
+      text: '📱 发纯文本',
+      type: 'default',
+      value: { action: ACTION_SEND_PLAIN_TEXT_REPLY, caseId, mode: 'followup' },
+    }),
+    callbackButton({
+      text: '直接查代码',
       type: 'default',
       value: { action: ACTION_CONVERT_TO_CODE_QA, caseId },
-    })
-  );
+    }),
+  ];
   if (sourceAppLink) {
     actionButtons.push(openUrlButton({ text: '打开原会话', url: sourceAppLink }));
   }
   actionButtons.push(
     callbackButton({
       text: '忽略',
-      type: 'danger',
+      type: 'default',
       value: { action: CARD_ACTIONS.IGNORE, caseId },
     })
   );
 
   const row = buttonRow(actionButtons);
   if (row) elements.push(row);
+  elements.push(
+    quoteReplyHintElement('💬 同事回复后，直接「引用回复」本卡片（可附文字/截图/文件）即可自动续跑')
+  );
 
   return baseCard({
     title: '需要补充信息',
-    subtitle: caseId ? `Case: ${caseId}` : undefined,
+    subtitle: cleanSource || undefined,
     template: 'orange',
     tagText: '待澄清',
     elements,
@@ -693,15 +792,20 @@ export function buildReplyReviewCard({
   evidenceFiles = [],
   externalReplyDraft = '',
   sourceAppLink,
+  sourceLabel = '',
   confidence = '',
   checkedMacros = [],
   needsMoreInfo = false,
   followupQuestions = [],
+  copiedToClipboard = false,
+  showHandoffButton = true,
 } = {}) {
+  const cleanSource =
+    typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
   const headerMeta = branchLabel
-    ? `**目标平台**：\`${repoLabel || '未知平台'}\`  |  **分支快照**：\`${branchLabel}${commitSha ? ` @ ${String(commitSha).slice(0, 7)}` : ''}\`${confidence ? `  |  **置信度**：\`${confidence}\`` : ''}`
+    ? `**目标仓库**：\`${repoLabel || '未知仓库'}\`  |  **分支**：\`${branchLabel}${commitSha ? ` @ ${String(commitSha).slice(0, 7)}` : ''}\`${confidence ? `  |  **把握度**：\`${confidence}\`` : ''}`
     : confidence
-      ? `**目标仓库**：\`${repoLabel || '未知仓库'}\`  |  **置信度**：\`${confidence}\``
+      ? `**目标仓库**：\`${repoLabel || '未知仓库'}\`  |  **把握度**：\`${confidence}\``
       : `**目标仓库**：\`${repoLabel || '未知仓库'}\``;
 
   const elements = [
@@ -715,13 +819,6 @@ export function buildReplyReviewCard({
     },
   ];
 
-  if (Array.isArray(checkedMacros) && checkedMacros.length > 0) {
-    elements.push({
-      tag: 'markdown',
-      content: `**已核对宏/配置开关**\n${checkedMacros.map((m) => `- \`${m}\``).join('\n')}`,
-    });
-  }
-
   if (needsMoreInfo || (Array.isArray(followupQuestions) && followupQuestions.length > 0)) {
     const questionsText =
       Array.isArray(followupQuestions) && followupQuestions.length > 0
@@ -733,22 +830,43 @@ export function buildReplyReviewCard({
     });
   }
 
-  if (Array.isArray(evidenceFiles) && evidenceFiles.length > 0) {
+  const macroList = Array.isArray(checkedMacros) ? checkedMacros.filter(Boolean) : [];
+  const fileList = Array.isArray(evidenceFiles) ? evidenceFiles.filter(Boolean) : [];
+  if (fileList.length > 0 || macroList.length > 0) {
+    const panelElements = [];
+    if (fileList.length > 0) {
+      panelElements.push({
+        tag: 'markdown',
+        content: `**参考位置（${fileList.length}）**\n${fileList.map((file) => `- \`${file}\``).join('\n')}`,
+      });
+    }
+    if (macroList.length > 0) {
+      panelElements.push({
+        tag: 'markdown',
+        content: `**已核对宏/配置开关（${macroList.length}）**\n${macroList.map((m) => `- \`${m}\``).join('\n')}`,
+      });
+    }
+    const titleParts = [];
+    if (fileList.length > 0) titleParts.push(`源码依据 ${fileList.length}`);
+    if (macroList.length > 0) titleParts.push(`宏开关 ${macroList.length}`);
     elements.push({
       tag: 'collapsible_panel',
       expanded: false,
       header: {
         title: {
           tag: 'plain_text',
-          content: `参考源码位置（${evidenceFiles.length}）`,
+          content: `查看排查依据（${titleParts.join(' · ')}）`,
         },
       },
-      elements: [
-        {
-          tag: 'markdown',
-          content: evidenceFiles.map((file) => `- \`${file}\``).join('\n'),
-        },
-      ],
+      elements: panelElements,
+    });
+  }
+
+  if (copiedToClipboard) {
+    elements.push({
+      tag: 'markdown',
+      content:
+        '✅ **已复制到剪贴板**（可直接粘贴发送，也可继续修改草稿、点「发纯文本」或直接引用本卡追问）',
     });
   }
 
@@ -773,7 +891,7 @@ export function buildReplyReviewCard({
       {
         tag: 'button',
         name: CARD_ACTIONS.CONFIRM_COPY_REPLY,
-        text: { tag: 'plain_text', content: '确认并生成可复制回复' },
+        text: { tag: 'plain_text', content: '📋 复制回复到剪贴板' },
         type: 'primary_filled',
         width: 'fill',
         form_action_type: 'submit',
@@ -781,52 +899,87 @@ export function buildReplyReviewCard({
     ],
   });
 
-  const actionButtons = [
+  const actionButtons = [];
+  if (showHandoffButton) {
+    actionButtons.push(
+      callbackButton({
+        text: '🚀 转本机 IDE 深查',
+        type: 'default',
+        value: { action: ACTION_HANDOFF_DEEP_QA, caseId },
+      })
+    );
+  }
+  actionButtons.push(
+    callbackButton({
+      text: '📱 发纯文本',
+      type: 'default',
+      value: { action: ACTION_SEND_PLAIN_TEXT_REPLY, caseId, mode: 'reply' },
+    }),
     callbackButton({
       text: '重新分析',
       type: 'default',
       value: { action: CARD_ACTIONS.REANALYZE, caseId },
     }),
     callbackButton({
-      text: '切换平台/分支',
+      text: '切换仓库/分支',
       type: 'default',
       value: { action: CARD_ACTIONS.SWITCH_REPO, caseId },
-    }),
-  ];
+    })
+  );
   if (sourceAppLink) {
     actionButtons.push(openUrlButton({ text: '打开原会话', url: sourceAppLink }));
   }
   actionButtons.push(
     callbackButton({
       text: '忽略',
-      type: 'danger',
+      type: 'default',
       value: { action: CARD_ACTIONS.IGNORE, caseId },
     })
   );
 
   const row = buttonRow(actionButtons);
   if (row) elements.push(row);
+  elements.push(quoteReplyHintElement());
 
   return baseCard({
-    title: '代码分析完成 · 请确认回复',
-    subtitle: caseId ? `Case: ${caseId}` : undefined,
+    title: '分析完成 · 请确认回复',
+    subtitle: cleanSource || undefined,
     template: 'green',
-    tagText: '待确认',
+    tagText: copiedToClipboard ? '已复制' : '待确认',
     elements,
   });
 }
 
-export function buildTaskPreviewCard({ caseId, taskDraft = {}, sourceAppLink } = {}) {
-  const elements = [
-    {
+export function buildTaskPreviewCard({
+  caseId = '',
+  taskDraft = {},
+  sourceAppLink = '',
+  sourceLabel = '',
+  isQuickPanel = false,
+  notice = '',
+} = {}) {
+  const quickMode = Boolean(isQuickPanel || !caseId);
+  const cleanSource =
+    typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
+  const cleanNotice = typeof notice === 'string' ? notice.trim() : String(notice ?? '').trim();
+
+  const elements = [];
+  if (cleanNotice) {
+    elements.push({
       tag: 'markdown',
-      content: '**识别为待办任务，确认参数后将创建飞书任务**',
-    },
-  ];
+      content: cleanNotice,
+    });
+  }
+  elements.push({
+    tag: 'markdown',
+    content: quickMode
+      ? '填写任务标题、详情或截止日期后提交，将为你创建一条个人飞书任务。'
+      : '**已提取待办参数，确认或微调后即可创建飞书任务**',
+  });
 
   const { aboveElements, inputElement: descInput } = buildMultilineInputWithOverflow({
     name: 'description',
-    label: '任务描述',
+    label: '任务描述（可选）',
     draft: taskDraft?.description || '',
     overflowHeading: '任务描述正文',
     placeholder: '补充或修改任务详情',
@@ -840,7 +993,7 @@ export function buildTaskPreviewCard({ caseId, taskDraft = {}, sourceAppLink } =
     rawSummary.length > INPUT_PREFILL_LIMIT
       ? rawSummary.slice(0, INPUT_PREFILL_LIMIT)
       : rawSummary;
-  const dueDefault = String(taskDraft?.due_iso ?? taskDraft?.due ?? '').trim();
+  const dueDefault = normalizeIsoDateOnly(taskDraft?.due_iso ?? taskDraft?.due ?? '');
 
   const dueDatePicker = {
     tag: 'date_picker',
@@ -849,13 +1002,13 @@ export function buildTaskPreviewCard({ caseId, taskDraft = {}, sourceAppLink } =
     width: 'fill',
     placeholder: { tag: 'plain_text', content: '选择截止日期（可选）' },
   };
-  if (/^\d{4}-\d{2}-\d{2}$/.test(dueDefault)) {
+  if (dueDefault) {
     dueDatePicker.initial_date = dueDefault;
   }
 
   elements.push({
     tag: 'form',
-    name: 'form_task_preview',
+    name: quickMode ? 'form_quick_task' : 'form_task_preview',
     elements: [
       {
         tag: 'input',
@@ -865,15 +1018,15 @@ export function buildTaskPreviewCard({ caseId, taskDraft = {}, sourceAppLink } =
         width: 'fill',
         max_length: INPUT_MAX_LENGTH,
         label: { tag: 'plain_text', content: '任务标题' },
-        placeholder: { tag: 'plain_text', content: '请输入任务标题' },
+        placeholder: { tag: 'plain_text', content: '请输入任务标题，如：周五前给客户回传升级包' },
         default_value: summaryDefault,
       },
       descInput,
       dueDatePicker,
       {
         tag: 'button',
-        name: CARD_ACTIONS.CONFIRM_CREATE_TASK,
-        text: { tag: 'plain_text', content: '确认创建任务' },
+        name: quickMode ? ACTION_SUBMIT_QUICK_TASK : CARD_ACTIONS.CONFIRM_CREATE_TASK,
+        text: { tag: 'plain_text', content: quickMode ? '✅ 创建飞书任务' : '确认创建任务' },
         type: 'primary_filled',
         width: 'fill',
         form_action_type: 'submit',
@@ -881,31 +1034,34 @@ export function buildTaskPreviewCard({ caseId, taskDraft = {}, sourceAppLink } =
     ],
   });
 
-  const actionButtons = [
-    callbackButton({
-      text: '改为代码排查',
-      type: 'default',
-      value: { action: ACTION_CONVERT_TO_CODE_QA, caseId },
-    }),
-  ];
-  if (sourceAppLink) {
-    actionButtons.push(openUrlButton({ text: '打开原会话', url: sourceAppLink }));
+  if (!quickMode) {
+    const actionButtons = [
+      callbackButton({
+        text: '改为查代码',
+        type: 'default',
+        value: { action: ACTION_CONVERT_TO_CODE_QA, caseId },
+      }),
+    ];
+    if (sourceAppLink) {
+      actionButtons.push(openUrlButton({ text: '打开原会话', url: sourceAppLink }));
+    }
+    actionButtons.push(
+      callbackButton({
+        text: '忽略',
+        type: 'default',
+        value: { action: CARD_ACTIONS.IGNORE, caseId },
+      })
+    );
+    const row = buttonRow(actionButtons);
+    if (row) elements.push(row);
+    elements.push(quoteReplyHintElement('💬 直接「引用回复」本卡片即可向任务描述追加补充说明'));
   }
-  actionButtons.push(
-    callbackButton({
-      text: '忽略',
-      type: 'danger',
-      value: { action: CARD_ACTIONS.IGNORE, caseId },
-    })
-  );
-  const row = buttonRow(actionButtons);
-  if (row) elements.push(row);
 
   return baseCard({
-    title: '待办任务预览',
-    subtitle: caseId ? `Case: ${caseId}` : undefined,
+    title: quickMode ? '📝 快速新建飞书任务' : '待办任务预览',
+    subtitle: quickMode ? undefined : cleanSource || undefined,
     template: 'blue',
-    tagText: '待创建',
+    tagText: quickMode ? '!待办' : '待创建',
     elements,
   });
 }
@@ -917,18 +1073,16 @@ export function buildCompletedCard({
   copyableText,
   sourceAppLink,
   sourceLabel = '',
+  primaryActionUrl = '',
+  primaryActionText = '',
+  undoIgnoreCaseId = '',
   tagText = '已完成',
   template = 'green',
 } = {}) {
-  const cleanSource = typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
+  const cleanSource =
+    typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
+  const effectiveSubtitle = subtitle || cleanSource || undefined;
   const elements = [];
-  const detailStr = detailMarkdown ? String(detailMarkdown) : '';
-  if (cleanSource && !detailStr.trimStart().startsWith('**来源**：')) {
-    elements.push({
-      tag: 'markdown',
-      content: `**来源**：${cleanSource}`,
-    });
-  }
   if (detailMarkdown) {
     elements.push({
       tag: 'markdown',
@@ -945,16 +1099,37 @@ export function buildCompletedCard({
       content: `**可复制文本**\n${fence}text\n${text}\n${fence}`,
     });
   }
-  if (sourceAppLink) {
-    const row = buttonRow([
-      openUrlButton({ text: '打开原会话', url: sourceAppLink, type: 'primary_filled' }),
-    ]);
-    if (row) elements.push(row);
+
+  const footerButtons = [];
+  if (primaryActionUrl && primaryActionText) {
+    footerButtons.push(
+      openUrlButton({ text: primaryActionText, url: primaryActionUrl, type: 'primary_filled' })
+    );
   }
+  if (undoIgnoreCaseId) {
+    footerButtons.push(
+      callbackButton({
+        text: '↩️ 撤销忽略',
+        type: 'default',
+        value: { action: ACTION_UNDO_IGNORE, caseId: undoIgnoreCaseId },
+      })
+    );
+  }
+  if (sourceAppLink) {
+    footerButtons.push(
+      openUrlButton({
+        text: '打开原会话',
+        url: sourceAppLink,
+        type: footerButtons.length === 0 ? 'primary_filled' : 'default',
+      })
+    );
+  }
+  const row = buttonRow(footerButtons);
+  if (row) elements.push(row);
 
   return baseCard({
     title: title || '处理完成',
-    subtitle,
+    subtitle: effectiveSubtitle,
     template,
     tagText,
     elements,
@@ -968,18 +1143,14 @@ export function buildErrorCard({
   sourceAppLink,
   sourceLabel = '',
 } = {}) {
-  const cleanSource = typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
-  const elements = [];
-  if (cleanSource) {
-    elements.push({
+  const cleanSource =
+    typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
+  const elements = [
+    {
       tag: 'markdown',
-      content: `**来源**：${cleanSource}`,
-    });
-  }
-  elements.push({
-    tag: 'markdown',
-    content: `**错误信息**\n${errorMessage || '处理过程中发生未知错误'}`,
-  });
+      content: `**异常说明**\n${errorMessage || '处理过程中遇到未知异常，请稍后重试。'}`,
+    },
+  ];
 
   const actionButtons = [];
   if (caseId) {
@@ -998,7 +1169,7 @@ export function buildErrorCard({
     actionButtons.push(
       callbackButton({
         text: '忽略',
-        type: 'danger',
+        type: 'default',
         value: { action: CARD_ACTIONS.IGNORE, caseId },
       })
     );
@@ -1006,13 +1177,89 @@ export function buildErrorCard({
   const row = buttonRow(actionButtons);
   if (row) elements.push(row);
 
-  const subtitle =
-    [cleanSource, caseId ? `Case: ${caseId}` : ''].filter(Boolean).join(' · ') || undefined;
   return baseCard({
     title: title || '处理失败',
-    subtitle,
+    subtitle: cleanSource || undefined,
     template: 'red',
     tagText: '异常',
+    elements,
+  });
+}
+
+export function buildWaitingMoreCard({
+  caseId,
+  summary = '',
+  sourceAppLink = '',
+  sourceLabel = '',
+} = {}) {
+  const cleanSource =
+    typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
+  const elements = [
+    {
+      tag: 'markdown',
+      content: `${summary ? `**已收到片段**：${summary}\n\n` : ''}对方可能还没发完，收到后续消息会自动合并分析；你也可以手动立即开始或暂不处理。`,
+    },
+  ];
+  const buttons = [];
+  if (caseId) {
+    buttons.push(
+      callbackButton({
+        text: '⚡ 立即开始分析',
+        type: 'primary_filled',
+        value: { action: ACTION_FORCE_ANALYZE_WAITING, caseId },
+      })
+    );
+  }
+  if (sourceAppLink) {
+    buttons.push(openUrlButton({ text: '打开原会话', url: sourceAppLink }));
+  }
+  if (caseId) {
+    buttons.push(
+      callbackButton({
+        text: '暂不处理',
+        type: 'default',
+        value: { action: CARD_ACTIONS.IGNORE, caseId },
+      })
+    );
+  }
+  const row = buttonRow(buttons);
+  if (row) elements.push(row);
+  elements.push(quoteReplyHintElement());
+
+  return baseCard({
+    title: '等待对方补充完整信息',
+    subtitle: cleanSource || undefined,
+    template: 'wathet',
+    tagText: '等待中',
+    elements,
+  });
+}
+
+export function buildNewChatConfirmCard({ turns = 0, maxTurns = 10 } = {}) {
+  const elements = [
+    {
+      tag: 'markdown',
+      content: `当前直聊已记住 **${turns}/${maxTurns} 轮**上下文。\n确认清空当前记忆并开启全新对话吗？`,
+    },
+  ];
+  const row = buttonRow([
+    callbackButton({
+      text: '确认开启新对话',
+      type: 'primary_filled',
+      value: { action: ACTION_CONFIRM_NEW_CHAT },
+    }),
+    callbackButton({
+      text: '保留当前记忆',
+      type: 'default',
+      value: { action: ACTION_CANCEL_NEW_CHAT },
+    }),
+  ]);
+  if (row) elements.push(row);
+
+  return baseCard({
+    title: '确认开启新对话',
+    template: 'orange',
+    tagText: '/new',
     elements,
   });
 }
@@ -1021,7 +1268,7 @@ export function buildAuthAlertCard({ message } = {}) {
   const elements = [
     {
       tag: 'markdown',
-      content: `${message || '检测到飞书用户授权已过期或无效，部分功能（群聊回溯、Flag 轮询、文档读取、任务创建）将受影响。'}\n\n请在本地终端运行以下命令重新授权：\n\`\`\`powershell\nlark-cli auth login\n\`\`\``,
+      content: `${message || '检测到你的个人飞书授权已过期或无效，查同事记录、收藏轮询、文档读取与创建任务将受影响。'}\n\n请在本地终端运行以下命令重新授权：\n\`\`\`powershell\nnpm.cmd run auth:login\n\`\`\``,
     },
   ];
 

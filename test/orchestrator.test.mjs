@@ -44,7 +44,7 @@ function createTempConfigFile(repos, extraConfig = {}) {
       thinkingEmoji: 'THINKING',
       ...(extraConfig.directChat || {}),
     },
-    codeQa: { model: 'claude-sonnet-5-5-medium', timeoutMs: 5000 },
+    codeQa: { model: 'claude-sonnet-5-5-medium', timeoutMs: 5000, ...(extraConfig.codeQa || {}) },
     ideHandoff: {
       handoffDir: path.join(dir, 'handoffs'),
       ...(extraConfig.ideHandoff || {}),
@@ -523,16 +523,16 @@ test('Scenario 1 (Code QA): merge_forward -> READY_CODE_QA -> SELECT_REPO -> ana
     assert.equal(h.sentCards[0].card.header.title.content, '正在处理新消息');
 
     const approvalPatch = h.patchedCards.find(
-      (p) => p.card.header.title.content === '请确认目标平台与分支'
+      (p) => p.card.header.title.content === '请确认目标仓库与分支'
     );
-    assert.ok(approvalPatch, 'Should patch card to unified platform+branch approval card');
+    assert.ok(approvalPatch, 'Should patch card to unified repo+branch approval card');
 
     const cases = h.db.listRecentCases(5);
     assert.equal(cases.length, 1);
     const caseId = cases[0].case_id;
     assert.equal(cases[0].state, CASE_STATES.PENDING_APPROVAL);
 
-    // Click SELECT_REPO -> switches platform & refreshes branch dropdown without analyzing
+    // Click SELECT_REPO -> switches repo & refreshes branch dropdown without analyzing
     await h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
       message_id: h.sentCards[0].messageId,
@@ -546,7 +546,7 @@ test('Scenario 1 (Code QA): merge_forward -> READY_CODE_QA -> SELECT_REPO -> ana
     assert.equal(h.analyzeCalls.length, 0, 'SELECT_REPO must not start analyzeCode directly');
     assert.equal(h.db.getCase(caseId).state, CASE_STATES.PENDING_APPROVAL);
 
-    // Submit platform + branch approval form
+    // Submit repo + branch approval
     await h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
       message_id: h.sentCards[0].messageId,
@@ -564,17 +564,18 @@ test('Scenario 1 (Code QA): merge_forward -> READY_CODE_QA -> SELECT_REPO -> ana
     assert.equal(h.analyzeCalls[0].repoPath, h.createdWorktrees[0].worktreePath);
 
     const analyzingPatch = h.patchedCards.find((p) =>
-      JSON.stringify(p.card).includes('⏳ 正在创建分支快照并只读分析 6-10k-ups-hv-single（main）...')
+      JSON.stringify(p.card).includes('6-10k-ups-hv-single') &&
+      JSON.stringify(p.card).includes('main')
     );
     assert.ok(analyzingPatch, 'Should patch card with analyzing snapshot progress message');
 
     const reviewPatch = h.patchedCards.find(
-      (p) => p.card.header.title.content === '代码分析完成 · 请确认回复'
+      (p) => p.card.header.title.content === '分析完成 · 请确认回复'
     );
     assert.ok(reviewPatch, 'Should patch card to reply review card');
     assert.equal(h.db.getCase(caseId).state, CASE_STATES.PENDING_REPLY_REVIEW);
 
-    // Submit form via action_name (real Feishu Card 2.0 form submit shape without action_value)
+    // Non-destructive copy: writes clipboard, keeps PENDING_REPLY_REVIEW, does NOT auto-send duplicate plain text
     await h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
       message_id: h.sentCards[0].messageId,
@@ -585,9 +586,11 @@ test('Scenario 1 (Code QA): merge_forward -> READY_CODE_QA -> SELECT_REPO -> ana
     });
 
     assert.deepEqual(h.clipboardWrites, ['您好，E03 故障请先检查母线采样电阻分压比。']);
-    assert.equal(h.db.getCase(caseId).state, CASE_STATES.COMPLETED);
+    assert.equal(h.db.getCase(caseId).state, CASE_STATES.PENDING_REPLY_REVIEW);
+    assert.equal(h.sentPlainTexts.length, 0, 'Copy must not auto-broadcast duplicate plain text');
     const lastPatch = h.patchedCards.at(-1);
-    assert.equal(lastPatch.card.header.title.content, '✅ 已复制到剪贴板');
+    assert.equal(lastPatch.card.header.title.content, '分析完成 · 请确认回复');
+    assert.ok(JSON.stringify(lastPatch.card).includes('已复制到剪贴板'));
     assert.ok(JSON.stringify(lastPatch.card).includes('您好，E03 故障请先检查母线采样电阻分压比。'));
   } finally {
     await h.cleanup();
@@ -649,10 +652,11 @@ test('Scenario 1B (Clarification): group @Joey -> NEED_CLARIFICATION sent ONLY t
     assert.notEqual(h.sentCards[0].userId, COLLEAGUE_ID);
     assert.notEqual(h.sentCards[0].userId, 'oc_group_support');
 
-    const clarifyPatch = h.patchedCards.find(
-      (p) => p.card.header.title.content === '需要补充信息'
-    );
-    assert.ok(clarifyPatch);
+    // Quiet passive group @Joey: sends clarify card directly (no noisy pre-triage progress card)
+    const clarifyCard =
+      h.sentCards.find((c) => c.card.header.title.content === '需要补充信息') ||
+      h.patchedCards.find((p) => p.card.header.title.content === '需要补充信息');
+    assert.ok(clarifyCard);
     const caseId = h.db.listRecentCases(1)[0].case_id;
     assert.equal(h.db.getCase(caseId).state, CASE_STATES.PENDING_CLARIFY);
 
@@ -665,7 +669,7 @@ test('Scenario 1B (Clarification): group @Joey -> NEED_CLARIFICATION sent ONLY t
     });
     assert.equal(h.db.getCase(caseId).state, CASE_STATES.PENDING_APPROVAL);
 
-    // Also test COPY_FOLLOWUP on another clarify case
+    // Also test non-destructive COPY_FOLLOWUP on another clarify case (stays PENDING_CLARIFY for quoted continuation)
     triageTurn = 0;
     h.eventBus.emit('message', {
       message_id: 'om_grp_clarify_2',
@@ -692,7 +696,7 @@ test('Scenario 1B (Clarification): group @Joey -> NEED_CLARIFICATION sent ONLY t
     });
 
     assert.deepEqual(h.clipboardWrites, ['您好，方便确认下机器具体型号和当前固件版本吗？']);
-    assert.equal(h.db.getCase(case2.case_id).state, CASE_STATES.COMPLETED);
+    assert.equal(h.db.getCase(case2.case_id).state, CASE_STATES.PENDING_CLARIFY);
   } finally {
     await h.cleanup();
   }
@@ -736,10 +740,10 @@ test('Scenario 2 (Task Creation): READY_TASK -> buildTaskPreviewCard -> CONFIRM_
 
     await sleep(70);
 
-    const previewPatch = h.patchedCards.find(
-      (p) => p.card.header.title.content === '待办任务预览'
-    );
-    assert.ok(previewPatch);
+    const previewCard =
+      h.sentCards.find((c) => c.card.header.title.content === '待办任务预览') ||
+      h.patchedCards.find((p) => p.card.header.title.content === '待办任务预览');
+    assert.ok(previewCard);
     const caseData = h.db.listRecentCases(1)[0];
     assert.equal(caseData.state, CASE_STATES.PENDING_TASK_CONFIRM);
 
@@ -975,7 +979,7 @@ test('Security Gate, DM Slash Commands, WAIT_MORE reuse, and Auth Alert', async 
     assert.equal(h.sentCards.length, 4);
     assert.equal(h.sentCards[0].card.header.title.content, 'Joey Copilot 运行状态');
     assert.equal(h.sentCards[1].card.header.title.content, '已加载代码仓库（2）');
-    assert.equal(h.sentCards[2].card.header.title.content, '飞书鉴权状态');
+    assert.equal(h.sentCards[2].card.header.title.content, '飞书授权需要重新登录');
     assert.equal(h.sentCards[3].card.header.title.content, 'Joey Copilot 使用帮助');
 
     // 5. WAIT_MORE -> subsequent message reuses existing WAITING_MORE case
@@ -1154,7 +1158,7 @@ test('REANALYZE (with & without repo_id), SWITCH_REPO, IGNORE, and >900-char rep
     });
     assert.equal(h.analyzeCalls.length, 3);
 
-    // 3. Overflow CONFIRM_COPY_REPLY: empty reply_draft copies full draft; terminal COMPLETED blocks replay; non-empty note on fresh case combines note
+    // 3. Overflow CONFIRM_COPY_REPLY: non-destructive copy keeps PENDING_REPLY_REVIEW so user can edit and re-copy; non-empty note combines cleanly
     await h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
       message_id: h.db.getCase(case1.case_id).inbox_card_msg_id,
@@ -1162,15 +1166,17 @@ test('REANALYZE (with & without repo_id), SWITCH_REPO, IGNORE, and >900-char rep
       form_value: JSON.stringify({ reply_draft: '' }),
     });
     assert.equal(h.clipboardWrites[0], longReply);
+    assert.equal(h.db.getCase(case1.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
 
-    // Replaying CONFIRM_COPY_REPLY on COMPLETED case1 must be ignored (no second clipboard write)
+    // Editing & copying again on PENDING_REPLY_REVIEW is allowed without destroying the card
     await h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
       message_id: h.db.getCase(case1.case_id).inbox_card_msg_id,
       action_name: CARD_ACTIONS.CONFIRM_COPY_REPLY,
-      form_value: JSON.stringify({ reply_draft: 'should not replay' }),
+      form_value: JSON.stringify({ reply_draft: '二次补充说明' }),
     });
-    assert.equal(h.clipboardWrites.length, 1);
+    assert.equal(h.clipboardWrites.length, 2);
+    assert.equal(h.clipboardWrites[1], `${longReply}\n\n补充备注：二次补充说明`);
 
     const overflowNoteCase = h.db.createCase({
       state: CASE_STATES.PENDING_REPLY_REVIEW,
@@ -1185,7 +1191,7 @@ test('REANALYZE (with & without repo_id), SWITCH_REPO, IGNORE, and >900-char rep
       action_name: CARD_ACTIONS.CONFIRM_COPY_REPLY,
       form_value: JSON.stringify({ reply_draft: '另请附带固件版本号' }),
     });
-    assert.equal(h.clipboardWrites[1], `${longReply}\n\n补充备注：另请附带固件版本号`);
+    assert.equal(h.clipboardWrites[2], `${longReply}\n\n补充备注：另请附带固件版本号`);
 
     // 4. INTENTS.IGNORE triage intent & CARD_ACTIONS.IGNORE button
     await h.orchestrator.handleMessage({
@@ -1811,7 +1817,7 @@ test('DM Lookup Main Flow: elastic NEED_MORE_HISTORY -> PENDING_APPROVAL -> APPR
     assert.equal(c1.payload.recommendedRepoId, 'repo-ups');
 
     const approvalPatch = h.patchedCards.find(
-      (p) => p.card.header.title.content === '聊天诉求已提取 · 请确认平台与分支'
+      (p) => p.card.header.title.content === '聊天诉求已提取 · 请确认仓库与分支'
     );
     assert.ok(approvalPatch, 'Should show buildDemandApprovalCard');
     assert.ok(JSON.stringify(approvalPatch.card).includes('6-10k-ups-hv-single'));
@@ -1838,7 +1844,7 @@ test('DM Lookup Main Flow: elastic NEED_MORE_HISTORY -> PENDING_APPROVAL -> APPR
     assert.ok(JSON.stringify(reviewPatch.card).includes('UPS_6_10K'));
     assert.ok(JSON.stringify(reviewPatch.card).includes('HIGH'));
 
-    // Confirm copy reply -> clipboard + mobile plain text copy
+    // Non-destructive copy reply -> clipboard only (no automatic plain text); opt-in SEND_PLAIN_TEXT_REPLY sends mobile plain text
     await h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
       message_id: c1.inbox_card_msg_id,
@@ -1846,6 +1852,18 @@ test('DM Lookup Main Flow: elastic NEED_MORE_HISTORY -> PENDING_APPROVAL -> APPR
       form_value: JSON.stringify({ reply_draft: '' }),
     });
     assert.equal(h.clipboardWrites.length, 1);
+    assert.equal(h.sentPlainTexts.length, 0);
+    assert.equal(h.db.getCase(c1.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
+
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: c1.inbox_card_msg_id,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.SEND_PLAIN_TEXT_REPLY,
+        caseId: c1.case_id,
+        mode: 'reply',
+      }),
+    });
     assert.equal(h.sentPlainTexts.length, 1);
     assert.equal(h.sentPlainTexts[0].userId, OWNER_ID);
     assert.ok(h.sentPlainTexts[0].text.includes('满载切换瞬间母线电压波动'));
@@ -2028,14 +2046,18 @@ test('DM Lookup Ambiguous -> PICK_LOOKUP_TARGET -> CONVERT_TO_CODE_QA / CONVERT_
     assert.equal(recentAfterLookup[0].state, CASE_STATES.IGNORED);
     assert.equal(recentAfterLookup[1].state, CASE_STATES.IGNORED);
 
-    // 4. Standalone RECHECK_AUTH card action without caseId works
+    // 4. Standalone RECHECK_AUTH card action without caseId patches original card in-place
     await h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
       message_id: 'om_standalone_auth_card',
       action_value: JSON.stringify({ action: CARD_ACTIONS.RECHECK_AUTH }),
     });
-    const authCard = h.sentCards.find((c) => c.card.header.title.content === '飞书鉴权状态');
-    assert.ok(authCard, 'RECHECK_AUTH should send auth status card without requiring a caseId');
+    const authCard = h.patchedCards.find(
+      (c) =>
+        c.messageId === 'om_standalone_auth_card' &&
+        c.card.header.title.content.includes('飞书授权')
+    );
+    assert.ok(authCard, 'RECHECK_AUTH should patch auth status card in-place without requiring a caseId');
 
     // 5. Flag Debounce Clustering merges adjacent flags from same chat + sender into 1 case
     await h.orchestrator.handleFlagMessage({
@@ -2630,10 +2652,11 @@ test('Fix 2 & Fix 3: post DM slash/lookup routing (media post excluded), NO_ACTI
       (p) => p.card.header.title.content === '未发现待处理的有效需求'
     );
     assert.ok(noDemandPatch, 'Should patch NO_ACTIVE_DEMAND card');
-    assert.equal(noDemandPatch.card.header.template, 'wathet');
-    assert.equal(noDemandPatch.card.header.text_tag_list[0].text.content, '无需处理');
-    assert.ok(
-      JSON.stringify(noDemandPatch.card).includes('**来源**：查找：张峰（2026-11-24 10:49 ~ 10:51）')
+    assert.equal(noDemandPatch.card.header.template, 'orange');
+    assert.equal(noDemandPatch.card.header.text_tag_list[0].text.content, '无结果');
+    assert.equal(
+      noDemandPatch.card.header.subtitle.content,
+      '查找：张峰（2026-11-24 10:49 ~ 10:51）'
     );
 
     // 3. post containing "[image]" or resources must NOT hijack to lookup; enters debouncer -> triage
@@ -2674,15 +2697,19 @@ test('Fix 2 & Fix 3: post DM slash/lookup routing (media post excluded), NO_ACTI
     });
     await sleep(30);
 
-    const flagApprovalPatch = h.patchedCards
-      .slice()
-      .reverse()
-      .find((p) => p.card.header.title.content === '请确认目标平台与分支');
-    assert.ok(flagApprovalPatch, 'Flagged message should produce unified platform+branch approval card');
-    assert.ok(
-      JSON.stringify(flagApprovalPatch.card).includes(
-        '**来源**：收藏 Flag：陈工（2026-11-24 11:05）'
-      )
+    const flagApprovalCard =
+      h.sentCards
+        .slice()
+        .reverse()
+        .find((c) => c.card.header.title.content === '请确认目标仓库与分支') ||
+      h.patchedCards
+        .slice()
+        .reverse()
+        .find((p) => p.card.header.title.content === '请确认目标仓库与分支');
+    assert.ok(flagApprovalCard, 'Flagged message should produce unified repo+branch approval card');
+    assert.equal(
+      flagApprovalCard.card.header.subtitle.content,
+      '收藏 Flag：陈工（2026-11-24 11:05）'
     );
 
     // 5. NO_ACTIVE_DEMAND falls back to formatTimelineForPrompt timeRangeLabel when demand.time_range_label is empty
@@ -2702,10 +2729,9 @@ test('Fix 2 & Fix 3: post DM slash/lookup routing (media post excluded), NO_ACTI
       .reverse()
       .find((p) => p.card.header.title.content === '未发现待处理的有效需求');
     assert.ok(fallbackNoDemandPatch);
-    assert.ok(
-      JSON.stringify(fallbackNoDemandPatch.card).includes(
-        '**来源**：查找：张峰（2026-11-24 10:49 ~ 2026-11-24 10:51）'
-      )
+    assert.equal(
+      fallbackNoDemandPatch.card.header.subtitle.content,
+      '查找：张峰（2026-11-24 10:49 ~ 2026-11-24 10:51）'
     );
   } finally {
     await h.cleanup();
@@ -2853,7 +2879,7 @@ test('Provenance coverage across post slash with media, group @Joey, p2p merge_f
       ...h.sentCards.map((c) => JSON.stringify(c.card)),
       ...h.patchedCards.filter((p) => p.messageId === mfCase.inbox_card_msg_id).map((p) => JSON.stringify(p.card)),
     ];
-    assert.ok(mfCardJsons.some((j) => j.includes('**来源**：私聊合并转发')));
+    assert.ok(mfCardJsons.some((j) => j.includes('私聊合并转发')));
 
     await h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
@@ -2871,7 +2897,7 @@ test('Provenance coverage across post slash with media, group @Joey, p2p merge_f
       action_name: CARD_ACTIONS.CONFIRM_COPY_REPLY,
       form_value: JSON.stringify({ reply_draft: '已排查' }),
     });
-    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：私聊合并转发'));
+    assert.equal(h.patchedCards.at(-1).card.header.subtitle.content, '私聊合并转发');
 
     // 3. group @Joey -> READY_TASK -> CONFIRM_CREATE_TASK includes 群聊 @Joey：...
     triageMode = 'task';
@@ -2894,7 +2920,7 @@ test('Provenance coverage across post slash with media, group @Joey, p2p merge_f
       action_name: CARD_ACTIONS.CONFIRM_CREATE_TASK,
       form_value: JSON.stringify({ summary: '发版确认', description: '确认版本号', due: '2026-12-10' }),
     });
-    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：群聊 @Joey：林工'));
+    assert.equal(h.patchedCards.at(-1).card.header.subtitle.content, '群聊 @Joey：林工');
 
     // 4. Error -> REANALYZE -> IGNORE preserve sourceLabel (私聊转发)
     triageMode = 'error_once';
@@ -2911,19 +2937,19 @@ test('Provenance coverage across post slash with media, group @Joey, p2p merge_f
     await sleep(45);
     const errCase = h.db.listRecentCases(10).find((c) => c.source_msg_id === 'om_reanalyze_prov');
     assert.equal(errCase.state, CASE_STATES.ERROR);
-    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：私聊转发'));
+    assert.equal(h.patchedCards.at(-1).card.header.subtitle.content, '私聊转发');
 
     await h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
       action_value: JSON.stringify({ action: CARD_ACTIONS.REANALYZE, caseId: errCase.case_id }),
     });
-    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：私聊转发'));
+    assert.equal(h.patchedCards.at(-1).card.header.subtitle.content, '私聊转发');
 
     await h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
       action_value: JSON.stringify({ action: CARD_ACTIONS.IGNORE, caseId: errCase.case_id }),
     });
-    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：私聊转发'));
+    assert.equal(h.patchedCards.at(-1).card.header.subtitle.content, '私聊转发');
 
     // 5. lookup_not_found, lookup_empty_timeline, and PICK_LOOKUP_TARGET lookup_no_p2p
     searchUserMode = 'not_found';
@@ -2936,7 +2962,7 @@ test('Provenance coverage across post slash with media, group @Joey, p2p merge_f
       message_type: 'text',
       content: '@查无此人',
     });
-    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：查找：查无此人'));
+    assert.equal(h.patchedCards.at(-1).card.header.subtitle.content, '查找：查无此人');
 
     searchUserMode = 'normal';
     listChatEmpty = true;
@@ -2949,7 +2975,7 @@ test('Provenance coverage across post slash with media, group @Joey, p2p merge_f
       message_type: 'text',
       content: '@空会话对象',
     });
-    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：查找：空会话对象'));
+    assert.equal(h.patchedCards.at(-1).card.header.subtitle.content, '查找：空会话对象');
 
     searchUserMode = 'ambiguous_no_p2p';
     await h.orchestrator.handleMessage({
@@ -2970,9 +2996,9 @@ test('Provenance coverage across post slash with media, group @Joey, p2p merge_f
         candidateIndex: 0,
       }),
     });
-    assert.ok(JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：查找：李无私聊'));
+    assert.equal(h.patchedCards.at(-1).card.header.subtitle.content, '查找：李无私聊');
 
-    // 6. Flag hydrated via enrichIncomingBatch mgetMessages resolves sender.name & create_time
+    // 6. Flag hydrated via enrichIncomingBatch mgetMessages resolves sender.name & create_time (quiet passive ingress sends final card directly)
     await h.orchestrator.handleFlagMessage({
       message_id: 'om_flag_hydr',
       chat_id: 'oc_grp_flag_hydr',
@@ -2981,8 +3007,9 @@ test('Provenance coverage across post slash with media, group @Joey, p2p merge_f
       resources: [],
     });
     await sleep(45);
-    assert.ok(
-      JSON.stringify(h.patchedCards.at(-1).card).includes('**来源**：收藏 Flag：周工（2026-11-24 14:20）')
+    assert.equal(
+      h.sentCards.at(-1).card.header.subtitle.content,
+      '收藏 Flag：周工（2026-11-24 14:20）'
     );
   } finally {
     await h.cleanup();
@@ -3046,13 +3073,13 @@ test('Phase B-1: 5-platform recommendation + branch hints on Triage -> auto-pres
       'refs/remotes/origin/Customization_天科纳能_V156'
     );
 
-    const approvalPatch = h.patchedCards.find(
-      (p) => p.card.header.title.content === '请确认目标平台与分支'
-    );
-    assert.ok(approvalPatch, 'Should render unified platform+branch approval card');
+    const approvalPatch =
+      h.sentCards.find((c) => c.card.header.title.content === '请确认目标仓库与分支') ||
+      h.patchedCards.find((p) => p.card.header.title.content === '请确认目标仓库与分支');
+    assert.ok(approvalPatch, 'Should render unified repo+branch approval card');
     const cardJson = JSON.stringify(approvalPatch.card);
     for (const r of fiveRepos) {
-      assert.ok(cardJson.includes(r.label), `Card must include platform button ${r.label}`);
+      assert.ok(cardJson.includes(r.label), `Card must include repo button ${r.label}`);
     }
     const selectEl = approvalPatch.card.body.elements.find((e) => e.name === 'branch_select');
     assert.ok(selectEl, 'Standalone branch_select must sit directly in card.body.elements');
@@ -3081,7 +3108,7 @@ test('Phase B-1: 5-platform recommendation + branch hints on Triage -> auto-pres
     assert.equal(h.db.getCase(c.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
 
     const reviewPatch = h.patchedCards.at(-1);
-    assert.equal(reviewPatch.card.header.title.content, '代码分析完成 · 请确认回复');
+    assert.equal(reviewPatch.card.header.title.content, '分析完成 · 请确认回复');
     const reviewJson = JSON.stringify(reviewPatch.card);
     assert.ok(reviewJson.includes('origin/Customization_天科纳能_V156'));
     assert.ok(reviewJson.includes('333cccc'));
@@ -3670,8 +3697,9 @@ test('L2-2: Compact default branch dropdown (6 options) + non-blocking prewarmRe
     });
     await sleep(60);
 
-    const approvalCard = h.patchedCards.find(
-      (p) => p.card.header.title.content === '请确认目标平台与分支'
+    const approvalCard = (
+      h.sentCards.find((c) => c.card.header.title.content === '请确认目标仓库与分支') ||
+      h.patchedCards.find((p) => p.card.header.title.content === '请确认目标仓库与分支')
     )?.card;
     assert.ok(approvalCard);
 
@@ -3912,35 +3940,41 @@ test('L2-4: Concurrent duplicate side-effect actions (APPROVE, CREATE_TASK, COPY
     await Promise.all([t1, t2]);
     assert.equal(h.createdTasks.length, 1, 'Duplicate CONFIRM_CREATE_TASK must create strictly 1 task');
 
-    // 3. Concurrent CONFIRM_COPY_REPLY
+    // 3. Concurrent SEND_PLAIN_TEXT_REPLY (blocked strictly to 1 concurrent send)
     const replyCase = h.db.createCase({
       state: CASE_STATES.PENDING_REPLY_REVIEW,
       source_chat_id: 'oc_dm_colleague',
       source_msg_id: 'om_dup_rep_1',
       inbox_card_msg_id: 'om_card_dup_rep_1',
       triage_json: { intent: INTENTS.READY_CODE_QA, summary: '并发回复' },
+      analysis_json: { external_reply_draft: '已排查完成' },
       payload: {
         trigger: 'message',
-        analysis: { external_reply_draft: '已排查完成' },
         enriched: { combinedText: '并发回复' },
       },
     });
     const r1 = h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
       message_id: replyCase.inbox_card_msg_id,
-      action_name: CARD_ACTIONS.CONFIRM_COPY_REPLY,
-      form_value: JSON.stringify({ reply_draft: '最终确认回复' }),
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.SEND_PLAIN_TEXT_REPLY,
+        caseId: replyCase.case_id,
+        mode: 'reply',
+      }),
     });
     await replyStarted;
     const r2 = h.orchestrator.handleCardAction({
       operator_id: OWNER_ID,
       message_id: replyCase.inbox_card_msg_id,
-      action_name: CARD_ACTIONS.CONFIRM_COPY_REPLY,
-      form_value: JSON.stringify({ reply_draft: '最终确认回复' }),
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.SEND_PLAIN_TEXT_REPLY,
+        caseId: replyCase.case_id,
+        mode: 'reply',
+      }),
     });
     finishReply();
     await Promise.all([r1, r2]);
-    assert.equal(h.sentPlainTexts.length, 1, 'Duplicate CONFIRM_COPY_REPLY must send strictly 1 reply');
+    assert.equal(h.sentPlainTexts.length, 1, 'Duplicate SEND_PLAIN_TEXT_REPLY must send strictly 1 reply');
   } finally {
     await h.cleanup();
   }
@@ -4418,6 +4452,7 @@ test('Stage2-3: Streaming onProgress throttles duplicate stages, patches distinc
   });
 
   const h = createHarness({
+    extraConfig: { codeQa: { progressMinIntervalMs: 0 } },
     analyzeHandler: async (opts) => {
       assert.equal(typeof opts.onProgress, 'function');
       // First stage -> should patch immediately
@@ -4476,7 +4511,7 @@ test('Stage2-3: Streaming onProgress throttles duplicate stages, patches distinc
   const origPatch = h.orchestrator.larkCli.patchInteractiveCard.bind(h.orchestrator.larkCli);
   h.orchestrator.larkCli.patchInteractiveCard = async (args) => {
     const json = JSON.stringify(args.card);
-    if (json.includes('codegraph_explore')) {
+    if (json.includes('正在检索代码调用链')) {
       delayedProgressStartedResolve();
       await new Promise((r) => {
         releaseDelayedProgress = r;
@@ -4507,14 +4542,14 @@ test('Stage2-3: Streaming onProgress throttles duplicate stages, patches distinc
       (p) => p.card.header.title.content === '正在快速排查代码'
     );
     assert.equal(progressPatches.length, 2, 'Expected 2 progress patches (throttling same-stage & in-flight overlap)');
-    assert.ok(JSON.stringify(progressPatches[0].card).includes('read_file: fault.c'));
-    assert.ok(JSON.stringify(progressPatches[1].card).includes('codegraph_explore: FaultCheck'));
+    assert.ok(JSON.stringify(progressPatches[0].card).includes('正在精读源码 fault.c'));
+    assert.ok(JSON.stringify(progressPatches[1].card).includes('正在检索代码调用链（FaultCheck）'));
     assert.equal(JSON.stringify(progressPatches).includes('other.c'), false);
     assert.equal(JSON.stringify(progressPatches).includes('skip.c'), false);
 
     // Final card must NOT be overwritten by delayed progress patch
     const lastPatch = h.patchedCards.at(-1);
-    assert.equal(lastPatch.card.header.title.content, '代码分析完成 · 请确认回复');
+    assert.equal(lastPatch.card.header.title.content, '分析完成 · 请确认回复');
     assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
   } finally {
     await h.cleanup();
@@ -4898,7 +4933,7 @@ test('Stage3-1: handleCardActionSync IGNORE transitions to IGNORED, returns sync
     assert.ok(syncRes && syncRes.card, 'Should return synchronous card response');
     assert.equal(validateCard2Schema(syncRes.card), true);
     assert.equal(syncRes.card.header.title.content, '已忽略');
-    assert.deepEqual(syncRes.toast, { type: 'info', content: '已忽略' });
+    assert.deepEqual(syncRes.toast, { type: 'info', content: '已忽略，可随时撤销' });
     assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.IGNORED);
     assert.deepEqual(h.cancelCalls, [seeded.case_id]);
 
@@ -4975,7 +5010,7 @@ test('Stage3-2: handleCardActionSync IGNORE returns immediately and queues safet
     // Resolved synchronously BEFORE releasing the in-flight progress PATCH
     assert.ok(syncRes && syncRes.card);
     assert.equal(syncRes.card.header.title.content, '已忽略');
-    assert.deepEqual(syncRes.toast, { type: 'info', content: '已忽略' });
+    assert.deepEqual(syncRes.toast, { type: 'info', content: '已忽略，可随时撤销' });
     assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.IGNORED);
 
     releaseInFlightProgress?.();
@@ -5046,13 +5081,13 @@ test('Stage3-3: handleCardActionSync APPROVE_RECOMMENDED_REPO returns initial pr
 
     assert.equal(h.db.getCase(seeded.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
     assert.equal(h.patchedCards.length, 1);
-    assert.equal(h.patchedCards[0].card.header.title.content, '代码分析完成 · 请确认回复');
+    assert.equal(h.patchedCards[0].card.header.title.content, '分析完成 · 请确认回复');
   } finally {
     await h.cleanup();
   }
 });
 
-test('Stage3-4: buildDemandApprovalCard places branch_select and HANDOFF_DEEP_QA outside form_demand_approval and passes validateCard2Schema', () => {
+test('Stage3-4: buildDemandApprovalCard keeps first screen form-free with shared Quick QA & IDE Handoff callbacks and expands form on demand', () => {
   const repos = [
     { id: 'repo-ups', label: '6-10k-ups-hv-single' },
     { id: 'repo-wt', label: 'vmh_ct3k_wt' },
@@ -5072,7 +5107,12 @@ test('Stage3-4: buildDemandApprovalCard places branch_select and HANDOFF_DEEP_QA
 
   const elements = card.body.elements;
   const selectIdx = elements.findIndex((e) => e.tag === 'select_static' && e.name === 'branch_select');
-  const formIdx = elements.findIndex((e) => e.tag === 'form' && e.name === 'form_demand_approval');
+  const quickIdx = elements.findIndex(
+    (e) =>
+      e.tag === 'button' &&
+      e.behaviors?.[0]?.type === 'callback' &&
+      e.behaviors?.[0]?.value?.action === CARD_ACTIONS.APPROVE_RECOMMENDED_REPO
+  );
   const handoffIdx = elements.findIndex(
     (e) =>
       e.tag === 'button' &&
@@ -5080,7 +5120,8 @@ test('Stage3-4: buildDemandApprovalCard places branch_select and HANDOFF_DEEP_QA
       e.behaviors?.[0]?.value?.action === CARD_ACTIONS.HANDOFF_DEEP_QA
   );
 
-  assert.ok(selectIdx >= 0 && formIdx > selectIdx && handoffIdx > formIdx);
+  assert.equal(elements.some((e) => e.tag === 'form'), false, 'Default first screen hides advanced form');
+  assert.ok(selectIdx >= 0 && quickIdx > selectIdx && handoffIdx > quickIdx);
   const selectEl = elements[selectIdx];
   assert.equal(selectEl.initial_option, 'refs/heads/Dev_zy');
   assert.deepEqual(selectEl.behaviors, [
@@ -5094,21 +5135,31 @@ test('Stage3-4: buildDemandApprovalCard places branch_select and HANDOFF_DEEP_QA
     },
   ]);
 
-  const formEl = elements[formIdx];
-  const submitBtns = formEl.elements.filter((e) => e.tag === 'button' && e.form_action_type === 'submit');
-  assert.equal(submitBtns.length, 1);
-  assert.equal(submitBtns[0].name, CARD_ACTIONS.APPROVE_RECOMMENDED_REPO);
-  assert.equal(formEl.elements.some((e) => e.tag === 'select_static'), false);
-
   const handoffBtn = elements[handoffIdx];
   assert.equal(handoffBtn.width, 'fill');
   assert.equal(handoffBtn.type, 'default');
-  assert.equal(handoffBtn.text.content, '🚀 转交 Antigravity 深度排查：6-10k-ups-hv-single');
+  assert.equal(handoffBtn.text.content, '🚀 转本机 IDE 深度排查：6-10k-ups-hv-single');
   assert.deepEqual(handoffBtn.behaviors[0].value, {
     action: CARD_ACTIONS.HANDOFF_DEEP_QA,
     caseId: 'case_layout_1',
     repoId: 'repo-ups',
   });
+
+  // Expanded mode renders form_demand_approval with single submit APPLY_APPROVAL_OPTIONS
+  const expanded = buildDemandApprovalCard({
+    caseId: 'case_layout_1',
+    demandSummary: '排查过流保护',
+    recommendedRepo: repos[0],
+    allRepos: repos,
+    showAdvancedOptions: true,
+  });
+  assert.equal(validateCard2Schema(expanded), true);
+  const formEl = expanded.body.elements.find((e) => e.tag === 'form' && e.name === 'form_demand_approval');
+  assert.ok(formEl);
+  const submitBtns = formEl.elements.filter((e) => e.tag === 'button' && e.form_action_type === 'submit');
+  assert.equal(submitBtns.length, 1);
+  assert.equal(submitBtns[0].name, CARD_ACTIONS.APPLY_APPROVAL_OPTIONS);
+  assert.equal(formEl.elements.some((e) => e.tag === 'select_static'), false);
 
   const noRepoCard = buildDemandApprovalCard({
     caseId: 'case_layout_2',
@@ -5909,7 +5960,8 @@ test('AC-10..15: # Code QA (direct & auto & panel), ! Quick Task (extract, fallb
     assert.equal(bangFbCase.state, CASE_STATES.PENDING_TASK_CONFIRM);
     assert.equal(bangFbCase.triage.task_draft.summary, '回电话给硬件组确认散热方案');
 
-    // 6. Empty '!' -> blank PENDING_TASK_CONFIRM card ready to fill
+    // 6. Empty '!' -> stateless quick task card (does NOT pollute DB cases until submitted)
+    const casesBeforeBlankBang = h.db.listRecentCases(50).length;
     await h.orchestrator.handleMessage({
       message_id: 'om_bang_empty',
       chat_id: 'oc_dm_owner',
@@ -5919,9 +5971,8 @@ test('AC-10..15: # Code QA (direct & auto & panel), ! Quick Task (extract, fallb
       message_type: 'text',
       content: '!',
     });
-    const blankTaskCase = h.db.listRecentCases(5).find((c) => c.source_msg_id === 'om_bang_empty');
-    assert.equal(blankTaskCase.state, CASE_STATES.PENDING_TASK_CONFIRM);
-    assert.equal(h.sentCards.at(-1).card.header.title.content, '待办任务预览');
+    assert.equal(h.db.listRecentCases(50).length, casesBeforeBlankBang, 'Empty ! panel must stay stateless before submit');
+    assert.equal(h.sentCards.at(-1).card.header.title.content, '📝 快速新建飞书任务');
 
     // 7. ~repo-ups question -> immediate IDE Handoff (file + clipboard + COMPLETED card)
     await h.orchestrator.handleMessage({
@@ -6163,16 +6214,25 @@ test('AC-16 & AC-17: Quoted reply continuation (case cards + direct chat cache/m
     await sleep(30);
     await Promise.allSettled([...h.orchestrator._inFlightTasks]);
 
-    assert.equal(h.directChatResets, resetsBeforeMenu + 1, 'menu_new_chat must reset direct chat');
+    // menu_new_chat with active turns opens a confirmation card instead of blindly wiping memory
     const menuCardTitles = h.sentCards.slice(cardsBeforeMenu).map((c) => c.card.header.title.content);
     assert.equal(menuCardTitles.filter((t) => t === '🔍 找同事 / 查群').length, 1, 'Duplicate event_id must be deduped');
     assert.ok(menuCardTitles.includes('💻 快速查代码'));
-    assert.ok(menuCardTitles.includes('待办任务预览'));
+    assert.ok(menuCardTitles.includes('📝 快速新建飞书任务'));
     assert.ok(menuCardTitles.includes('🚀 转交本机 IDE 深度排查'));
+    assert.ok(menuCardTitles.includes('确认开启新对话'));
     assert.ok(menuCardTitles.includes('Joey Copilot 运行状态'));
     assert.ok(menuCardTitles.includes('已加载代码仓库（2）'));
-    assert.ok(menuCardTitles.includes('飞书鉴权状态'));
+    assert.ok(menuCardTitles.some((t) => t.includes('飞书授权')));
     assert.ok(menuCardTitles.includes('Joey Copilot 使用帮助'));
+
+    // Confirming CONFIRM_NEW_CHAT resets direct chat
+    await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: 'om_confirm_new_chat_card',
+      action_value: JSON.stringify({ action: CARD_ACTIONS.CONFIRM_NEW_CHAT }),
+    });
+    assert.equal(h.directChatResets, resetsBeforeMenu + 1, 'CONFIRM_NEW_CHAT must reset direct chat');
 
     // 7. Regression: >900-char ~question overflow draft survives validation error (missing repo) and succeeds on retry
     const longHandoffQ = '深度排查母线过压保护和并机环流耦合异常。'.repeat(55);
@@ -6705,7 +6765,7 @@ test('DM anti-false-trigger E2E: Markdown headings and repeated punctuation rout
     for (const [idx, sym, expectedTitle] of [
       [0, '@', '找同事 / 查群'],
       [1, '#', '快速查代码'],
-      [2, '!', '待办任务预览'],
+      [2, '!', '快速新建飞书任务'],
       [3, '~', '转交本机 IDE 深度排查'],
     ]) {
       const prevCards = h.sentCards.length;
@@ -6773,6 +6833,247 @@ test('DM anti-false-trigger E2E: Markdown headings and repeated punctuation rout
     });
     assert.equal(h.directChatCalls.length, chatBeforeQuotedMd);
     assert.ok(h.db.getCase(pendingCase.case_id).payload.ownerNotes.includes('客户反馈满载复现'));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('Batch 1 P0 UX E2E: workspace default branch, shared approval options, reply-review IDE handoff, undo ignore, cancel rerun, quiet passive IGNORE, single-card auth alert, and stateless quick task', async () => {
+  let failClipboardOnce = false;
+  let resolveSlowAnalyze;
+  let slowAnalyzeStarted;
+  let analyzeCount = 0;
+
+  const h = createHarness({
+    triageHandler: async (prompt) => {
+      if (prompt.includes('群里随便发个收到')) {
+        return {
+          structured: {
+            intent: INTENTS.IGNORE,
+            summary: '闲聊确认',
+            missing_info: [],
+            suggested_followup_reply: '',
+            task_draft: { summary: '', description: '', due_iso: '' },
+            confidence: 'HIGH',
+            recommended_repo_ids: [],
+            recommendation_reason: '',
+            branch_hints: [],
+          },
+        };
+      }
+      return {
+        structured: {
+          intent: INTENTS.READY_CODE_QA,
+          summary: '母线过压排查',
+          missing_info: [],
+          suggested_followup_reply: '',
+          task_draft: { summary: '', description: '', due_iso: '' },
+          confidence: 'HIGH',
+          recommended_repo_ids: ['repo-ups'],
+          recommendation_reason: 'UPS 平台',
+          branch_hints: [],
+        },
+      };
+    },
+    analyzeHandler: async () => {
+      analyzeCount += 1;
+      if (analyzeCount === 2) {
+        slowAnalyzeStarted?.();
+        await new Promise((r) => {
+          resolveSlowAnalyze = r;
+        });
+      }
+      return {
+        conversationId: `conv_b1_${analyzeCount}`,
+        structured: {
+          internal_analysis: `第${analyzeCount}版技术分析：OVP 阈值 600V`,
+          evidence_files: ['src/ovp.c:12-30'],
+          checked_macros: ['OVP_600V'],
+          external_reply_draft: `第${analyzeCount}版对外回复：请检查母线电压。`,
+          needs_more_info: false,
+          followup_questions: [],
+          confidence: 'HIGH',
+        },
+      };
+    },
+  });
+
+  const origClip = h.orchestrator.writeClipboard;
+  h.orchestrator.writeClipboard = async (text) => {
+    if (failClipboardOnce) {
+      failClipboardOnce = false;
+      throw new Error('powershell Set-Clipboard failed with exit code 1: busy');
+    }
+    return origClip(text);
+  };
+
+  try {
+    h.orchestrator.start();
+
+    // 1. Quiet passive group @Joey -> IGNORE sends ZERO cards/messages to owner
+    const sentBeforeQuiet = h.sentCards.length;
+    h.eventBus.emit('message', {
+      message_id: 'om_b1_quiet_ignore',
+      chat_id: 'oc_grp_quiet',
+      chat_type: 'group',
+      sender_id: COLLEAGUE_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '@Joey 群里随便发个收到',
+      create_time: '1000',
+    });
+    await sleep(60);
+    assert.equal(h.sentCards.length, sentBeforeQuiet, 'Passive IGNORE must produce zero interruptions');
+    assert.equal(h.db.getCaseBySourceMsgId('om_b1_quiet_ignore').state, CASE_STATES.IGNORED);
+
+    // 2. Approval card preselects checked-out workspace branch (main) automatically even without branch hints
+    await h.orchestrator.handleMessage({
+      message_id: 'om_b1_dm_doc',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '请分析文档 https://corp.feishu.cn/docx/B1DocTest 母线过压',
+      create_time: '2000',
+    });
+    await sleep(60);
+    const b1Case = h.db.getCaseBySourceMsgId('om_b1_dm_doc');
+    assert.equal(b1Case.state, CASE_STATES.PENDING_APPROVAL);
+    assert.equal(b1Case.payload.selectedBranchRef, 'refs/heads/main', 'Must preselect checked-out workspace branch');
+
+    // 3. Expand advanced options, save branch + guidance via APPLY_APPROVAL_OPTIONS -> shared with Quick QA & IDE Handoff
+    const toggleRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: b1Case.inbox_card_msg_id,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.TOGGLE_APPROVAL_ADVANCED,
+        caseId: b1Case.case_id,
+        expanded: true,
+      }),
+    });
+    assert.ok(toggleRes?.card?.body.elements.some((e) => e.tag === 'form'));
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+
+    const applyRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: b1Case.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.APPLY_APPROVAL_OPTIONS,
+      form_value: JSON.stringify({ branch_input: 'Dev_zy', extra_guidance: '重点查采样电阻' }),
+    });
+    assert.equal(applyRes?.toast?.type, 'success');
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    assert.equal(h.db.getCase(b1Case.case_id).payload.selectedBranchRef, 'refs/heads/Dev_zy');
+    assert.equal(h.db.getCase(b1Case.case_id).payload.ownerNotes, '重点查采样电阻');
+
+    // 4. IGNORE -> UNDO_IGNORE restores PENDING_APPROVAL cleanly
+    await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: b1Case.inbox_card_msg_id,
+      action_value: JSON.stringify({ action: CARD_ACTIONS.IGNORE, caseId: b1Case.case_id }),
+    });
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    assert.equal(h.db.getCase(b1Case.case_id).state, CASE_STATES.IGNORED);
+
+    const undoRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: b1Case.inbox_card_msg_id,
+      action_value: JSON.stringify({ action: CARD_ACTIONS.UNDO_IGNORE, caseId: b1Case.case_id }),
+    });
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    assert.equal(h.db.getCase(b1Case.case_id).state, CASE_STATES.PENDING_APPROVAL);
+    assert.equal(undoRes?.toast?.type, 'success');
+
+    // 5. Run Quick QA -> Reply Review -> Clipboard failure falls back to plain text gracefully
+    await h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: b1Case.inbox_card_msg_id,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.APPROVE_RECOMMENDED_REPO,
+        caseId: b1Case.case_id,
+        repoId: 'repo-ups',
+      }),
+    });
+    assert.equal(h.db.getCase(b1Case.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
+
+    failClipboardOnce = true;
+    const fbCopyRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: b1Case.inbox_card_msg_id,
+      action_name: CARD_ACTIONS.CONFIRM_COPY_REPLY,
+      form_value: JSON.stringify({ reply_draft: '' }),
+    });
+    assert.equal(fbCopyRes?.toast?.type, 'warning');
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    assert.equal(h.sentPlainTexts.length, 1, 'Clipboard failure must degrade to sending plain text');
+    assert.equal(h.db.getCase(b1Case.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
+
+    // 6. REANALYZE snapshots v1 -> CANCEL_RERUN restores v1 analysis cleanly
+    const waitSlowStart = new Promise((r) => {
+      slowAnalyzeStarted = r;
+    });
+    const rerunPromise = h.orchestrator.handleCardAction({
+      operator_id: OWNER_ID,
+      message_id: b1Case.inbox_card_msg_id,
+      action_value: JSON.stringify({ action: CARD_ACTIONS.REANALYZE, caseId: b1Case.case_id }),
+    });
+    await waitSlowStart;
+    assert.equal(h.db.getCase(b1Case.case_id).state, CASE_STATES.ANALYZING_CODE);
+
+    const cancelRerunRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: b1Case.inbox_card_msg_id,
+      action_value: JSON.stringify({ action: CARD_ACTIONS.CANCEL_RERUN, caseId: b1Case.case_id }),
+    });
+    assert.equal(cancelRerunRes?.toast?.type, 'info');
+    assert.equal(h.db.getCase(b1Case.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
+    assert.ok(h.db.getCase(b1Case.case_id).analysis.internal_analysis.includes('第1版技术分析'));
+    resolveSlowAnalyze?.();
+    await rerunPromise;
+
+    // 7. HANDOFF_DEEP_QA directly from PENDING_REPLY_REVIEW succeeds & carries preliminary clues
+    const rrHandoffRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: b1Case.inbox_card_msg_id,
+      action_value: JSON.stringify({ action: CARD_ACTIONS.HANDOFF_DEEP_QA, caseId: b1Case.case_id }),
+    });
+    assert.equal(rrHandoffRes?.toast?.type, 'success');
+    assert.equal(h.db.getCase(b1Case.case_id).state, CASE_STATES.COMPLETED);
+    const handoffFile = fs.readFileSync(h.db.getCase(b1Case.case_id).payload.deepHandoff.filePath, 'utf8');
+    assert.ok(handoffFile.includes('第1版技术分析'));
+
+    // 8. /new with 0 turns does NOT call resetDirectChat
+    const resetsAtZero = h.directChatResets;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_b1_new_zero',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '/new',
+    });
+    assert.equal(h.directChatResets, resetsAtZero, '/new at 0 turns must not reset');
+    assert.ok(h.sentPlainTexts.at(-1).text.includes('无需清空'));
+
+    // 9. Stateless ! quick task submit creates task & renders 查看飞书任务 primary button
+    await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: 'om_quick_task_card_1',
+      action_name: CARD_ACTIONS.SUBMIT_QUICK_TASK,
+      form_value: JSON.stringify({ summary: '周五前发固件包', description: '含校验码', due: '2026-12-04 +0800' }),
+    });
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    assert.equal(h.createdTasks.length, 1);
+    assert.equal(h.createdTasks[0].due, '2026-12-04');
+
+    // 10. Expired/unknown card action returns sync warning toast
+    const expiredRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: 'om_unknown_expired_card',
+      action_value: JSON.stringify({ action: CARD_ACTIONS.REANALYZE, caseId: 'non-existent-case' }),
+    });
+    assert.equal(expiredRes?.toast?.type, 'warning');
   } finally {
     await h.cleanup();
   }
