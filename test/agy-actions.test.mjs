@@ -2635,7 +2635,14 @@ test('writeClipboardWindows retries transient failure and formatUserError maps e
 
   const timeoutMsg = formatUserError(new AgyTimeoutError('timed out after 180s'));
   assert.match(timeoutMsg, /超时/);
+  assert.match(timeoutMsg, /转本机 IDE 深查/);
   assert.doesNotMatch(timeoutMsg, /C:\\/);
+
+  const noHandoffTimeout = formatUserError(new AgyTimeoutError('timed out after 180s'), {
+    allowIdeHandoff: false,
+  });
+  assert.match(noHandoffTimeout, /超时/);
+  assert.equal(noHandoffTimeout.includes('转本机 IDE 深查'), false);
 
   const authMsg = formatUserError(new Error('invalid_grant: token expired in C:\\Users\\secret\\auth.json'));
   assert.match(authMsg, /授权|auth:login/);
@@ -2643,6 +2650,19 @@ test('writeClipboardWindows retries transient failure and formatUserError maps e
 
   const deniedMsg = formatUserError(new DeniedActionsError([{ display_name: 'edit_file' }]));
   assert.match(deniedMsg, /只读/);
+  assert.match(deniedMsg, /转本机 IDE 深查/);
+
+  const noHandoffDenied = formatUserError(new DeniedActionsError([{ display_name: 'edit_file' }]), {
+    allowIdeHandoff: false,
+  });
+  assert.match(noHandoffDenied, /只读/);
+  assert.equal(noHandoffDenied.includes('转本机 IDE 深查'), false);
+
+  const noHandoffTooLarge = formatUserError(new Error('stdout maxBuffer length exceeded'), {
+    allowIdeHandoff: false,
+  });
+  assert.match(noHandoffTooLarge, /上限/);
+  assert.equal(noHandoffTooLarge.includes('转本机 IDE 深查'), false);
 });
 
 test('Batch 2: sanitizeExternalDraft strips [VERY LOW]/[UNKNOWN]/Markdown, directChat reports autoResetReason, and KnowledgeBase SourceAdapter builds non-git index', async () => {

@@ -4086,6 +4086,9 @@ test('buildReplyReviewCard localizes confidence enums to Chinese and preserves C
     ['low', '仅供参考'],
     ['medium', '需核实'],
     ['VERY LOW', '仅供参考'],
+    ['VERY-LOW', '仅供参考'],
+    ['very  low', '仅供参考'],
+    ['UNKNOWN', '待确认'],
     ['高把握', '高把握'],
     ['需现场复测', '需现场复测'],
   ];
@@ -4102,7 +4105,7 @@ test('buildReplyReviewCard localizes confidence enums to Chinese and preserves C
       headerText.includes(`**把握度**：\`${expected}\``),
       `expected "${input}" to render as "${expected}", got: ${headerText}`
     );
-    if (/^[A-Z_\s]+$/i.test(input)) {
+    if (/^[A-Z_\-\s]+$/i.test(input)) {
       assert.equal(
         headerText.includes(`\`${input}\``),
         false,
@@ -4111,14 +4114,16 @@ test('buildReplyReviewCard localizes confidence enums to Chinese and preserves C
     }
   }
 
-  const noConfidenceCard = buildReplyReviewCard({
-    caseId: 'case_conf_empty',
-    repoLabel: 'repo-a',
-    internalAnalysis: '分析结论',
-    confidence: '',
-  });
-  assert.equal(validateCard2Schema(noConfidenceCard), true);
-  assert.equal(noConfidenceCard.body.elements[0].content.includes('把握度'), false);
+  for (const emptyVal of ['', '   ', null, undefined]) {
+    const noConfidenceCard = buildReplyReviewCard({
+      caseId: `case_conf_empty_${String(emptyVal)}`,
+      repoLabel: 'repo-a',
+      internalAnalysis: '分析结论',
+      confidence: emptyVal,
+    });
+    assert.equal(validateCard2Schema(noConfidenceCard), true);
+    assert.equal(noConfidenceCard.body.elements[0].content.includes('把握度'), false);
+  }
 });
 
 test('buildErrorCard renders optional IDE handoff button only when showHandoffButton is true', () => {

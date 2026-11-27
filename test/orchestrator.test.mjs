@@ -8095,10 +8095,16 @@ test('Audit-Fix2: buildErrorCard exposes IDE handoff for failed code repos, exec
     const kbErrCard = h.patchedCards.at(-1)?.card;
     assert.ok(kbErrCard);
     assert.equal(validateCard2Schema(kbErrCard), true);
+    const kbErrJson = JSON.stringify(kbErrCard);
     assert.equal(
-      JSON.stringify(kbErrCard).includes(`"action":"${CARD_ACTIONS.HANDOFF_DEEP_QA}"`),
+      kbErrJson.includes(`"action":"${CARD_ACTIONS.HANDOFF_DEEP_QA}"`),
       false,
       'knowledge_base error card must NOT render IDE handoff button'
+    );
+    assert.equal(
+      kbErrJson.includes('转本机 IDE 深查'),
+      false,
+      'knowledge_base error card prose must NOT promise an IDE handoff button that does not exist'
     );
 
     const kbHandoffRes = await h.orchestrator.handleCardActionSync({
@@ -8117,5 +8123,141 @@ test('Audit-Fix2: buildErrorCard exposes IDE handoff for failed code repos, exec
   } finally {
     await h.cleanup();
     fs.rmSync(kbDir, { recursive: true, force: true });
+  }
+});
+
+test('Adversarial review: ERROR-state IDE handoff resolves triage.recommended_repo_ids[0], preserves selectedBranchRef over checked-out branch, and falls back gracefully on empty branches', async () => {
+  const mainBranch = {
+    ref: 'refs/heads/main',
+    shortName: 'main',
+    refShort: 'main',
+    shortSha: '1111111',
+    fullSha: '1111111000000000000000000000000000000000',
+    committerUnix: 1732400000,
+    committerDate: '2026-11-25',
+    source: 'local',
+    hasDivergedPeer: false,
+    isCheckedOut: true,
+  };
+  const releaseBranch = {
+    ref: 'refs/heads/release/v2',
+    shortName: 'release/v2',
+    refShort: 'release/v2',
+    shortSha: '2222222',
+    fullSha: '2222222000000000000000000000000000000000',
+    committerUnix: 1732500000,
+    committerDate: '2026-11-26',
+    source: 'local',
+    hasDivergedPeer: false,
+    isCheckedOut: false,
+  };
+
+  let branchList = [mainBranch, releaseBranch];
+  const h = createHarness({
+    repos: [
+      { id: 'repo-code', label: '6-10k-ups', kind: 'code', path: process.cwd(), aliases: ['ups'] },
+    ],
+    gitManager: {
+      listRepoBranches: async () => branchList,
+      rankBranchCandidates: (branches) => ({
+        options: branches.map((b) => ({ value: b.ref, text: b.shortName, branch: b })),
+        ranked: branches,
+        autoSelectedRef: branches[0]?.ref || '',
+        autoSelectedBranch: branches[0] || null,
+        matchedCount: branches.length,
+      }),
+      resolveManualBranchInput: () => ({ status: 'not_found', matches: [], totalMatches: 0 }),
+      getHeadCommitSha: async () => ({ ok: true, commitSha: mainBranch.fullSha }),
+    },
+  });
+
+  try {
+    // 1. ERROR case with ONLY triage.recommended_repo_ids[0] and selectedBranchRef (no repo_id, no selectedBranch object)
+    const triageOnlyCase = h.db.createCase({
+      state: CASE_STATES.ERROR,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_err_triage_only',
+      source_sender_open_id: OWNER_ID,
+      inbox_card_msg_id: 'om_card_err_triage_only',
+      repo_id: null,
+      triage_json: {
+        intent: INTENTS.READY_CODE_QA,
+        summary: 'E03 故障分支保留验证',
+        recommended_repo_ids: ['repo-code'],
+      },
+      payload: {
+        trigger: 'message',
+        selectedBranchRef: releaseBranch.ref,
+        selectedBranch: null,
+        enriched: { combinedText: '请查 release/v2 的 E03 触发条件', attachments: [] },
+      },
+    });
+
+    assert.equal(
+      h.orchestrator._canOfferHandoffForCase(triageOnlyCase),
+      true,
+      '_canOfferHandoffForCase must resolve triage.recommended_repo_ids[0]'
+    );
+
+    const handoffRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: 'om_card_err_triage_only',
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.HANDOFF_DEEP_QA,
+        caseId: triageOnlyCase.case_id,
+      }),
+    });
+
+    const completed = h.db.getCase(triageOnlyCase.case_id);
+    assert.equal(completed.state, CASE_STATES.COMPLETED);
+    assert.equal(completed.repo_id, 'repo-code');
+    assert.equal(
+      completed.payload?.selectedBranchRef,
+      releaseBranch.ref,
+      'HANDOFF_DEEP_QA must preserve selectedBranchRef instead of silently picking checked-out main'
+    );
+    const handoffCardJson = JSON.stringify(handoffRes?.card || h.patchedCards.at(-1)?.card);
+    assert.ok(handoffCardJson.includes('release/v2'));
+
+    // 2. ERROR case with missing selectedBranch AND empty listRepoBranches -> falls back to PENDING_APPROVAL branch picker
+    branchList = [];
+    const emptyBranchCase = h.db.createCase({
+      state: CASE_STATES.ERROR,
+      source_chat_id: 'oc_dm_owner',
+      source_msg_id: 'om_err_empty_branch',
+      source_sender_open_id: OWNER_ID,
+      inbox_card_msg_id: 'om_card_err_empty_branch',
+      repo_id: 'repo-code',
+      triage_json: {
+        intent: INTENTS.READY_CODE_QA,
+        summary: '空分支列表兜底验证',
+        recommended_repo_ids: ['repo-code'],
+      },
+      payload: {
+        trigger: 'message',
+        enriched: { combinedText: '查 E05 保护', attachments: [] },
+      },
+    });
+
+    const fallbackRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: 'om_card_err_empty_branch',
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.HANDOFF_DEEP_QA,
+        caseId: emptyBranchCase.case_id,
+      }),
+    });
+
+    assert.equal(
+      h.db.getCase(emptyBranchCase.case_id).state,
+      CASE_STATES.PENDING_APPROVAL,
+      'empty branch list must fall back to PENDING_APPROVAL rather than crashing'
+    );
+    assert.ok(
+      String(fallbackRes?.toast?.content || '').includes('请先选择或输入目标分支'),
+      'empty branch fallback must guide owner to select or input a branch'
+    );
+  } finally {
+    await h.cleanup();
   }
 });

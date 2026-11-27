@@ -940,11 +940,14 @@ export class CopilotOrchestrator {
       return Boolean(getSourceAdapter(explicitRepo).supportsIdeHandoff);
     }
     const payload = caseData?.payload || {};
+    const firstTriageRepoId = Array.isArray(caseData?.triage?.recommended_repo_ids)
+      ? caseData.triage.recommended_repo_ids[0]
+      : '';
     const targetRepoId =
       caseData?.repo_id ||
       payload.selectedRepoId ||
       payload.recommendedRepoId ||
-      caseData?.triage?.recommended_repo_id ||
+      firstTriageRepoId ||
       '';
     if (!targetRepoId) return false;
     let repos = Array.isArray(this.config.repos) ? this.config.repos : [];
@@ -1914,14 +1917,15 @@ export class CopilotOrchestrator {
       this.logger.error?.(`[Orchestrator] Direct # Code QA ${caseId} failed:`, err?.message || err);
       this.db.updateCase(caseId, { state: CASE_STATES.ERROR });
       this.db.appendAudit(caseId, 'hash_code_qa_error', err?.message || String(err));
+      const canOfferHandoff = this._canOfferHandoffForCase(latest, repo);
       await this._sendOrPatchCaseCard(
         latest,
         buildErrorCard({
           caseId,
           title: '快速查代码失败',
-          errorMessage: formatUserError(err),
+          errorMessage: formatUserError(err, { allowIdeHandoff: canOfferHandoff }),
           sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
-          showHandoffButton: this._canOfferHandoffForCase(latest, repo),
+          showHandoffButton: canOfferHandoff,
         }),
         { syncContext }
       );
@@ -2372,16 +2376,29 @@ export class CopilotOrchestrator {
       return caseData;
     } catch (err) {
       this.logger.error?.(`[Orchestrator] Direct ~ Handoff ${caseId} failed:`, err?.message || err);
-      this.db.updateCase(caseId, { state: CASE_STATES.ERROR });
+      const updated = this.db.updateCase(caseId, {
+        state: CASE_STATES.ERROR,
+        ...(selectedBranchSnapshot
+          ? {
+              payload: {
+                ...(caseData.payload || {}),
+                selectedBranchRef: selectedBranchSnapshot.ref,
+                selectedBranch: selectedBranchSnapshot,
+              },
+            }
+          : {}),
+      });
       this.db.appendAudit(caseId, 'tilde_handoff_error', err?.message || String(err));
+      const latest = updated || caseData;
+      const canOfferHandoff = this._canOfferHandoffForCase(latest, repo);
       await this._sendOrPatchCaseCard(
-        caseData,
+        latest,
         buildErrorCard({
           caseId,
           title: 'IDE 深度排查交接失败',
-          errorMessage: formatUserError(err),
-          sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
-          showHandoffButton: this._canOfferHandoffForCase(caseData, repo),
+          errorMessage: formatUserError(err, { allowIdeHandoff: canOfferHandoff }),
+          sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
+          showHandoffButton: canOfferHandoff,
         }),
         { syncContext }
       );
@@ -2519,15 +2536,16 @@ export class CopilotOrchestrator {
       );
       this.db.updateCase(targetId, { state: CASE_STATES.ERROR });
       this.db.appendAudit(targetId, 'quoted_reply_error', err?.message || String(err));
+      const canOfferHandoff = this._canOfferHandoffForCase(latest);
       await this._sendOrPatchCaseCard(
         latest,
         buildErrorCard({
           caseId: targetId,
           title,
-          errorMessage: formatUserError(err),
+          errorMessage: formatUserError(err, { allowIdeHandoff: canOfferHandoff }),
           sourceAppLink: latest.source_app_link || '',
           sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
-          showHandoffButton: this._canOfferHandoffForCase(latest),
+          showHandoffButton: canOfferHandoff,
         })
       );
       return this.db.getCase(targetId);
@@ -3068,7 +3086,7 @@ export class CopilotOrchestrator {
         buildErrorCard({
           caseId,
           title: '查找会话处理失败',
-          errorMessage: formatUserError(err),
+          errorMessage: formatUserError(err, { allowIdeHandoff: false }),
           sourceAppLink: latest.source_app_link || '',
           sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
         })
@@ -3102,7 +3120,7 @@ export class CopilotOrchestrator {
         buildErrorCard({
           caseId,
           title: '查找会话对象失败',
-          errorMessage: formatUserError(res.error || errMsg),
+          errorMessage: formatUserError(res.error || errMsg, { allowIdeHandoff: false }),
           sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
         })
       );
@@ -3902,15 +3920,16 @@ export class CopilotOrchestrator {
       this.logger.error?.(`[Orchestrator] Case ${caseId} flush failed:`, err?.message || err);
       this.db.updateCase(caseId, { state: CASE_STATES.ERROR });
       this.db.appendAudit(caseId, 'error', err?.message || String(err));
+      const canOfferHandoff = this._canOfferHandoffForCase(latest);
       await this._sendOrPatchCaseCard(
         latest,
         buildErrorCard({
           caseId,
           title: '消息处理失败',
-          errorMessage: formatUserError(err),
+          errorMessage: formatUserError(err, { allowIdeHandoff: canOfferHandoff }),
           sourceAppLink: latest.source_app_link || '',
           sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
-          showHandoffButton: this._canOfferHandoffForCase(latest),
+          showHandoffButton: canOfferHandoff,
         })
       );
       return this.db.getCase(caseId);
@@ -4122,6 +4141,9 @@ export class CopilotOrchestrator {
       payload.recommendedRepoId ||
       actionValue.repoId ||
       caseData.repo_id ||
+      (Array.isArray(caseData.triage?.recommended_repo_ids)
+        ? caseData.triage.recommended_repo_ids[0]
+        : '') ||
       '';
     const repos = this._reloadReposSafe();
     const repo = repos.find((r) => r.id === targetRepoId);
@@ -4919,7 +4941,7 @@ export class CopilotOrchestrator {
               buildErrorCard({
                 caseId: caseData.case_id,
                 title: '查找会话处理失败',
-                errorMessage: formatUserError(err),
+                errorMessage: formatUserError(err, { allowIdeHandoff: false }),
                 sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
               })
             );
@@ -4988,7 +5010,7 @@ export class CopilotOrchestrator {
               buildErrorCard({
                 caseId: caseData.case_id,
                 title: '查找会话处理失败',
-                errorMessage: formatUserError(err),
+                errorMessage: formatUserError(err, { allowIdeHandoff: false }),
                 sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
               })
             );
@@ -5240,7 +5262,7 @@ export class CopilotOrchestrator {
               buildErrorCard({
                 caseId: taskCase.case_id,
                 title: '创建飞书任务失败',
-                errorMessage: formatUserError(err),
+                errorMessage: formatUserError(err, { allowIdeHandoff: false }),
                 sourceLabel: formatCaseSourceLabel(taskCase, this.config.ownerOpenId),
               })
             );
@@ -5890,12 +5912,15 @@ export class CopilotOrchestrator {
           let nextNotes = String(payload.ownerNotes || '').trim();
 
           if (fromDirectContext) {
+            const firstTriageRepoId = Array.isArray(caseData.triage?.recommended_repo_ids)
+              ? caseData.triage.recommended_repo_ids[0]
+              : '';
             const targetRepoId =
               actionValue.repoId ||
               caseData.repo_id ||
               payload.selectedRepoId ||
               payload.recommendedRepoId ||
-              caseData.triage?.recommended_repo_id ||
+              firstTriageRepoId ||
               '';
             const repos = this._reloadReposSafe();
             repo = repos.find((r) => r.id === targetRepoId) || null;
@@ -5909,8 +5934,15 @@ export class CopilotOrchestrator {
             targetBranch = payload.selectedBranch || null;
             if (repo && (!targetBranch || !targetBranch.ref)) {
               const branches = await this.gitManager.listRepoBranches(repo.path).catch(() => []);
-              const checkedOut = branches.find((b) => b.isCheckedOut) || branches[0] || null;
-              targetBranch = checkedOut;
+              const savedRef = String(payload.selectedBranchRef || '').trim();
+              const matchedSaved = savedRef
+                ? branches.find(
+                    (b) =>
+                      b.ref === savedRef || b.refShort === savedRef || b.shortName === savedRef
+                  )
+                : null;
+              targetBranch =
+                matchedSaved || branches.find((b) => b.isCheckedOut) || branches[0] || null;
             }
             if (!repo || !targetBranch?.ref) {
               const resolved = await this._resolveApprovalRepoAndBranch(caseData, {
@@ -6832,15 +6864,16 @@ export class CopilotOrchestrator {
         action,
         message: err?.message || String(err),
       });
+      const canOfferHandoff = this._canOfferHandoffForCase(latest);
       await this._sendOrPatchCaseCard(
         latest,
         buildErrorCard({
           caseId,
           title: '操作执行失败',
-          errorMessage: formatUserError(err),
+          errorMessage: formatUserError(err, { allowIdeHandoff: canOfferHandoff }),
           sourceAppLink,
           sourceLabel: formatCaseSourceLabel(latest, this.config.ownerOpenId),
-          showHandoffButton: this._canOfferHandoffForCase(latest),
+          showHandoffButton: canOfferHandoff,
         }),
         { syncContext, toast: { type: 'error', content: '操作未能完成，请查看卡片说明' } }
       );

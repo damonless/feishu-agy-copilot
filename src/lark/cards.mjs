@@ -806,14 +806,14 @@ const CONFIDENCE_LABELS = Object.freeze({
   MEDIUM: '需核实',
   LOW: '仅供参考',
   VERY_LOW: '仅供参考',
-  'VERY LOW': '仅供参考',
   UNKNOWN: '待确认',
 });
 
 function formatConfidenceLabel(confidence) {
   const raw = String(confidence ?? '').trim();
   if (!raw) return '';
-  return CONFIDENCE_LABELS[raw.toUpperCase()] || raw;
+  const normalized = raw.toUpperCase().replace(/[\s-]+/g, '_');
+  return CONFIDENCE_LABELS[normalized] || raw;
 }
 
 export function buildReplyReviewCard({

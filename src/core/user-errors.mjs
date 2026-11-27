@@ -12,7 +12,7 @@ function stripSensitivePaths(text) {
     .trim();
 }
 
-export function formatUserError(err, { context = '' } = {}) {
+export function formatUserError(err, { context = '', allowIdeHandoff = true } = {}) {
   const raw =
     typeof err === 'string'
       ? err.trim()
@@ -23,16 +23,21 @@ export function formatUserError(err, { context = '' } = {}) {
     err?.isTimeout ||
     /timed?\s*out|timeout|etimedout/i.test(lower)
   ) {
-    return context === 'direct_chat'
-      ? '这次响应超时了，可以稍后再发一次，或发 /new 开启新对话。'
-      : '本次处理超时了，可以点击「重试分析」；如果是复杂跨模块问题，建议点击「转本机 IDE 深查」。';
+    if (context === 'direct_chat') {
+      return '这次响应超时了，可以稍后再发一次，或发 /new 开启新对话。';
+    }
+    return allowIdeHandoff
+      ? '本次处理超时了，可以点击「重试分析」；如果是复杂跨模块问题，建议点击「转本机 IDE 深查」。'
+      : '本次处理超时了，可以点击「重试分析」或精简问题后重试。';
   }
 
   if (
     err?.name === 'DeniedActionsError' ||
     /denied_actions/i.test(lower)
   ) {
-    return '本次只读排查触及安全边界未能完成，建议点击「转本机 IDE 深查」在本地继续排查。';
+    return allowIdeHandoff
+      ? '本次只读排查触及安全边界未能完成，建议点击「转本机 IDE 深查」在本地继续排查。'
+      : '本次只读检索触及安全边界未能完成，请精简问题范围后点击「重试分析」。';
   }
 
   if (
@@ -70,7 +75,9 @@ export function formatUserError(err, { context = '' } = {}) {
   }
 
   if (/too large|exceeded.*max|maxbuffer|过大/i.test(lower)) {
-    return '文件或输出内容超出处理上限，建议精简内容或改用「转本机 IDE 深查」。';
+    return allowIdeHandoff
+      ? '文件或输出内容超出处理上限，建议精简内容或改用「转本机 IDE 深查」。'
+      : '文件或输出内容超出处理上限，建议精简内容后重试。';
   }
 
   if (/disposed|cancelled|canceled/i.test(lower)) {
