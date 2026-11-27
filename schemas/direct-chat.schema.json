@@ -3,7 +3,7 @@
   "properties": {
     "reply": {
       "type": "string",
-      "description": "Concise, natural Chinese plain-text reply to the owner without confidence tags, internal meta notes, or local file paths."
+      "description": "Concise, natural Chinese plain-text colleague reply (40-150 chars for simple answers). Strictly forbidden: Markdown headings/bold asterisks (**), customer-service boilerplate, confidence tags, internal meta notes, or local file paths."
     }
   },
   "required": ["reply"]

@@ -51,11 +51,11 @@ afterEach(() => {
 });
 
 describe('extractSearchKeywords', () => {
-  it('maps Chinese inverter/UPS terms to ASCII stems and rejects unsafe CLI/shell tokens and om_* IDs', () => {
+  it('maps Chinese inverter/UPS terms to ASCII stems, prioritizes exact fault codes as Bucket 0, and rejects unsafe CLI/shell tokens and om_* IDs', () => {
     const keywords = extractSearchKeywords(
       '请排查 软启 告警 E03 --open-files-in-pager=calc -e foo|bar $PATH ;whoami om_abc123456 https://x.feishu.cn/docx/123'
     );
-    assert.deepEqual(keywords, ['SoftStart', 'Soft', 'Fault', 'Warn', 'Alarm', 'E03']);
+    assert.deepEqual(keywords, ['E03', 'SoftStart', 'Soft', 'Fault', 'Warn', 'Alarm']);
 
     for (const kw of keywords) {
       assert.match(kw, /^[A-Za-z0-9_]{2,32}$/);
@@ -242,5 +242,50 @@ describe('buildRepoReadOnlyIndex', () => {
     assert.equal(await buildRepoReadOnlyIndex({ worktreePath: nonGitDir, queryText: '软启' }), '');
     assert.equal(await buildRepoReadOnlyIndex({ worktreePath: missingDir, queryText: '软启' }), '');
     assert.equal(await buildRepoReadOnlyIndex({ worktreePath: '' }), '');
+  });
+
+  it('prioritizes exact fault codes and C identifiers (Bucket 0) ahead of broad Chinese stems (Bucket 1) and runs git grep with bounded concurrency <= 4', async () => {
+    const keywords = extractSearchKeywords(
+      'alpha beta gamma delta epsilon zeta 过压 过流 电池 温度 E03 Fault_BusOVP'
+    );
+    assert.equal(keywords[0], 'E03');
+    assert.equal(keywords[1], 'Fault_BusOVP');
+    assert.ok(keywords.length <= 10);
+
+    // Verify bounded concurrency <= 4 during git grep fan-out
+    const dir = makeTempDir('feishu-conc-idx-');
+    let activeGreps = 0;
+    let maxObservedGreps = 0;
+    const mockSpawn = (bin, args) => {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => {};
+      const isLs = args.includes('ls-files');
+      const isGrep = args.includes('grep');
+      if (isGrep) {
+        activeGreps += 1;
+        if (activeGreps > maxObservedGreps) maxObservedGreps = activeGreps;
+      }
+      setTimeout(() => {
+        if (isLs) {
+          child.stdout.end('App/main.c\n');
+          child.emit('close', 0);
+        } else {
+          if (isGrep) activeGreps -= 1;
+          child.stdout.end('');
+          child.emit('close', 1);
+        }
+      }, 15);
+      return child;
+    };
+
+    await buildRepoReadOnlyIndex({
+      worktreePath: dir,
+      queryText: 'E03 Fault_BusOVP VbusBoost GridRelay 过压 过流 电池 温度 逆变 软启',
+      spawnFn: mockSpawn,
+    });
+    assert.ok(maxObservedGreps >= 2, `expected concurrent grep execution, got ${maxObservedGreps}`);
+    assert.ok(maxObservedGreps <= 4, `expected grep concurrency <= 4, got ${maxObservedGreps}`);
   });
 });

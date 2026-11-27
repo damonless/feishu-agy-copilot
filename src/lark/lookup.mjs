@@ -6,6 +6,7 @@ import {
   collectResourcesFromMessage,
   extractFeishuDocUrls,
   extractFeishuSheetOrBaseUrls,
+  extractFeishuUnsupportedCloudUrls,
   hasFeishuCloudLink,
   getCreateTimeMs,
   getMessagePosition,
@@ -198,10 +199,17 @@ export function parseDmCommand(rawText, repos = []) {
     return { kind: 'empty' };
   }
 
-  // 1. Slash commands: /status, /repos, /auth, /help, /new (supports fullwidth ／)
-  const slashMatch = trimmed.match(/^[/／](status|repos|auth|help|new)(?:\s|$)/i);
+  // 1. Slash commands: /status, /repos, /auth, /help, /new (plus /clear, /reset aliases; supports fullwidth ／)
+  const slashMatch = trimmed.match(/^[/／](status|repos|auth|help|new|clear|reset)(?:\s|$)/i);
   if (slashMatch) {
-    return { kind: 'slash', command: `/${slashMatch[1].toLowerCase()}` };
+    const rawCmd = slashMatch[1].toLowerCase();
+    const normalizedCmd = rawCmd === 'clear' || rawCmd === 'reset' ? 'new' : rawCmd;
+    return { kind: 'slash', command: `/${normalizedCmd}` };
+  }
+  // Unknown slash command guard: single leading slash command like "/foo" (excluding paths like "/usr/bin/foo")
+  const unknownSlashMatch = trimmed.match(/^[/／]([A-Za-z][A-Za-z0-9_-]{0,24})(?:\s|$)/);
+  if (unknownSlashMatch && !/^[/／][^/\s]+\//.test(trimmed)) {
+    return { kind: 'unknown_slash', command: `/${unknownSlashMatch[1].toLowerCase()}` };
   }
 
   // Anti-false-trigger guard: pure symbol/punctuation strings of length >= 2
@@ -337,11 +345,47 @@ function mapChatCandidate(c, fallbackLabel) {
   };
 }
 
+export function rankLookupCandidates(candidates = [], recentContacts = []) {
+  const list = Array.isArray(candidates) ? [...candidates] : [];
+  if (list.length <= 1) return list;
+
+  const recentRank = new Map();
+  if (Array.isArray(recentContacts)) {
+    recentContacts.forEach((rc, idx) => {
+      if (!rc) return;
+      const score = recentContacts.length - idx;
+      if (rc.chatId && !recentRank.has(`chat:${rc.chatId}`)) {
+        recentRank.set(`chat:${rc.chatId}`, score);
+      }
+      if (rc.userId && !recentRank.has(`user:${rc.userId}`)) {
+        recentRank.set(`user:${rc.userId}`, score);
+      }
+    });
+  }
+
+  return list
+    .map((candidate, idx) => {
+      const selectable = candidate.kind === 'group' || Boolean(candidate.chatId);
+      const rcScore =
+        (candidate.chatId && recentRank.get(`chat:${candidate.chatId}`)) ||
+        (candidate.userId && recentRank.get(`user:${candidate.userId}`)) ||
+        0;
+      return { candidate, idx, selectable, rcScore };
+    })
+    .sort((a, b) => {
+      if (a.selectable !== b.selectable) return a.selectable ? -1 : 1;
+      if (b.rcScore !== a.rcScore) return b.rcScore - a.rcScore;
+      return a.idx - b.idx;
+    })
+    .map((entry) => entry.candidate);
+}
+
 export async function resolveLookupTarget({
   targetQuery,
   explicitGroup = false,
   larkCli,
   uatQueue,
+  recentContacts = [],
 } = {}) {
   const query = String(targetQuery ?? '').trim();
   if (!query) return { status: 'not_found' };
@@ -369,16 +413,56 @@ export async function resolveLookupTarget({
 
     if (users.length === 1) {
       const target = mapUserCandidate(users[0], query);
-      return target.chatId
-        ? { status: 'resolved', target }
-        : { status: 'no_p2p', target };
+      if (target.chatId) {
+        return { status: 'resolved', target };
+      }
+      // Automatic group fallback when the colleague has no direct p2p chat record
+      if (larkCli?.searchChats) {
+        const chatRes = await runUat(() =>
+          larkCli.searchChats({
+            query,
+            disableSearchByUser: true,
+            searchTypes: 'private,public_joined,external',
+            pageSize: 10,
+          })
+        );
+        if (chatRes?.ok) {
+          const chats = unwrapChats(chatRes);
+          if (chats.length === 1) {
+            return {
+              status: 'resolved',
+              target: mapChatCandidate(chats[0], query),
+              fallbackFromNoP2p: true,
+              noP2pUser: target,
+            };
+          }
+          if (chats.length > 1) {
+            const rankedChats = rankLookupCandidates(
+              chats.map((c) => mapChatCandidate(c, query)),
+              recentContacts
+            );
+            return {
+              status: 'ambiguous',
+              targetKind: 'group',
+              candidates: rankedChats.slice(0, 8),
+              fallbackFromNoP2p: true,
+              noP2pUser: target,
+            };
+          }
+        }
+      }
+      return { status: 'no_p2p', target };
     }
 
     if (users.length > 1) {
+      const rankedUsers = rankLookupCandidates(
+        users.map((u) => mapUserCandidate(u, query)),
+        recentContacts
+      );
       return {
         status: 'ambiguous',
         targetKind: 'p2p',
-        candidates: users.slice(0, 8).map((u) => mapUserCandidate(u, query)),
+        candidates: rankedUsers.slice(0, 8),
       };
     }
   }
@@ -400,10 +484,14 @@ export async function resolveLookupTarget({
       return { status: 'resolved', target: mapChatCandidate(chats[0], query) };
     }
     if (chats.length > 1) {
+      const rankedChats = rankLookupCandidates(
+        chats.map((c) => mapChatCandidate(c, query)),
+        recentContacts
+      );
       return {
         status: 'ambiguous',
         targetKind: 'group',
-        candidates: chats.slice(0, 8).map((c) => mapChatCandidate(c, query)),
+        candidates: rankedChats.slice(0, 8),
       };
     }
   }
@@ -631,7 +719,11 @@ export async function materializeSelectedWindow({
 
   const sheetOrBaseUrls = extractFeishuSheetOrBaseUrls(combinedText);
   for (const url of sheetOrBaseUrls) {
-    warnings.push(`检测到飞书表格/多维表格链接（暂未自动读取）：${url}`);
+    warnings.push(`检测到飞书表格/多维表格链接（暂不支持自动读取，建议截图或导出为 .xlsx/.csv 发送）：${url}`);
+  }
+  const unsupportedCloudUrls = extractFeishuUnsupportedCloudUrls(combinedText);
+  for (const url of unsupportedCloudUrls) {
+    warnings.push(`检测到飞书云盘/幻灯片/思维笔记链接（暂不支持自动读取，建议截图或粘贴正文）：${url}`);
   }
 
   const docUrls = extractFeishuDocUrls(combinedText).slice(0, 2);

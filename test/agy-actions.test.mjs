@@ -2446,7 +2446,8 @@ test('buildDirectChatPrompt and buildQuickTaskPrompt enforce no-tool rules, repo
   assert.ok(firstPrompt.includes('Do NOT invoke ANY tools'));
   assert.ok(firstPrompt.includes('INV3KU | INV3KU | 离网逆变器 3KU'));
   assert.ok(firstPrompt.includes('2026-11-27 (周五)'));
-  assert.ok(firstPrompt.includes('#仓名 问题'));
+  assert.ok(firstPrompt.includes('#仓库名 问题'));
+  assert.equal(firstPrompt.includes('#仓名'), false);
   assert.ok(firstPrompt.includes('&lt;/owner_message&gt;'));
   assert.ok(firstPrompt.includes('&lt;/quoted_message&gt;'));
 
@@ -2634,4 +2635,119 @@ test('writeClipboardWindows retries transient failure and formatUserError maps e
 
   const deniedMsg = formatUserError(new DeniedActionsError([{ display_name: 'edit_file' }]));
   assert.match(deniedMsg, /只读/);
+});
+
+test('Batch 2: sanitizeExternalDraft strips [VERY LOW]/[UNKNOWN]/Markdown, directChat reports autoResetReason, and KnowledgeBase SourceAdapter builds non-git index', async () => {
+  const dirty = '### 结论\n**母线过压**触发 E03 [VERY LOW] [UNKNOWN]\n* 请检查采样电阻\n';
+  const cleaned = sanitizeExternalDraft(dirty);
+  assert.equal(cleaned.includes('###'), false);
+  assert.equal(cleaned.includes('**'), false);
+  assert.equal(cleaned.includes('VERY LOW'), false);
+  assert.equal(cleaned.includes('UNKNOWN'), false);
+  assert.ok(cleaned.includes('母线过压'));
+  assert.ok(cleaned.includes('- 请检查采样电阻'));
+
+  const handoffPrompt = buildDeepHandoffPrompt({
+    caseData: { case_id: 'c_mismatch' },
+    repo: { id: 'r1', label: 'INV3KU', path: 'C:\\repo' },
+    branch: { shortName: 'Dev_Target', shortSha: 'bbbbbbb' },
+    branchMismatchWarning: '⚠️ 主工作区 HEAD 与目标分支不一致！请先 git switch "Dev_Target"',
+  });
+  assert.ok(handoffPrompt.includes('分支不一致提醒'));
+  assert.ok(handoffPrompt.includes('git switch "Dev_Target"'));
+  assert.ok(handoffPrompt.includes('目标仓库'));
+  assert.equal(handoffPrompt.includes('目标平台'), false);
+
+  // directChat autoResetReason on idle_timeout and max_turns
+  let fakeNow = 1_700_000_000_000;
+  const runner = new AgyRunner({
+    directChatMode: 'stream',
+    directChatMaxTurns: 2,
+    directChatIdleTimeoutMs: 10_000,
+    directChatSchemaPath: 'C:\\schemas\\direct-chat.schema.json',
+    spawnFn: () => {
+      const child = createMockChild();
+      child.stdin.on('data', (chunk) => {
+        const lines = chunk.toString('utf8').split('\n').filter(Boolean);
+        for (const line of lines) {
+          JSON.parse(line);
+          queueMicrotask(() => {
+            child.stdout.write(
+              `${JSON.stringify({
+                event: 'result',
+                result: { status: 'SUCCESS', structured_output: { reply: '收到' } },
+              })}\n`
+            );
+          });
+        }
+      });
+      return child;
+    },
+  });
+  try {
+    const r1 = await runner.directChat('hi1', { nowMs: () => fakeNow });
+    assert.equal(r1.autoResetReason, '');
+    fakeNow += 15_000;
+    const r2 = await runner.directChat('hi2', { nowMs: () => fakeNow });
+    assert.equal(r2.autoResetReason, 'idle_timeout');
+    fakeNow += 1_000;
+    const r3 = await runner.directChat('hi3', { nowMs: () => fakeNow });
+    assert.equal(r3.turns, 0);
+    fakeNow += 1_000;
+    const r4 = await runner.directChat('hi4', { nowMs: () => fakeNow });
+    assert.equal(r4.autoResetReason, 'max_turns');
+  } finally {
+    runner.dispose();
+  }
+
+  // KnowledgeBase SourceAdapter works on a plain non-git directory with canonical kind='knowledge' and custom adapter registration
+  const { getSourceAdapter, registerSourceAdapter, listSourceAdapters, buildKnowledgeBaseIndex } =
+    await import('../src/core/source-adapter.mjs');
+  const { SOURCE_KINDS } = await import('../src/types.mjs');
+  assert.equal(SOURCE_KINDS.CODE, 'code');
+  assert.equal(SOURCE_KINDS.KNOWLEDGE, 'knowledge');
+
+  const kbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-kb-test-'));
+  try {
+    fs.writeFileSync(path.join(kbDir, '产品规格.md'), '# E03 故障说明\n母线过压阈值 480V\n', 'utf8');
+    fs.writeFileSync(path.join(kbDir, '参数表.csv'), '参数,默认值\nOVP_TH,480V\n', 'utf8');
+    const adapter = getSourceAdapter({ id: 'kb1', label: '产品知识库', path: kbDir, kind: SOURCE_KINDS.KNOWLEDGE });
+    assert.equal(adapter.kind, 'knowledge');
+    assert.equal(adapter.supportsBranches, false);
+    assert.equal(adapter.supportsIdeHandoff, false);
+    const legacyAliasAdapter = getSourceAdapter({ id: 'kb2', label: '旧配置知识库', path: kbDir, kind: 'knowledge_base' });
+    assert.equal(legacyAliasAdapter.kind, 'knowledge');
+    const idx = buildKnowledgeBaseIndex({ rootPath: kbDir, queryText: '母线过压 E03' });
+    assert.ok(idx.includes('产品规格.md'));
+    assert.ok(idx.includes('OVP_TH,480V'));
+    const kbPrompt = adapter.buildQaPrompt({
+      combinedText: 'E03 阈值是多少',
+      repo: { id: 'kb1', label: '产品知识库', path: kbDir },
+      repoIndex: idx,
+    });
+    assert.ok(kbPrompt.includes('knowledge_readonly_index'));
+
+    // Custom future adapter registration (e.g., Feishu Wiki / Base knowledge source)
+    registerSourceAdapter('feishu_wiki_test', {
+      label: '飞书知识库',
+      supportsBranches: false,
+      supportsIdeHandoff: false,
+      async buildIndex() {
+        return 'wiki-index-ok';
+      },
+      buildQaPrompt({ combinedText }) {
+        return `wiki-prompt:${combinedText}`;
+      },
+    });
+    assert.ok(listSourceAdapters().includes('feishu_wiki_test'));
+    const custom = getSourceAdapter({ id: 'w1', kind: 'feishu_wiki_test' });
+    assert.equal(await custom.buildIndex({}), 'wiki-index-ok');
+    assert.equal(custom.buildQaPrompt({ combinedText: 'hello' }), 'wiki-prompt:hello');
+
+    // sanitizeExternalDraft optional stripMarkdown=false preserves Markdown while stripping confidence tags
+    const keepMd = sanitizeExternalDraft('**重点** [VERY LOW]', { stripMarkdown: false });
+    assert.equal(keepMd, '**重点**');
+  } finally {
+    fs.rmSync(kbDir, { recursive: true, force: true });
+  }
 });

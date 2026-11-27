@@ -45,6 +45,15 @@ export function extractFeishuSheetOrBaseUrls(text) {
   return extractUrlsByRegex(text, FEISHU_SHEET_BASE_URL_RE);
 }
 
+const FEISHU_UNSUPPORTED_CLOUD_URL_RE = new RegExp(
+  `https?:\\/\\/${FEISHU_HOST_PATTERN}\\/(?:[^/\\s<>"'\`|()[\\]{}（）【】《》“”‘’，。；：！？、]+\\/)*(?:slides|mindnotes|file|drive\\/folder|docs)\\/${URL_BOUNDARY}+`,
+  'gi'
+);
+
+export function extractFeishuUnsupportedCloudUrls(text) {
+  return extractUrlsByRegex(text, FEISHU_UNSUPPORTED_CLOUD_URL_RE);
+}
+
 export function hasFeishuCloudLink(text) {
   return extractUrlsByRegex(text, FEISHU_CLOUD_DOC_URL_RE).length > 0;
 }
@@ -639,7 +648,11 @@ export async function enrichIncomingBatch({
   const warnings = [];
   const sheetOrBaseUrls = extractFeishuSheetOrBaseUrls(combinedText);
   for (const url of sheetOrBaseUrls) {
-    warnings.push(`检测到飞书表格/多维表格链接（暂未自动读取）：${url}`);
+    warnings.push(`检测到飞书表格/多维表格链接（暂不支持自动读取，建议截图或导出为 .xlsx/.csv 发送）：${url}`);
+  }
+  const unsupportedCloudUrls = extractFeishuUnsupportedCloudUrls(combinedText);
+  for (const url of unsupportedCloudUrls) {
+    warnings.push(`检测到飞书云盘/幻灯片/思维笔记链接（暂不支持自动读取，建议截图或粘贴正文）：${url}`);
   }
 
   // 3. Extract /docx/ and /wiki/ URLs and fetch markdown excerpts (capped at 4000 chars, max 2 docs)

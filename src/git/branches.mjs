@@ -351,7 +351,12 @@ function truncateMiddlePreserveAffixes(prefix, body, suffix, maxLen = MAX_OPTION
     return Array.from(full).slice(0, maxLen).join('');
   }
   const bodyChars = Array.from(body);
-  const truncatedBody = `${bodyChars.slice(0, availableForBody - 1).join('')}…`;
+  if (availableForBody <= 4) {
+    return `${prefix}${bodyChars.slice(0, availableForBody - 1).join('')}…${suffix}`;
+  }
+  const headLen = Math.max(1, Math.ceil((availableForBody - 1) * 0.6));
+  const tailLen = Math.max(1, availableForBody - 1 - headLen);
+  const truncatedBody = `${bodyChars.slice(0, headLen).join('')}…${bodyChars.slice(-tailLen).join('')}`;
   return `${prefix}${truncatedBody}${suffix}`;
 }
 
@@ -455,6 +460,7 @@ export function rankBranchCandidates(
 
   const exactMatches = [];
   const strongHintMatches = [];
+  const contextMatches = [];
 
   const scored = branches.map((branch, idx) => {
     const shortLower = branch.shortName.toLowerCase();
@@ -496,8 +502,18 @@ export function rankBranchCandidates(
       strongHintMatches.push(branch);
     }
 
-    if (contextTokens.some((tok) => shortLower.includes(tok) || refShortLower.includes(tok))) {
+    const branchCjkSegments = branch.shortName.match(/[\u4e00-\u9fa5]{2,}/g) || [];
+    const hasCjkContextMatch =
+      typeof contextText === 'string' &&
+      contextText.length > 0 &&
+      branchCjkSegments.some((seg) => contextText.includes(seg));
+    const hasTokenContextMatch = contextTokens.some(
+      (tok) => shortLower.includes(tok) || refShortLower.includes(tok)
+    );
+
+    if (hasCjkContextMatch || hasTokenContextMatch) {
       score += 150;
+      contextMatches.push(branch);
     }
 
     if (branch.isCheckedOut) {
@@ -571,11 +587,16 @@ export function rankBranchCandidates(
     branch: item.branch,
   }));
 
+  const uniqueContextBranch =
+    !autoSelectedBranch && contextMatches.length === 1 ? contextMatches[0] : null;
+
   return {
     options,
     ranked: scored.map((item) => item.branch),
     autoSelectedRef,
     autoSelectedBranch,
+    uniqueContextBranch,
+    contextMatchedCount: contextMatches.length,
     defaultSelectedRef,
     defaultSelectedBranch,
     defaultSelectedReason,

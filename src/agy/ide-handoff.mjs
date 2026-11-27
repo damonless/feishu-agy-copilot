@@ -112,6 +112,7 @@ export function buildDeepHandoffPrompt({
   branch = null,
   ownerNotes = '',
   focusHint = '',
+  branchMismatchWarning = '',
 } = {}) {
   const caseId = caseData?.case_id || caseData?.caseId || 'unknown-case';
   const payload = caseData?.payload && typeof caseData.payload === 'object' ? caseData.payload : {};
@@ -149,10 +150,17 @@ export function buildDeepHandoffPrompt({
     '',
     '## 目标仓库与分支',
     `- **Case ID**: \`${caseId}\``,
-    `- **目标平台**: \`${repoLabel}\`${repo?.id ? ` (id: \`${repo.id}\`)` : ''}`,
+    `- **目标仓库**: \`${repoLabel}\`${repo?.id ? ` (id: \`${repo.id}\`)` : ''}`,
     `- **仓库根目录**: \`${repoPath || '(未配置)'}\``,
     `- **工程子目录 (projectPath)**: \`${resolvedProjectPath || '(未配置)'}\` (subdir: \`${effectiveSubdir}\`)`,
     `- **目标分支**: \`${branchLine}\``,
+  ];
+
+  if (branchMismatchWarning && String(branchMismatchWarning).trim()) {
+    sections.push('', '## ⚠️ 分支不一致提醒', String(branchMismatchWarning).trim());
+  }
+
+  sections.push(
     '',
     '## 诉求摘要',
     `- **问题背景**: ${problemSummary}`,
@@ -161,8 +169,8 @@ export function buildDeepHandoffPrompt({
     '## 同事原始对话与上下文',
     `${fence}text`,
     rawCombined,
-    fence,
-  ];
+    fence
+  );
 
   if (attachmentLines) {
     sections.push('', '## 本地附件路径', attachmentLines);
@@ -176,7 +184,7 @@ export function buildDeepHandoffPrompt({
     '',
     '## 深度排查指令（Antigravity IDE）',
     `请打开并针对 \`${resolvedProjectPath || repoPath || repoLabel}\` 执行深度只读根因排查：`,
-    `1. 先使用 \`evo_search\` / \`evo_inspect\`（显式传入 \`workspace: "${resolvedProjectPath || repoPath}"\`）检索该工程 \`.evo/\` 中的历史根因与平台规约。`,
+    `1. 先使用 \`evo_search\` / \`evo_inspect\`（显式传入 \`workspace: "${resolvedProjectPath || repoPath}"\`）检索该工程 \`.evo/\` 中的历史根因与仓库规约。`,
     `2. 使用 \`codegraph_explore\`（显式传入 \`projectPath: "${resolvedProjectPath || repoPath}"\`）定位关键调用链与 \`.codegraph/\` 符号拓扑，再结合 \`read_file\` 精读相关固件源码与 \`#ifdef\` 条件编译分支。`,
     '3. 输出源码实锤（精确到文件与行号）、保护/控制链分析、假设边界，以及可直接回复飞书同事的专业中文答复草稿。'
   );

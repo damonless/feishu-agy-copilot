@@ -775,4 +775,53 @@ test('parseDmCommand guards Markdown headings and repeated pure-symbol strings i
     kind: 'code_qa_auto',
     question: '软启时间是多少？',
   });
+
+  // Batch 2: /clear & /reset aliases -> /new, unknown slash guard (excluding file paths)
+  assert.deepEqual(parseDmCommand('/clear', repos), { kind: 'slash', command: '/new' });
+  assert.deepEqual(parseDmCommand('／reset', repos), { kind: 'slash', command: '/new' });
+  assert.deepEqual(parseDmCommand('/foobar', repos), { kind: 'unknown_slash', command: '/foobar' });
+  assert.equal(parseDmCommand('/usr/bin/node 报错了', repos).kind, 'direct_chat');
+});
+
+test('Batch 2 resolveLookupTarget auto-falls back to group chats when colleague has no_p2p', async () => {
+  const uatQueue = createPassthroughUatQueue();
+  const mockCli = {
+    async searchUsers() {
+      return {
+        ok: true,
+        data: { ok: true, data: { users: [{ open_id: 'ou_no_p2p_2', localized_name: '赵六' }] } },
+      };
+    },
+    async searchChats() {
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          data: {
+            items: [{ chat_id: 'oc_grp_zhaoliu', name: '赵六技术支持群', chat_status: 'normal' }],
+          },
+        },
+      };
+    },
+  };
+  const res = await resolveLookupTarget({ targetQuery: '赵六', larkCli: mockCli, uatQueue });
+  assert.equal(res.status, 'resolved');
+  assert.equal(res.target.kind, 'group');
+  assert.equal(res.target.chatId, 'oc_grp_zhaoliu');
+  assert.equal(res.fallbackFromNoP2p, true);
+});
+
+test('Batch 2 rankLookupCandidates prioritizes selectable candidates and recentContacts order', async () => {
+  const { rankLookupCandidates } = await import('../src/lark/lookup.mjs');
+  const raw = [
+    { kind: 'p2p', chatId: '', userId: 'ou_nop2p', label: '张无私聊' },
+    { kind: 'p2p', chatId: 'oc_other', userId: 'ou_other', label: '张普通' },
+    { kind: 'p2p', chatId: 'oc_recent', userId: 'ou_recent', label: '张常联系' },
+  ];
+  const recentContacts = [{ kind: 'p2p', chatId: 'oc_recent', userId: 'ou_recent', label: '张常联系' }];
+  const ranked = rankLookupCandidates(raw, recentContacts);
+  assert.deepEqual(
+    ranked.map((c) => c.userId),
+    ['ou_recent', 'ou_other', 'ou_nop2p']
+  );
 });

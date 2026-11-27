@@ -3,7 +3,7 @@
   "properties": {
     "internal_analysis": {
       "type": "string",
-      "description": "Internal technical root-cause analysis for the owner, citing files, symbols, and uncertainty."
+      "description": "Concise 3-part internal technical analysis for the owner (<= 300 Chinese chars: 结论 / 依据 / 边界), citing files, symbols, and uncertainty."
     },
     "evidence_files": {
       "type": "array",
@@ -14,7 +14,7 @@
     },
     "external_reply_draft": {
       "type": "string",
-      "description": "Polite, professional Chinese reply ready to send to the colleague. Strictly FORBIDDEN to include [置信度:...], file:/// URLs, or internal meta notes."
+      "description": "Direct, natural Chinese plain-text reply in colleague tone (40-150 chars for simple questions, <= 650 for complex ones). Strictly FORBIDDEN: Markdown headings/bold (**), customer-service boilerplate, [置信度:...], [HIGH]/[MID]/[LOW]/[VERY LOW]/[UNKNOWN], file:/// URLs, Windows paths, or internal meta notes."
     },
     "needs_more_info": {
       "type": "boolean",

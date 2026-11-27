@@ -1,6 +1,35 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { resolveProjectPath } from './types.mjs';
+import { SOURCE_KINDS, resolveProjectPath } from './types.mjs';
+
+const VALID_SOURCE_KINDS = new Set(Object.values(SOURCE_KINDS));
+const SOURCE_KIND_ALIASES = Object.freeze({
+  code: SOURCE_KINDS.CODE,
+  code_repo: SOURCE_KINDS.CODE,
+  knowledge: SOURCE_KINDS.KNOWLEDGE,
+  knowledge_base: SOURCE_KINDS.KNOWLEDGE,
+});
+
+export function resolveSourceKind(entry) {
+  const raw = typeof entry?.kind === 'string' ? entry.kind.trim().toLowerCase() : '';
+  return SOURCE_KIND_ALIASES[raw] || SOURCE_KINDS.CODE;
+}
+
+export function resolveSourceCapabilities(entry) {
+  const kind = resolveSourceKind(entry);
+  if (kind === SOURCE_KINDS.KNOWLEDGE) {
+    return Object.freeze({
+      supportsBranches: false,
+      supportsIdeHandoff: false,
+      fileTypes: Object.freeze(['.md', '.txt', '.csv', '.xlsx', '.json', '.log']),
+    });
+  }
+  return Object.freeze({
+    supportsBranches: true,
+    supportsIdeHandoff: true,
+    fileTypes: Object.freeze(['.c', '.h', '.cpp', '.hpp', '.md', '.js', '.mjs', '.ts', '.py']),
+  });
+}
 
 const DEFAULT_CONFIG = Object.freeze({
   defaultTasklistGuid: '',
@@ -187,23 +216,43 @@ function normalizeRepo(repo, index) {
   const hint = typeof repo.hint === 'string' ? repo.hint : String(repo.hint ?? '');
   const projectSubdir = validateProjectSubdir(repo.projectSubdir, id);
 
-  return {
+  const normalized = {
     id,
     label,
     path: pathStr,
     hint,
     projectSubdir,
   };
+
+  if (repo.kind !== undefined && repo.kind !== null && String(repo.kind).trim() !== '') {
+    const rawKind = String(repo.kind).trim().toLowerCase();
+    const canonicalKind = SOURCE_KIND_ALIASES[rawKind];
+    if (!canonicalKind || !VALID_SOURCE_KINDS.has(canonicalKind)) {
+      throw new Error(
+        `Invalid repo entry "${id}": "kind" must be one of ${[...VALID_SOURCE_KINDS].join(', ')}`
+      );
+    }
+    normalized.kind = canonicalKind;
+  }
+
+  return normalized;
 }
 
-function normalizeRepos(rawRepos) {
-  if (rawRepos === undefined) {
-    return [];
-  }
-  if (!Array.isArray(rawRepos)) {
+function normalizeRepos(rawRepos, rawSources) {
+  if (rawRepos !== undefined && !Array.isArray(rawRepos)) {
     throw new Error('Invalid config: "repos" must be an array');
   }
-  const normalized = rawRepos.map((repo, index) => normalizeRepo(repo, index));
+  if (rawSources !== undefined && !Array.isArray(rawSources)) {
+    throw new Error('Invalid config: "sources" must be an array');
+  }
+  const combined = [
+    ...(Array.isArray(rawRepos) ? rawRepos : []),
+    ...(Array.isArray(rawSources) ? rawSources : []),
+  ];
+  if (combined.length === 0) {
+    return [];
+  }
+  const normalized = combined.map((repo, index) => normalizeRepo(repo, index));
   const seenIds = new Set();
   for (const repo of normalized) {
     if (seenIds.has(repo.id)) {
@@ -212,6 +261,14 @@ function normalizeRepos(rawRepos) {
     seenIds.add(repo.id);
   }
   return normalized;
+}
+
+function buildNormalizedSources(repos) {
+  return repos.map((repo) => ({
+    ...repo,
+    kind: resolveSourceKind(repo),
+    capabilities: resolveSourceCapabilities(repo),
+  }));
 }
 
 export function loadConfig(configPath = resolveProjectPath('config', 'repos.json')) {
@@ -234,6 +291,13 @@ export function loadConfig(configPath = resolveProjectPath('config', 'repos.json
       ? raw.authCheckIntervalMs
       : DEFAULT_CONFIG.authCheckIntervalMs;
 
+  const startupAuthCheckDelayMs =
+    typeof raw.startupAuthCheckDelayMs === 'number' &&
+    Number.isFinite(raw.startupAuthCheckDelayMs) &&
+    raw.startupAuthCheckDelayMs >= 0
+      ? raw.startupAuthCheckDelayMs
+      : 5000;
+
   const debounce = mergeSection(DEFAULT_CONFIG.debounce, raw.debounce, {
     textMs: nonNegativeNumberOrDefault,
     mediaMs: nonNegativeNumberOrDefault,
@@ -242,6 +306,8 @@ export function loadConfig(configPath = resolveProjectPath('config', 'repos.json
   if (debounce.maxWaitMs > 0 && debounce.maxWaitMs < debounce.textMs) {
     debounce.maxWaitMs = debounce.textMs;
   }
+
+  const repos = normalizeRepos(raw.repos, raw.sources);
 
   return {
     ownerOpenId: raw.ownerOpenId.trim(),
@@ -300,11 +366,13 @@ export function loadConfig(configPath = resolveProjectPath('config', 'repos.json
       pipeName: nonEmptyStringOrDefault,
     }),
     authCheckIntervalMs,
-    repos: normalizeRepos(raw.repos),
+    startupAuthCheckDelayMs,
+    repos,
+    sources: buildNormalizedSources(repos),
   };
 }
 
 export function reloadRepos(configPath = resolveProjectPath('config', 'repos.json')) {
   const raw = readJsonFile(configPath);
-  return normalizeRepos(raw.repos);
+  return normalizeRepos(raw.repos, raw.sources);
 }

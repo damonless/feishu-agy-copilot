@@ -1,4 +1,5 @@
-import { CARD_ACTIONS } from '../types.mjs';
+import { CARD_ACTIONS, SOURCE_KINDS } from '../types.mjs';
+import { resolveSourceKind } from '../config.mjs';
 
 const OVERFLOW_PLACEHOLDER = '此处输入将追加到文末的补充内容（留空则直接采用上方正文）';
 const INPUT_PREFILL_LIMIT = 900;
@@ -27,11 +28,18 @@ const ACTION_FORCE_ANALYZE_WAITING =
   CARD_ACTIONS.FORCE_ANALYZE_WAITING || 'force_analyze_waiting';
 const ACTION_CONFIRM_NEW_CHAT = CARD_ACTIONS.CONFIRM_NEW_CHAT || 'confirm_new_chat';
 const ACTION_CANCEL_NEW_CHAT = CARD_ACTIONS.CANCEL_NEW_CHAT || 'cancel_new_chat';
+const ACTION_UPGRADE_DIRECT_CHAT = CARD_ACTIONS.UPGRADE_DIRECT_CHAT || 'upgrade_direct_chat';
+const ACTION_APPLY_PENDING_FOLLOWUPS =
+  CARD_ACTIONS.APPLY_PENDING_FOLLOWUPS || 'apply_pending_followups';
 const ACTION_QUICK_PICK_RECENT_CONTACT =
   CARD_ACTIONS.QUICK_PICK_RECENT_CONTACT || 'quick_pick_recent_contact';
 const ACTION_SUBMIT_QUICK_LOOKUP = CARD_ACTIONS.SUBMIT_QUICK_LOOKUP || 'submit_quick_lookup';
 const ACTION_SUBMIT_QUICK_CODE_QA = CARD_ACTIONS.SUBMIT_QUICK_CODE_QA || 'submit_quick_code_qa';
 const ACTION_SUBMIT_QUICK_HANDOFF = CARD_ACTIONS.SUBMIT_QUICK_HANDOFF || 'submit_quick_handoff';
+
+function isKnowledgeSource(repo) {
+  return Boolean(repo && resolveSourceKind(repo) === SOURCE_KINDS.KNOWLEDGE);
+}
 
 function normalizeIsoDateOnly(rawVal) {
   const str = String(rawVal ?? '').trim();
@@ -189,7 +197,7 @@ export function buildProgressCard({
     if (showCancelButton) {
       buttons.push(
         callbackButton({
-          text: '取消本次处理',
+          text: '停止',
           type: 'default',
           value: { action: CARD_ACTIONS.IGNORE, caseId },
         })
@@ -225,7 +233,6 @@ export function buildTargetPickerCard({ caseId, query, candidates = [], notice =
     { tag: 'hr' }
   );
 
-  let hasPrimary = false;
   list.forEach((c, idx) => {
     const kindPrefix = c.kind === 'group' ? '[群] ' : '';
     const deptSuffix = c.department ? ` · ${c.department}` : '';
@@ -234,13 +241,10 @@ export function buildTargetPickerCard({ caseId, query, candidates = [], notice =
       0,
       60
     );
-    const selectable = c.kind === 'group' || Boolean(c.chatId);
-    const isPrimary = !hasPrimary && selectable;
-    if (isPrimary) hasPrimary = true;
     elements.push(
       callbackButton({
         text: labelText,
-        type: isPrimary ? 'primary_filled' : 'default',
+        type: 'default',
         width: 'fill',
         value: {
           action: ACTION_PICK_LOOKUP_TARGET,
@@ -257,7 +261,7 @@ export function buildTargetPickerCard({ caseId, query, candidates = [], notice =
 
   const footerRow = buttonRow([
     callbackButton({
-      text: '忽略',
+      text: '暂不处理',
       type: 'default',
       value: { action: CARD_ACTIONS.IGNORE, caseId },
     }),
@@ -296,6 +300,7 @@ export function buildDemandApprovalCard({
   showAdvancedOptions = false,
   sourceAppLink = '',
   canLoadMore = false,
+  pendingFollowupsCount = 0,
 } = {}) {
   const activeRepo = selectedRepo !== undefined ? selectedRepo : recommendedRepo;
   const cleanSource =
@@ -404,7 +409,8 @@ export function buildDemandApprovalCard({
 
   if (activeRepo) {
     const activeLabel = activeRepo.label || activeRepo.id;
-    const supportsBranches = activeRepo.kind !== 'knowledge_base';
+    const knowledgeMode = isKnowledgeSource(activeRepo);
+    const supportsBranches = !knowledgeMode;
 
     if (supportsBranches && Array.isArray(branchOptions) && branchOptions.length > 0) {
       const opts = [];
@@ -494,7 +500,7 @@ export function buildDemandApprovalCard({
         {
           tag: 'button',
           name: ACTION_APPLY_APPROVAL_OPTIONS,
-          text: { tag: 'plain_text', content: '保存分支与补充说明' },
+          text: { tag: 'plain_text', content: supportsBranches ? '保存分支与补充说明' : '保存补充说明' },
           type: 'default',
           width: 'fill',
           form_action_type: 'submit',
@@ -508,10 +514,9 @@ export function buildDemandApprovalCard({
       });
     }
 
-    const qaActionLabel =
-      activeRepo.kind === 'knowledge_base'
-        ? `⚡ 开始检索知识库：${activeLabel}`
-        : `⚡ 快速查代码（~1-3分钟）：${activeLabel}`;
+    const qaActionLabel = knowledgeMode
+      ? `⚡ 开始检索知识库：${activeLabel}`
+      : `⚡ 快速查代码（~1-3分钟）：${activeLabel}`;
     elements.push(
       callbackButton({
         text: qaActionLabel,
@@ -525,7 +530,7 @@ export function buildDemandApprovalCard({
       })
     );
 
-    if (activeRepo.kind !== 'knowledge_base') {
+    if (!knowledgeMode) {
       elements.push(
         callbackButton({
           text: `🚀 转本机 IDE 深度排查：${activeLabel}`,
@@ -546,11 +551,31 @@ export function buildDemandApprovalCard({
     });
   }
 
+  if (pendingFollowupsCount > 0 && caseId) {
+    elements.push(
+      {
+        tag: 'markdown',
+        content: `📌 刚才处理期间你引用暂存了 **${pendingFollowupsCount} 条补充信息**，可一键带入后继续。`,
+      },
+      callbackButton({
+        text: `🔄 带入暂存补充（${pendingFollowupsCount}条）`,
+        type: 'default',
+        width: 'fill',
+        value: { action: ACTION_APPLY_PENDING_FOLLOWUPS, caseId },
+      })
+    );
+  }
+
   const actionButtons = [];
+  const activeSupportsBranches = !isKnowledgeSource(activeRepo);
   if (activeRepo) {
     actionButtons.push(
       callbackButton({
-        text: advancedVisible ? '收起高级选项' : '🔎 搜索分支 / 补充说明',
+        text: advancedVisible
+          ? '收起高级选项'
+          : activeSupportsBranches
+            ? '🔎 搜索分支 / 补充说明'
+            : '📝 补充分析说明',
         type: 'default',
         value: {
           action: ACTION_TOGGLE_APPROVAL_ADVANCED,
@@ -581,7 +606,7 @@ export function buildDemandApprovalCard({
   }
   actionButtons.push(
     callbackButton({
-      text: '忽略',
+      text: '暂不处理',
       type: 'default',
       value: { action: CARD_ACTIONS.IGNORE, caseId },
     })
@@ -591,8 +616,16 @@ export function buildDemandApprovalCard({
   if (row) elements.push(row);
   elements.push(quoteReplyHintElement());
 
+  const titleText = !activeSupportsBranches
+    ? targetLabel
+      ? '聊天诉求已提取 · 请确认仓库'
+      : '请确认目标仓库'
+    : targetLabel
+      ? '聊天诉求已提取 · 请确认仓库与分支'
+      : '请确认目标仓库与分支';
+
   return baseCard({
-    title: targetLabel ? '聊天诉求已提取 · 请确认仓库与分支' : '请确认目标仓库与分支',
+    title: titleText,
     subtitle: cleanSource || undefined,
     template: 'blue',
     tagText: '待确认',
@@ -608,6 +641,7 @@ export function buildClarifyCard({
   copiedToClipboard = false,
   sourceAppLink,
   sourceLabel = '',
+  pendingFollowupsCount = 0,
 } = {}) {
   const cleanSource =
     typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
@@ -664,6 +698,21 @@ export function buildClarifyCard({
     ],
   });
 
+  if (pendingFollowupsCount > 0 && caseId) {
+    elements.push(
+      {
+        tag: 'markdown',
+        content: `📌 刚才处理期间你引用暂存了 **${pendingFollowupsCount} 条补充信息**，可一键带入重跑。`,
+      },
+      callbackButton({
+        text: `🔄 带入暂存补充并重跑（${pendingFollowupsCount}条）`,
+        type: 'default',
+        width: 'fill',
+        value: { action: ACTION_APPLY_PENDING_FOLLOWUPS, caseId },
+      })
+    );
+  }
+
   const actionButtons = [
     callbackButton({
       text: '📱 发纯文本',
@@ -671,7 +720,7 @@ export function buildClarifyCard({
       value: { action: ACTION_SEND_PLAIN_TEXT_REPLY, caseId, mode: 'followup' },
     }),
     callbackButton({
-      text: '直接查代码',
+      text: '直接查仓库',
       type: 'default',
       value: { action: ACTION_CONVERT_TO_CODE_QA, caseId },
     }),
@@ -681,7 +730,7 @@ export function buildClarifyCard({
   }
   actionButtons.push(
     callbackButton({
-      text: '忽略',
+      text: '暂不处理',
       type: 'default',
       value: { action: CARD_ACTIONS.IGNORE, caseId },
     })
@@ -702,84 +751,52 @@ export function buildClarifyCard({
   });
 }
 
-export function buildRepoPickerCard({
-  caseId,
-  summary,
-  repos = [],
-  recommendedRepoId = '',
-  sourceAppLink,
-  sourceLabel = '',
+export function buildDirectChatUpgradeCard({
+  kind = 'code_qa',
+  question = '',
+  repo = null,
 } = {}) {
-  const cleanSource = typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
-  const elements = [];
-  if (cleanSource) {
-    elements.push({
-      tag: 'markdown',
-      content: `**来源**：${cleanSource}`,
-    });
-  }
-  elements.push(
-    {
-      tag: 'markdown',
-      content: `**问题摘要**\n${summary || '请选择要分析的代码仓库'}`,
-    },
-    { tag: 'hr' }
-  );
+  const isTask = kind === 'task';
+  const cleanQuestion = String(question || '').trim().slice(0, 600);
+  const repoId = repo?.id || '';
+  const repoLabel = repo?.label || repoId || '';
+  const knowledgeMode = isKnowledgeSource(repo);
 
-  const repoList = Array.isArray(repos) ? repos : [];
-  const hasRecommended = Boolean(
-    recommendedRepoId && repoList.some((r) => r.id === recommendedRepoId)
-  );
+  const buttonText = isTask
+    ? '📝 立即建飞书任务'
+    : repoLabel
+      ? knowledgeMode
+        ? `⚡ 检索「${repoLabel}」知识库`
+        : `⚡ 查「${repoLabel}」源码`
+      : '⚡ 立即去查仓库';
 
-  repoList.forEach((repo, idx) => {
-    const isRecommended = hasRecommended ? repo.id === recommendedRepoId : idx === 0;
-    const baseLabel = repo.label || repo.id;
-    const hintText = repo.hint ? ` — ${String(repo.hint).slice(0, 28)}` : '';
-    const recSuffix = hasRecommended && repo.id === recommendedRepoId ? ' [推荐]' : '';
-    const buttonText = `${baseLabel}${recSuffix}${hintText}`.slice(0, 80);
+  const hintText = isTask
+    ? '看起来像一条待办事项，可直接一键生成任务确认卡（也可随时发 `!事项`）：'
+    : repoLabel
+      ? `如需核对 \`${repoLabel}\` 实际内容，可一键发起排查（也可随时发 \`#${repoId} 问题\`）：`
+      : '如需核对仓库实际源码/文档，可一键发起排查（也可随时发 `#问题`）：';
 
-    elements.push(
+  return baseCard({
+    title: isTask ? '💡 快捷转为飞书任务' : '💡 快捷升级为仓库排查',
+    template: isTask ? 'wathet' : 'blue',
+    tagText: isTask ? '建任务' : '查仓库',
+    elements: [
+      {
+        tag: 'markdown',
+        content: hintText,
+      },
       callbackButton({
         text: buttonText,
-        type: isRecommended ? 'primary_filled' : 'default',
+        type: 'primary_filled',
         width: 'fill',
         value: {
-          action: CARD_ACTIONS.SELECT_REPO,
-          caseId,
-          repoId: repo.id,
+          action: ACTION_UPGRADE_DIRECT_CHAT,
+          upgradeKind: isTask ? 'task' : 'code_qa',
+          repoId,
+          question: cleanQuestion,
         },
-      })
-    );
-  });
-
-  const footerButtons = [
-    callbackButton({
-      text: '转为飞书任务',
-      type: 'default',
-      value: { action: ACTION_CONVERT_TO_TASK, caseId },
-    }),
-  ];
-  if (sourceAppLink) {
-    footerButtons.push(openUrlButton({ text: '打开原会话', url: sourceAppLink }));
-  }
-  footerButtons.push(
-    callbackButton({
-      text: '忽略',
-      type: 'danger',
-      value: { action: CARD_ACTIONS.IGNORE, caseId },
-    })
-  );
-  const footerRow = buttonRow(footerButtons);
-  if (footerRow) elements.push(footerRow);
-
-  const subtitle =
-    [cleanSource, caseId ? `Case: ${caseId}` : ''].filter(Boolean).join(' · ') || undefined;
-  return baseCard({
-    title: '请选择目标代码仓库',
-    subtitle,
-    template: 'blue',
-    tagText: '选仓库',
-    elements,
+      }),
+    ],
   });
 }
 
@@ -799,6 +816,7 @@ export function buildReplyReviewCard({
   followupQuestions = [],
   copiedToClipboard = false,
   showHandoffButton = true,
+  pendingFollowupsCount = 0,
 } = {}) {
   const cleanSource =
     typeof sourceLabel === 'string' ? sourceLabel.trim() : String(sourceLabel ?? '').trim();
@@ -847,7 +865,7 @@ export function buildReplyReviewCard({
       });
     }
     const titleParts = [];
-    if (fileList.length > 0) titleParts.push(`源码依据 ${fileList.length}`);
+    if (fileList.length > 0) titleParts.push(`${showHandoffButton ? '源码依据' : '参考文档'} ${fileList.length}`);
     if (macroList.length > 0) titleParts.push(`宏开关 ${macroList.length}`);
     elements.push({
       tag: 'collapsible_panel',
@@ -899,6 +917,21 @@ export function buildReplyReviewCard({
     ],
   });
 
+  if (pendingFollowupsCount > 0 && caseId) {
+    elements.push(
+      {
+        tag: 'markdown',
+        content: `📌 分析期间你通过引用回复暂存了 **${pendingFollowupsCount} 条补充信息**，点击下方按钮可一键带入重跑。`,
+      },
+      callbackButton({
+        text: `🔄 带入暂存补充并重跑（${pendingFollowupsCount}条）`,
+        type: 'default',
+        width: 'fill',
+        value: { action: ACTION_APPLY_PENDING_FOLLOWUPS, caseId },
+      })
+    );
+  }
+
   const actionButtons = [];
   if (showHandoffButton) {
     actionButtons.push(
@@ -921,7 +954,7 @@ export function buildReplyReviewCard({
       value: { action: CARD_ACTIONS.REANALYZE, caseId },
     }),
     callbackButton({
-      text: '切换仓库/分支',
+      text: showHandoffButton ? '切换仓库/分支' : '切换仓库',
       type: 'default',
       value: { action: CARD_ACTIONS.SWITCH_REPO, caseId },
     })
@@ -931,7 +964,7 @@ export function buildReplyReviewCard({
   }
   actionButtons.push(
     callbackButton({
-      text: '忽略',
+      text: '暂不处理',
       type: 'default',
       value: { action: CARD_ACTIONS.IGNORE, caseId },
     })
@@ -1047,7 +1080,7 @@ export function buildTaskPreviewCard({
     }
     actionButtons.push(
       callbackButton({
-        text: '忽略',
+        text: '暂不处理',
         type: 'default',
         value: { action: CARD_ACTIONS.IGNORE, caseId },
       })
@@ -1168,7 +1201,7 @@ export function buildErrorCard({
   if (caseId) {
     actionButtons.push(
       callbackButton({
-        text: '忽略',
+        text: '暂不处理',
         type: 'default',
         value: { action: CARD_ACTIONS.IGNORE, caseId },
       })
@@ -1176,6 +1209,9 @@ export function buildErrorCard({
   }
   const row = buttonRow(actionButtons);
   if (row) elements.push(row);
+  if (caseId) {
+    elements.push(quoteReplyHintElement('💬 也可以直接「引用回复」本卡片补充信息后自动重试'));
+  }
 
   return baseCard({
     title: title || '处理失败',
@@ -1441,7 +1477,7 @@ export function buildQuickCodeQaCard({
         name: 'repo_id',
         required: false,
         width: 'fill',
-        placeholder: { tag: 'plain_text', content: '选择代码仓库或自动推荐' },
+        placeholder: { tag: 'plain_text', content: '选择目标仓库或自动推荐' },
         options: opts,
         initial_option: initialOption,
       },
@@ -1495,7 +1531,7 @@ export function buildQuickHandoffCard({
     });
   }
 
-  const repoList = Array.isArray(repos) ? repos : [];
+  const repoList = (Array.isArray(repos) ? repos : []).filter((r) => !isKnowledgeSource(r));
   const opts = [];
   const seen = new Set();
   for (const r of repoList) {
@@ -1514,7 +1550,7 @@ export function buildQuickHandoffCard({
   if (opts.length === 0) {
     elements.push({
       tag: 'markdown',
-      content: '暂未配置任何代码仓库，请先在 `config/repos.json` 中添加仓库后再使用 IDE 深查交接。',
+      content: '暂未配置任何仓库，请先在 `config/repos.json` 中添加仓库后再使用 IDE 深查交接。',
     });
     return baseCard({
       title: '🚀 转交本机 IDE 深度排查',
@@ -1529,7 +1565,7 @@ export function buildQuickHandoffCard({
     name: 'repo_id',
     required: true,
     width: 'fill',
-    placeholder: { tag: 'plain_text', content: '请选择目标代码仓库' },
+    placeholder: { tag: 'plain_text', content: '请选择目标仓库' },
     options: opts,
   };
   const trimmedPreselect = typeof preselectedRepoId === 'string' ? preselectedRepoId.trim() : '';

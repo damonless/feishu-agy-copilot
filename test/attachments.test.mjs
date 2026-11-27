@@ -263,6 +263,14 @@ test('extractAttachmentPreview & extractAttachmentPreviews handle large, image, 
 
     const single = extractAttachmentPreview({ key: 'k_bin', name: 'dump.bin', size_bytes: 10 });
     assert.equal(single.status, 'unsupported');
+    assert.ok(
+      warnings.some((w) => w.includes('manual.pdf') && w.includes('PDF')),
+      'unsupported PDF should produce actionable Chinese warning'
+    );
+
+    const xlsPreview = extractAttachmentPreview({ key: 'k_xls', name: 'legacy.xls', size_bytes: 100 });
+    assert.equal(xlsPreview.status, 'unsupported');
+    assert.match(xlsPreview.warning || '', /\.xls.*\.xlsx/i);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

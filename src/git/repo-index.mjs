@@ -226,9 +226,32 @@ function isApplicationSourceFile(relPath) {
   return APP_SOURCE_EXT_RE.test(base) || /^readme/i.test(base);
 }
 
+const EXACT_CODE_OR_IDENT_RE =
+  /^(?:[EFWefw]\d{1,3}[A-Za-z]?|\d{2,4}(?:Hz|V|A|kW|ms|us|mV)|[A-Za-z0-9]+_[A-Za-z0-9_]+|[A-Z]{2,}[0-9]+[A-Za-z0-9_]*|[A-Z][a-z]+[A-Z][A-Za-z0-9]*)$/;
+const MAX_EXACT_BUCKET_KEYWORDS = 4;
+const GREP_CONCURRENCY = 4;
+
+async function runWithConcurrency(items, concurrency, workerFn) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const limit = Math.max(1, Math.min(concurrency, items.length || 1));
+  const runners = Array.from({ length: limit }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      results[idx] = await workerFn(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
 /**
  * Extract up to 10 validated ASCII search keywords from mixed Chinese/English query text
- * using bucketed quotas (up to 6 Chinese domain stems first, then ASCII tokens).
+ * using bucketed quotas:
+ * - Bucket 0 (up to 4 terms): exact fault codes (E03/F12/50Hz) and C identifiers (Fault_BusOVP/VbusBoost)
+ * - Bucket 1 (up to 6 Chinese stems): Chinese inverter/UPS domain stems
+ * - Bucket 2 (fill remaining up to 10): additional exact/generic ASCII tokens
  */
 export function extractSearchKeywords(queryText) {
   if (typeof queryText !== 'string' || !queryText.trim()) {
@@ -249,23 +272,46 @@ export function extractSearchKeywords(queryText) {
     return true;
   };
 
-  // Bucket 1 (up to 6 terms): Chinese domain mappings first so noisy English tokens
-  // cannot starve inverter/UPS domain stems.
+  // Split ASCII tokens upfront so Bucket 0 (exact fault codes & C identifiers) precedes
+  // broad Chinese domain dictionary stems and is never starved out of grep budget.
+  const rawTokens = queryText.split(/[\s,，。、：；！？()（）【】《》"'\`[\]{}]+/);
+  const priorityIdentifiers = [];
+  const genericTokens = [];
+  for (const token of rawTokens) {
+    if (!token) continue;
+    if (EXACT_CODE_OR_IDENT_RE.test(token)) {
+      priorityIdentifiers.push(token);
+    } else {
+      genericTokens.push(token);
+    }
+  }
+
+  // Bucket 0 (up to 4 terms): exact fault codes & identifiers first
+  for (const token of priorityIdentifiers) {
+    if (result.length >= MAX_EXACT_BUCKET_KEYWORDS) break;
+    addTerm(token, MAX_EXACT_BUCKET_KEYWORDS);
+  }
+
+  // Bucket 1 (up to 6 Chinese stems): Chinese domain mappings
+  let chineseAdded = 0;
   for (const { pattern, stems } of CHINESE_TERM_MAPPINGS) {
-    if (result.length >= MAX_CHINESE_BUCKET_KEYWORDS) break;
+    if (chineseAdded >= MAX_CHINESE_BUCKET_KEYWORDS || result.length >= MAX_KEYWORDS) break;
     if (pattern.test(queryText)) {
       for (const stem of stems) {
-        if (result.length >= MAX_CHINESE_BUCKET_KEYWORDS) break;
-        addTerm(stem, MAX_CHINESE_BUCKET_KEYWORDS);
+        if (chineseAdded >= MAX_CHINESE_BUCKET_KEYWORDS || result.length >= MAX_KEYWORDS) break;
+        if (addTerm(stem, MAX_KEYWORDS)) {
+          chineseAdded += 1;
+        }
       }
     }
   }
 
-  // Bucket 2 (fill remaining quota up to MAX_KEYWORDS = 10): raw ASCII tokens.
-  // Split on whitespace and benign prose punctuation while keeping `-`, `=`, `$`, `|`, etc.
-  // intact inside tokens so unsafe flag/shell-like tokens fail SAFE_ASCII_TOKEN_RE.
-  const rawTokens = queryText.split(/[\s,，。、：；！？()（）【】《》"'\`[\]{}]+/);
-  for (const token of rawTokens) {
+  // Bucket 2 (fill remaining quota up to MAX_KEYWORDS = 10): overflow exact identifiers, then generic ASCII
+  for (const token of priorityIdentifiers) {
+    if (result.length >= MAX_KEYWORDS) break;
+    addTerm(token, MAX_KEYWORDS);
+  }
+  for (const token of genericTokens) {
     if (result.length >= MAX_KEYWORDS) break;
     addTerm(token, MAX_KEYWORDS);
   }
@@ -443,27 +489,28 @@ export async function buildRepoReadOnlyIndex({
     const listedFiles = combinedCandidateFiles.slice(0, Math.max(0, maxFiles));
     const omittedNonVendorCount = Math.max(0, combinedCandidateFiles.length - listedFiles.length);
 
-    // Targeted host-side keyword grep
+    // Targeted host-side keyword grep (bounded concurrency, deterministic keyword-order merge)
     const keywords = extractSearchKeywords(queryText);
+    const safeKeywords = keywords.filter((term) => SAFE_ASCII_TOKEN_RE.test(term));
     const grepLines = [];
     const seenHitKeys = new Set();
     const grepHitFiles = [];
     const seenHitFiles = new Set();
 
-    for (const term of keywords) {
-      if (grepLines.length >= maxGrepLines) break;
-      if (!SAFE_ASCII_TOKEN_RE.test(term)) continue;
-
-      const grepRes = await runGit({
+    const grepResults = await runWithConcurrency(safeKeywords, GREP_CONCURRENCY, (term) =>
+      runGit({
         worktreePath,
         args: ['grep', '-n', '-i', '-F', '-I', '-e', term, '--', '*.c', '*.h', '*.cpp', '*.hpp'],
         gitBin,
         spawnFn,
         timeoutMs: 8000,
-      });
+      })
+    );
 
+    for (const grepRes of grepResults) {
+      if (grepLines.length >= maxGrepLines) break;
       // git grep returns exit code 1 when 0 matches are found
-      if (!grepRes.ok && grepRes.exitCode !== 1) continue;
+      if (!grepRes || (!grepRes.ok && grepRes.exitCode !== 1)) continue;
       if (!grepRes.stdout) continue;
 
       const rawMatches = grepRes.stdout.split(/\r?\n/).filter(Boolean);

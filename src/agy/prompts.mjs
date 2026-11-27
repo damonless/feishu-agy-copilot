@@ -379,9 +379,9 @@ export function buildCodeQaPrompt({
     }`,
     '',
     'Output requirements:',
-    '- Put technical root cause, symbol names, and file/line citations in "internal_analysis", and list inspected relative file paths and line ranges in "evidence_files".',
-    '- Put a clean, polite, professional Chinese reply for the colleague in "external_reply_draft". Keep "external_reply_draft" concise: target 150–650 Chinese characters, maximum 850.',
-    '- STRICTLY FORBIDDEN in "external_reply_draft": do NOT include "[置信度:...]" or "[HIGH]"/"[MID]"/"[LOW]" tags, do NOT include "file:///" or Windows local paths, and do NOT include internal meta notes.',
+    '- Put concise internal technical findings in "internal_analysis" (<= 300 Chinese chars, 3-part structure: 结论 / 依据 / 边界, citing files, symbols, and uncertainty), and list inspected relative file paths and line ranges in "evidence_files".',
+    '- Put a direct, natural Chinese plain-text reply for the colleague in "external_reply_draft" using normal colleague tone (not customer-service tone). For simple questions, answer directly in 40–150 Chinese characters; for complex multi-point questions, keep within 150–650 Chinese characters (max 850).',
+    '- STRICTLY FORBIDDEN in "external_reply_draft": do NOT use Markdown headings (#/##/###) or bold/italic asterisks (**...**), do NOT use customer-service boilerplate ("您好", "很高兴为您服务", "如有任何问题欢迎随时联系"), do NOT include "[置信度:...]" or "[HIGH]"/"[MID]"/"[LOW]"/"[VERY LOW]"/"[UNKNOWN]" tags, do NOT include "file:///" or Windows local paths, and do NOT include internal meta notes.',
     '- If code inspection reveals missing logs, hardware details, or reproduction info needed from the colleague, set "needs_more_info" to true and list specific items in "followup_questions".'
   );
 
@@ -431,15 +431,15 @@ export function buildDirectChatPrompt({
     sections.push(
       'System instruction: You are Joey, the owner\'s concise, helpful personal AI assistant in Feishu private chat. Output strict JSON with a single string field "reply" containing your plain-text Chinese answer.',
       NO_TOOLS_CLASSIFICATION_INSTRUCTION,
-      'Do NOT scan local directories, read source files, or claim you inspected live code in this direct-chat mode. If the owner asks about exact code implementation, thresholds, or macros in a repository, answer conceptually if helpful and briefly remind them they can send "#仓名 问题" (or "#问题") to inspect actual source code, or "!事项" to create a Feishu task.',
-      'Style rules: Write like a sharp, friendly colleague in normal Feishu plain text—direct, clear, concise, no card-style boilerplate, no "[置信度:...]" tags, no "[HIGH]/[MID]/[LOW]" tags, no "file:///" links, and no Windows local paths.',
+      'Do NOT scan local directories, read source files, or claim you inspected live code in this direct-chat mode. If the owner asks about exact code implementation, thresholds, or macros in a repository, answer conceptually if helpful and briefly remind them they can send "#仓库名 问题" (or "#问题") to inspect actual source code, or "!事项" to create a Feishu task.',
+      'Style rules: Write like a sharp, friendly colleague in normal Feishu plain text—direct, clear, concise (40–150 Chinese chars for simple questions), no Markdown headings (#/##/###) or bold asterisks (**), no customer-service boilerplate ("您好"/"很高兴为您服务"), no card-style boilerplate, no "[置信度:...]" or "[HIGH]/[MID]/[LOW]/[VERY LOW]/[UNKNOWN]" tags, no "file:///" links, and no Windows local paths.',
       `Current local date (Asia/Shanghai): ${effectiveDate}`,
       '',
       formatReposList(repos)
     );
   } else {
     sections.push(
-      'System instruction: Continue this Feishu direct-chat conversation concisely in natural plain Chinese inside JSON field "reply". Do NOT invoke ANY tools (no filesystem, shell, MCP, CodeGraph, or EvoKernel). Never output confidence tags, file:/// links, or local file paths.'
+      'System instruction: Continue this Feishu direct-chat conversation concisely in natural plain Chinese colleague tone inside JSON field "reply" (no Markdown headings/bold asterisks, no customer-service boilerplate). Do NOT invoke ANY tools (no filesystem, shell, MCP, CodeGraph, or EvoKernel). Never output confidence tags, file:/// links, or local file paths.'
     );
   }
 
@@ -479,15 +479,15 @@ export function buildQuickTaskPrompt({ text = '', quotedText = '', currentDate }
   return sections.join('\n');
 }
 
-export function sanitizeExternalDraft(text) {
+export function sanitizeExternalDraft(text, { stripMarkdown = true } = {}) {
   if (text == null) {
     return '';
   }
   let cleaned = String(text);
   // Strip any [置信度: ...] or [置信度：...] tags
   cleaned = cleaned.replace(/\[置信度\s*[:：][^\]]*\]/gi, '');
-  // Strip standalone [HIGH] / [MID] / [LOW] confidence tags
-  cleaned = cleaned.replace(/\[\s*(?:HIGH|MID|LOW)\s*\]/gi, '');
+  // Strip standalone [HIGH] / [MID] / [LOW] / [VERY LOW] / [UNKNOWN] confidence tags
+  cleaned = cleaned.replace(/\[\s*(?:VERY\s+LOW|HIGH|MID|LOW|UNKNOWN)\s*\]/gi, '');
   // Convert markdown links pointing to file:/// URLs to just their label text
   cleaned = cleaned.replace(/\[([^\]]+)\]\(file:\/\/\/[^\s)]+\)/gi, '$1');
   // Strip angle-bracketed autolinks <file:///...>
@@ -496,6 +496,13 @@ export function sanitizeExternalDraft(text) {
   cleaned = cleaned.replace(/file:\/\/\/[^\s)>'"]+/gi, '');
   // Strip Windows absolute paths (e.g. C:\Users\...\file.c)
   cleaned = cleaned.replace(/[A-Za-z]:\\[^\s)>'"\]，。；：！？、]+/g, '');
+  if (stripMarkdown) {
+    // Strip Markdown bold wrappers (**text** / __text__) and ATX headings (### Title) in plain-text replies
+    cleaned = cleaned.replace(/\*\*([^*\n]+?)\*\*/g, '$1');
+    cleaned = cleaned.replace(/(?<![A-Za-z0-9_])__([^_\n]+?)__(?![A-Za-z0-9_])/g, '$1');
+    cleaned = cleaned.replace(/^[ \t]*#{1,6}[ \t]+/gm, '');
+    cleaned = cleaned.replace(/^([ \t]*)\*[ \t]+/gm, '$1- ');
+  }
   // Clean up empty parentheses left behind if a link or path was wrapped in () (without breaking function calls like trip())
   cleaned = cleaned.replace(/(?<![A-Za-z0-9_$])\(\s*\)/g, '');
   // Collapse multiple mid-line horizontal spaces (preserving leading indentation for code/lists) and trim trailing whitespace

@@ -609,3 +609,58 @@ describe('createGitBranchManager caching, parallelization, dedup, and prewarm', 
     }
   });
 });
+
+describe('Batch 2 branch truncation and CJK customer context ranking', () => {
+  it('formatBranchOptionLabel preserves head, ellipsis, tail, and date suffix', () => {
+    const longBranch = {
+      shortName: 'Dev_Extremely_Long_Customer_Firmware_Customization_Branch_Name_2026_V99',
+      refShort: 'Dev_Extremely_Long_Customer_Firmware_Customization_Branch_Name_2026_V99',
+      source: 'local',
+      hasDivergedPeer: false,
+      isCheckedOut: true,
+      shortSha: 'abcdef1',
+      committerDate: '2026-11-20',
+    };
+    const label = formatBranchOptionLabel(longBranch);
+    assert.ok(Array.from(label).length <= 64);
+    assert.ok(label.startsWith('[工作区] Dev_'));
+    assert.ok(label.includes('…'));
+    assert.ok(label.includes('_V99'));
+    assert.ok(label.endsWith('(11-20)'));
+  });
+
+  it('rankBranchCandidates boosts Chinese customer branch from contextText without auto-selecting', () => {
+    const branches = [
+      {
+        ref: 'refs/heads/main',
+        shortName: 'main',
+        refShort: 'main',
+        shortSha: '1111111',
+        fullSha: '1'.repeat(40),
+        committerUnix: 1700000200,
+        committerDate: '2026-11-20',
+        source: 'local',
+        hasDivergedPeer: false,
+        isCheckedOut: false,
+      },
+      {
+        ref: 'refs/heads/Dev_6KU_Para_天科纳能_GTH',
+        shortName: 'Dev_6KU_Para_天科纳能_GTH',
+        refShort: 'Dev_6KU_Para_天科纳能_GTH',
+        shortSha: '2222222',
+        fullSha: '2'.repeat(40),
+        committerUnix: 1700000100,
+        committerDate: '2026-11-10',
+        source: 'local',
+        hasDivergedPeer: false,
+        isCheckedOut: false,
+      },
+    ];
+    const ranked = rankBranchCandidates(branches, {
+      branchHints: [],
+      contextText: '客户反馈天科纳能并机软启有问题',
+    });
+    assert.equal(ranked.autoSelectedRef, '');
+    assert.equal(ranked.options[0].value, 'refs/heads/Dev_6KU_Para_天科纳能_GTH');
+  });
+});

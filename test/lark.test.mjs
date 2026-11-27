@@ -33,8 +33,8 @@ import {
   buildProgressCard,
   buildTargetPickerCard,
   buildDemandApprovalCard,
+  buildDirectChatUpgradeCard,
   buildClarifyCard,
-  buildRepoPickerCard,
   buildReplyReviewCard,
   buildTaskPreviewCard,
   buildCompletedCard,
@@ -117,15 +117,10 @@ test('All 8 card builders pass validateCard2Schema', () => {
       suggestedFollowup: '您好，方便提供下固件版本号和报 E03 时的母线电压吗？',
       sourceAppLink: 'https://applink.feishu.cn/client/chat/open?openId=ou_123',
     }),
-    buildRepoPickerCard({
-      caseId: 'case_3',
-      summary: '充电启动失败排查',
-      repos: [
-        { id: 'repo-a', label: '6-10k-ups-hv-single' },
-        { id: 'repo-b', label: 'vmhct6ku' },
-        { id: 'repo-c', label: 'vmh_ct3k_wt' },
-      ],
-      sourceAppLink: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_123',
+    buildDirectChatUpgradeCard({
+      kind: 'code_qa',
+      question: 'INV3KU 报 E03 阈值是多少？',
+      repo: { id: 'repo-a', label: '6-10k-ups-hv-single' },
     }),
     buildReplyReviewCard({
       caseId: 'case_4',
@@ -1086,21 +1081,26 @@ test('New and upgraded Card 2.0 builders pass validateCard2Schema and enforce si
     false
   );
 
-  // RepoPicker single-column full-width + recommendedRepoId + CONVERT_TO_TASK
-  const repoCard = buildRepoPickerCard({
-    caseId: 'case_rp',
-    repos: [
-      { id: 'r1', label: 'Repo One', hint: '高压单相' },
-      { id: 'r2', label: 'Repo Two', hint: '三相储能' },
-    ],
-    recommendedRepoId: 'r2',
+  // DirectChatUpgradeCard + TargetPicker (无私聊记录) marking
+  const upgradeCard = buildDirectChatUpgradeCard({
+    kind: 'code_qa',
+    question: 'r2 报 E03 故障',
+    repo: { id: 'r2', label: 'Repo Two' },
   });
-  assert.equal(validateCard2Schema(repoCard), true);
-  const repoBtns = repoCard.body.elements.filter((el) => el.tag === 'button');
-  assert.equal(repoBtns.length, 2);
-  assert.equal(repoBtns[0].width, 'fill');
-  assert.equal(repoBtns[1].type, 'primary_filled');
-  assert.ok(JSON.stringify(repoCard).includes(CARD_ACTIONS.CONVERT_TO_TASK || 'convert_to_task'));
+  assert.equal(validateCard2Schema(upgradeCard), true);
+  assert.ok(JSON.stringify(upgradeCard).includes(CARD_ACTIONS.UPGRADE_DIRECT_CHAT));
+  const noP2pPicker = buildTargetPickerCard({
+    caseId: 'case_nop2p',
+    query: '李',
+    candidates: [
+      { kind: 'p2p', chatId: '', userId: 'ou_1', label: '李无私聊' },
+      { kind: 'p2p', chatId: 'oc_2', userId: 'ou_2', label: '李有私聊' },
+    ],
+    notice: '⚠️ 该同事暂无私聊记录',
+  });
+  assert.equal(validateCard2Schema(noP2pPicker), true);
+  assert.ok(JSON.stringify(noP2pPicker).includes('(无私聊记录)'));
+  assert.ok(JSON.stringify(noP2pPicker).includes('该同事暂无私聊记录'));
 
   // ReplyReview with confidence, checkedMacros, needsMoreInfo, followupQuestions
   const reviewCard = buildReplyReviewCard({
@@ -2478,7 +2478,7 @@ test('buildProgressCard renders cancel button by default and respects showCancel
   });
   assert.equal(validateCard2Schema(progressWithCancel), true);
   assert.ok(JSON.stringify(progressWithCancel).includes(`"action":"${CARD_ACTIONS.IGNORE}"`));
-  assert.ok(JSON.stringify(progressWithCancel).includes('取消本次处理'));
+  assert.ok(JSON.stringify(progressWithCancel).includes('"content":"停止"'));
 
   const progressNoCancel = buildProgressCard({
     title: '分析中',
@@ -2487,7 +2487,7 @@ test('buildProgressCard renders cancel button by default and respects showCancel
     showCancelButton: false,
   });
   assert.equal(validateCard2Schema(progressNoCancel), true);
-  assert.equal(JSON.stringify(progressNoCancel).includes('取消本次处理'), false);
+  assert.equal(JSON.stringify(progressNoCancel).includes('"content":"停止"'), false);
 
   const demandCard = buildDemandApprovalCard({
     caseId: 'case_dual',
@@ -3957,4 +3957,59 @@ test('Batch 1 UX cards & LarkEventBus CLI degradation: ISO due date slicing, sta
   spawned[0].child.emit('close', 0, null);
   spawned[1].child.emit('close', 0, null);
   await stopPromise;
+});
+
+test('Batch 2 cards & enricher: unified discard labels, no unjustified primary highlight in picker, clean RepoPicker, knowledge approval card, direct-chat upgrade card, and unsupported cloud link warnings', async () => {
+  const { buildDirectChatUpgradeCard, buildRepoPickerCard } = await import('../src/lark/cards.mjs');
+  const { extractFeishuUnsupportedCloudUrls } = await import('../src/lark/enricher.mjs');
+
+  // 1. Target picker: marks (无私聊记录), uses default (no unjustified primary_filled), footer uses 暂不处理
+  const picker = buildTargetPickerCard({
+    caseId: 'c_tp_b2',
+    query: '张',
+    candidates: [
+      { kind: 'p2p', chatId: 'oc_1', userId: 'ou_1', label: '张三' },
+      { kind: 'p2p', chatId: '', userId: 'ou_2', label: '张无私聊' },
+    ],
+  });
+  assert.equal(validateCard2Schema(picker), true);
+  const pickerBtns = picker.body.elements.filter((el) => el.tag === 'button');
+  assert.equal(pickerBtns.some((b) => b.type === 'primary_filled'), false);
+  assert.ok(pickerBtns[1].text.content.includes('(无私聊记录)'));
+  assert.ok(JSON.stringify(picker).includes('"content":"暂不处理"'));
+
+  // 2. Deprecated buildRepoPickerCard has been removed from cards.mjs
+  const cardsModule = await import('../src/lark/cards.mjs');
+  assert.equal('buildRepoPickerCard' in cardsModule, false, 'deprecated buildRepoPickerCard must be removed');
+
+  // 3. DemandApproval card for knowledge repo hides branch select & IDE handoff button
+  const kbApproval = buildDemandApprovalCard({
+    caseId: 'c_kb_ap',
+    recommendedRepo: { id: 'kb1', label: '售后知识库', kind: 'knowledge' },
+    allRepos: [{ id: 'kb1', label: '售后知识库', kind: 'knowledge' }],
+    branchOptions: [{ value: 'refs/heads/main', text: 'main' }],
+    pendingFollowupsCount: 2,
+  });
+  assert.equal(validateCard2Schema(kbApproval), true);
+  const kbJson = JSON.stringify(kbApproval);
+  assert.equal(kbJson.includes('branch_select'), false);
+  assert.equal(kbJson.includes('IDE'), false);
+  assert.ok(kbJson.includes('开始检索知识库'));
+  assert.ok(kbJson.includes(CARD_ACTIONS.APPLY_PENDING_FOLLOWUPS));
+
+  // 4. DirectChatUpgradeCard validates under Card 2.0
+  const upgradeCard = buildDirectChatUpgradeCard({
+    kind: 'code_qa',
+    question: 'E03 阈值是多少',
+    repo: { id: 'r1', label: '6-10k-ups', kind: 'code' },
+  });
+  assert.equal(validateCard2Schema(upgradeCard), true);
+  assert.ok(JSON.stringify(upgradeCard).includes(CARD_ACTIONS.UPGRADE_DIRECT_CHAT));
+
+  // 5. Unsupported Feishu cloud URLs cover slides, mindnotes, file, drive/folder, docs
+  const urls = extractFeishuUnsupportedCloudUrls(
+    '看下 https://corp.feishu.cn/slides/S1 https://corp.feishu.cn/mindnotes/M1 https://corp.feishu.cn/file/F1 https://corp.feishu.cn/drive/folder/D1 https://corp.feishu.cn/docs/OldDoc1 以及支持的 https://corp.feishu.cn/docx/NewDoc1'
+  );
+  assert.equal(urls.length, 5);
+  assert.equal(urls.some((u) => u.includes('/docx/')), false);
 });

@@ -533,10 +533,24 @@ export function extractAttachmentPreview(
     }
   }
 
+  const extHintMap = {
+    '.xls': '旧版 .xls 表格暂不支持自动解析，建议另存为 .xlsx 或 .csv 后重试',
+    '.pdf': 'PDF 文档暂不支持自动解析正文，建议截图关键页面或粘贴核心文字',
+    '.doc': 'Word 文档（.doc）暂不支持自动解析，建议粘贴关键段落或导出为文本',
+    '.docx': 'Word 文档（.docx）暂不支持自动解析，建议粘贴关键段落或导出为文本',
+    '.ppt': 'PPT 文件暂不支持自动解析，建议截图关键页',
+    '.pptx': 'PPT 文件暂不支持自动解析，建议截图关键页',
+    '.zip': '压缩包（.zip）暂不支持自动解压读取，建议单独发送核心日志/表格',
+    '.rar': '压缩包（.rar）暂不支持自动解压读取，建议单独发送核心日志/表格',
+    '.7z': '压缩包（.7z）暂不支持自动解压读取，建议单独发送核心日志/表格',
+  };
+  const unsupportedReason = extHintMap[ext];
+
   return {
     ...meta,
     status: 'unsupported',
     previewText: '',
+    ...(unsupportedReason ? { warning: `附件 ${label}：${unsupportedReason}` } : {}),
   };
 }
 

@@ -58,7 +58,10 @@ function createTempConfigFile(repos, extraConfig = {}) {
       maxAttachmentBytes: 15728640,
       ...(extraConfig.lookup || {}),
     },
-    authCheckIntervalMs: 0,
+    authCheckIntervalMs: extraConfig.authCheckIntervalMs ?? 0,
+    ...(extraConfig.startupAuthCheckDelayMs !== undefined
+      ? { startupAuthCheckDelayMs: extraConfig.startupAuthCheckDelayMs }
+      : {}),
     repos: repos || [
       { id: 'repo-ups', label: '6-10k-ups-hv-single', path: 'C:\\repos\\ups', hint: 'UPS firmware' },
       { id: 'repo-wt', label: 'vmh_ct3k_wt', path: 'C:\\repos\\wt', hint: 'WT firmware' },
@@ -978,7 +981,7 @@ test('Security Gate, DM Slash Commands, WAIT_MORE reuse, and Auth Alert', async 
     assert.equal(h.triageCalls.length, 0);
     assert.equal(h.sentCards.length, 4);
     assert.equal(h.sentCards[0].card.header.title.content, 'Joey Copilot 运行状态');
-    assert.equal(h.sentCards[1].card.header.title.content, '已加载代码仓库（2）');
+    assert.equal(h.sentCards[1].card.header.title.content, '已加载仓库（2）');
     assert.equal(h.sentCards[2].card.header.title.content, '飞书授权需要重新登录');
     assert.equal(h.sentCards[3].card.header.title.content, 'Joey Copilot 使用帮助');
 
@@ -2988,15 +2991,20 @@ test('Provenance coverage across post slash with media, group @Joey, p2p merge_f
       content: '@李',
     });
     const pickCase = h.db.listRecentCases(10).find((c) => c.source_msg_id === 'om_lk_pick_nop2p');
-    await h.orchestrator.handleCardAction({
+    const noP2pIdx = (pickCase.payload?.lookupCandidates || []).findIndex((c) => !c.chatId);
+    assert.ok(noP2pIdx >= 0, 'Expected a no-p2p candidate in ambiguous lookup');
+    const pickRes = await h.orchestrator.handleCardActionSync({
       operator_id: OWNER_ID,
       action_value: JSON.stringify({
         action: CARD_ACTIONS.PICK_LOOKUP_TARGET,
         caseId: pickCase.case_id,
-        candidateIndex: 0,
+        candidateIndex: noP2pIdx,
       }),
     });
-    assert.equal(h.patchedCards.at(-1).card.header.subtitle.content, '查找：李无私聊');
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    assert.equal(h.db.getCase(pickCase.case_id).state, CASE_STATES.PENDING_TARGET_PICK);
+    assert.equal(pickRes?.toast?.type, 'warning');
+    assert.ok(JSON.stringify(pickRes?.card || h.patchedCards.at(-1).card).includes('李无私聊'));
 
     // 6. Flag hydrated via enrichIncomingBatch mgetMessages resolves sender.name & create_time (quiet passive ingress sends final card directly)
     await h.orchestrator.handleFlagMessage({
@@ -5384,7 +5392,7 @@ test('Stage3-6: SELECT_BRANCH guards stale repo, serializes rapid clicks/HANDOFF
         repoId: 'repo-wt',
       }),
     });
-    assert.deepEqual(staleRes?.toast, { type: 'info', content: '当前平台已切换，请查看最新卡片' });
+    assert.deepEqual(staleRes?.toast, { type: 'info', content: '当前仓库已切换，请查看最新卡片' });
     assert.equal(h.db.getCase(c1.case_id).payload.selectedBranchRef || '', '');
 
     // 2. Start slow SELECT_BRANCH on repo-ups (listCalls === 1)
@@ -5588,9 +5596,10 @@ test('AC-01..06: DM direct chat (short/long/multiline), strict media/link bounda
     });
     const helpJson = JSON.stringify(h.sentCards.at(-1).card);
     assert.ok(helpJson.includes('/new'));
-    assert.ok(helpJson.includes('#仓名 问题'));
+    assert.ok(helpJson.includes('#仓库名 问题'));
     assert.ok(helpJson.includes('!事项'));
-    assert.ok(helpJson.includes('~仓名 问题'));
+    assert.ok(helpJson.includes('~仓库名 问题'));
+    assert.equal(helpJson.includes('仓名'), false);
 
     // 6. Media & Feishu link boundary -> enters debouncer -> triage (NEVER direct chat)
     const directCountBeforeMedia = h.directChatCalls.length;
@@ -6222,7 +6231,7 @@ test('AC-16 & AC-17: Quoted reply continuation (case cards + direct chat cache/m
     assert.ok(menuCardTitles.includes('🚀 转交本机 IDE 深度排查'));
     assert.ok(menuCardTitles.includes('确认开启新对话'));
     assert.ok(menuCardTitles.includes('Joey Copilot 运行状态'));
-    assert.ok(menuCardTitles.includes('已加载代码仓库（2）'));
+    assert.ok(menuCardTitles.includes('已加载仓库（2）'));
     assert.ok(menuCardTitles.some((t) => t.includes('飞书授权')));
     assert.ok(menuCardTitles.includes('Joey Copilot 使用帮助'));
 
@@ -7076,5 +7085,370 @@ test('Batch 1 P0 UX E2E: workspace default branch, shared approval options, repl
     assert.equal(expiredRes?.toast?.type, 'warning');
   } finally {
     await h.cleanup();
+  }
+});
+
+test('Batch 2 P1 UX E2E: knowledge_base QA, group debounce passthrough, in-flight quote queue, image+text binding, media post prefix, direct-chat upgrade/reset notice, /clear & unknown slash, and cross-branch handoff warning', async () => {
+  const kbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-b2-kb-'));
+  fs.writeFileSync(path.join(kbDir, '售后手册.md'), '# E03 故障\n阈值 480V\n', 'utf8');
+
+  let triageGateResolve = null;
+  let blockNextTriage = false;
+  let directChatAutoReset = 'idle_timeout';
+
+  const h = createHarness({
+    repos: [
+      { id: 'repo-a', label: '6-10k-ups-hv-single', path: 'C:\\repo\\a', hint: '6-10k UPS' },
+      { id: 'kb-docs', label: '产品知识库', path: kbDir, hint: '售后手册与参数表', kind: 'knowledge_base' },
+    ],
+    extraConfig: {
+      debounce: { textMs: 40, mediaMs: 50, maxWaitMs: 120 },
+    },
+    triageHandler: async () => {
+      if (blockNextTriage) {
+        blockNextTriage = false;
+        await new Promise((r) => {
+          triageGateResolve = r;
+        });
+      }
+      return {
+        structured: {
+          intent: INTENTS.READY_CODE_QA,
+          summary: 'E03 告警排查',
+          recommended_repo_ids: ['repo-a'],
+          recommendation_reason: '匹配 repo-a',
+          branch_hints: [],
+          missing_info: [],
+          suggested_followup_reply: '',
+          task_draft: { summary: '', description: '', due_iso: '' },
+          confidence: 'HIGH',
+        },
+        conversationId: 't_b2',
+      };
+    },
+    analyzeHandler: async () => ({
+      structured: {
+        internal_analysis: '结论：E03 阈值 480V\n依据：售后手册.md\n边界：仅核对文档',
+        evidence_files: ['售后手册.md'],
+        external_reply_draft: '按售后手册，E03 对应母线过压 480V，可先复测母线采样。',
+        needs_more_info: false,
+        followup_questions: [],
+        confidence: 'HIGH',
+        checked_macros: [],
+      },
+      conversationId: 'qa_b2',
+    }),
+    directChatHandler: async () => {
+      const reason = directChatAutoReset;
+      directChatAutoReset = '';
+      return { reply: '可以，我帮你先梳理一下思路。', turns: 1, maxTurns: 10, autoResetReason: reason };
+    },
+  });
+
+  // Override gitManager.getHeadCommitSha to simulate main workspace on different SHA than target branch
+  h.orchestrator.gitManager.getHeadCommitSha = async () => ({
+    ok: true,
+    commitSha: '9'.repeat(40),
+  });
+
+  try {
+    // 1. KnowledgeBase repo QA runs without Git branches/worktrees & hides IDE handoff button
+    await h.orchestrator.handleMessage({
+      message_id: 'om_b2_kb_qa',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '#kb-docs E03 阈值是多少？',
+    });
+    assert.equal(h.analyzeCalls.length, 1);
+    assert.ok(h.analyzeCalls[0].prompt.includes('knowledge_readonly_index'));
+    assert.ok(h.analyzeCalls[0].prompt.includes('售后手册.md'));
+    const kbReviewCardJson = JSON.stringify(h.patchedCards.at(-1)?.card || h.sentCards.at(-1)?.card);
+    assert.equal(kbReviewCardJson.includes('转本机 IDE 深查'), false, 'KB review card must hide IDE handoff');
+
+    // 2. /repos shows [知识库] badge & /status is humanized (no raw inFlight/flagQueue)
+    await h.orchestrator.handleMessage({
+      message_id: 'om_b2_repos',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '/repos',
+    });
+    assert.ok(JSON.stringify(h.sentCards.at(-1).card).includes('[知识库]'));
+
+    await h.orchestrator.handleMessage({
+      message_id: 'om_b2_status',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '/status',
+    });
+    const statusJson = JSON.stringify(h.sentCards.at(-1).card);
+    assert.equal(statusJson.includes('inFlight'), false);
+    assert.equal(statusJson.includes('flagQueue'), false);
+    assert.ok(statusJson.includes('当前忙碌') || statusJson.includes('正在处理'));
+
+    // 3. Unknown slash command gives friendly hint instead of direct chat; /clear maps to /new
+    const directBeforeUnknown = h.directChatCalls.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_b2_unknown_slash',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '/foobar',
+    });
+    assert.equal(h.directChatCalls.length, directBeforeUnknown);
+    assert.ok(h.sentPlainTexts.at(-1).text.includes('未识别指令 /foobar'));
+
+    // 4. Direct chat auto-reset notice + strong-intent quick upgrade card + UPGRADE_DIRECT_CHAT
+    const cardsBeforeUpgrade = h.sentCards.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_b2_direct_upgrade',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: 'repo-a 报 E03 故障阈值在代码里是怎么实现的？',
+    });
+    assert.ok(h.sentPlainTexts.at(-1).text.includes('已自动开启新对话'));
+    assert.equal(h.sentCards.length, cardsBeforeUpgrade + 1, 'strong code QA intent sends quick upgrade card');
+    assert.ok(JSON.stringify(h.sentCards.at(-1).card).includes(CARD_ACTIONS.UPGRADE_DIRECT_CHAT));
+
+    // /clear alias works
+    await h.orchestrator.handleMessage({
+      message_id: 'om_b2_clear',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '/clear',
+    });
+    assert.ok(h.sentPlainTexts.at(-1).text.includes('新对话'));
+
+    // 5. Group @Joey debounce follow-up passthrough (second message from same sender without @Joey merges into same batch)
+    const triageBeforeGroup = h.triageCalls.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_b2_grp_1',
+      chat_id: 'oc_grp_b2',
+      chat_type: 'group',
+      sender_id: 'ou_colleague_b2',
+      sender_type: 'user',
+      message_type: 'text',
+      content: '@Joey 机器报 E03',
+      mentions: [{ name: 'Joey' }],
+    });
+    await h.orchestrator.handleMessage({
+      message_id: 'om_b2_grp_2',
+      chat_id: 'oc_grp_b2',
+      chat_type: 'group',
+      sender_id: 'ou_colleague_b2',
+      sender_type: 'user',
+      message_type: 'text',
+      content: '补充一下母线电压 485V',
+      mentions: [],
+    });
+    await sleep(160);
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    assert.equal(h.triageCalls.length, triageBeforeGroup + 1);
+    const lastGroupPrompt =
+      typeof h.triageCalls.at(-1) === 'string'
+        ? h.triageCalls.at(-1)
+        : h.triageCalls.at(-1)?.prompt || '';
+    assert.ok(lastGroupPrompt.includes('母线电压 485V'));
+
+    // 6. Pure-image DM followed within 30s by referential text binds into triage (not direct chat)
+    const directBeforeImg = h.directChatCalls.length;
+    const triageBeforeImg = h.triageCalls.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_b2_dm_img_1',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'image',
+      content: '[image]',
+    });
+    await sleep(160);
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    const triageAfterImgFlush = h.triageCalls.length;
+    assert.equal(triageAfterImgFlush, triageBeforeImg + 1);
+    // Send referential follow-up text within 30s
+    await h.orchestrator.handleMessage({
+      message_id: 'om_b2_dm_img_followup',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '帮我看看这张图报错是什么原因',
+    });
+    await sleep(160);
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    assert.equal(h.directChatCalls.length, directBeforeImg, 'referential text after image must not go to direct chat');
+    assert.equal(h.triageCalls.length, triageAfterImgFlush + 1);
+    const lastImgPrompt =
+      typeof h.triageCalls.at(-1) === 'string'
+        ? h.triageCalls.at(-1)
+        : h.triageCalls.at(-1)?.prompt || '';
+    assert.ok(lastImgPrompt.includes('帮我看看这张图报错是什么原因'));
+
+    // 7. Media `post` with explicit # prefix respects # shortcut directly
+    const analyzeBeforePost = h.analyzeCalls.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_b2_media_post_hash',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'post',
+      content: '#kb-docs 查一下附件图里的 E03 说明 [image]',
+    });
+    assert.equal(h.analyzeCalls.length, analyzeBeforePost + 1, 'media post with # prefix should route directly to # QA');
+
+    // 8. In-flight quoted reply queues on payload and surfaces 1-click bring-in action when step finishes
+    blockNextTriage = true;
+    const flushPromise = h.orchestrator.handleDebouncedFlush({
+      key: 'b2_inflight_quote',
+      messages: [
+        {
+          message_id: 'om_b2_inflight_src',
+          chat_id: 'oc_dm_owner',
+          chat_type: 'p2p',
+          sender_id: OWNER_ID,
+          message_type: 'merge_forward',
+          content: '请帮我排查下告警',
+        },
+      ],
+    });
+    await sleep(30);
+    const inFlightCase = h.db.listRecentCases(10).find((c) => c.source_msg_id === 'om_b2_inflight_src');
+    assert.ok(inFlightCase && inFlightCase.inbox_card_msg_id);
+    await h.orchestrator.handleMessage({
+      message_id: 'om_b2_inflight_qreply',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      parent_id: inFlightCase.inbox_card_msg_id,
+      content: '补充：客户是天科纳能机型',
+    });
+    assert.ok(h.sentPlainTexts.at(-1).text.includes('已暂存'));
+    triageGateResolve?.();
+    await flushPromise;
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+
+    const afterFinishCardJson = JSON.stringify(h.patchedCards.at(-1)?.card || {});
+    assert.ok(
+      afterFinishCardJson.includes(CARD_ACTIONS.APPLY_PENDING_FOLLOWUPS),
+      'finished card must surface 1-click bring-in button for queued in-flight followups'
+    );
+    await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.APPLY_PENDING_FOLLOWUPS,
+        caseId: inFlightCase.case_id,
+      }),
+    });
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    const drainedCase = h.db.getCase(inFlightCase.case_id);
+    assert.ok(
+      String(drainedCase.payload?.ownerNotes || '').includes('天科纳能机型'),
+      '1-click APPLY_PENDING_FOLLOWUPS must merge queued reply into ownerNotes'
+    );
+    assert.equal((drainedCase.payload?.queuedQuotedReplies || []).length, 0);
+
+    // 9. Cross-branch IDE handoff detects main workspace HEAD mismatch and warns with git switch
+    const handoffRes = await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.HANDOFF_DEEP_QA,
+        caseId: drainedCase.case_id,
+        repoId: 'repo-a',
+      }),
+    });
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    const handoffCardJson = JSON.stringify(handoffRes?.card || h.patchedCards.at(-1).card);
+    assert.ok(handoffCardJson.includes('HEAD') && handoffCardJson.includes('不一致'));
+    assert.ok(handoffCardJson.includes('git switch') || handoffCardJson.includes('git checkout'));
+
+    // 10. Direction B: referential direct-chat text followed within 30s by pure image DM auto-links text into triage
+    const triageBeforeRefImg = h.triageCalls.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_b2_ref_text_first',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '下面这张截图帮我看下报错原因',
+    });
+    await h.orchestrator.handleMessage({
+      message_id: 'om_b2_pure_img_after_text',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'image',
+      content: '[image]',
+    });
+    await sleep(160);
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    assert.equal(h.triageCalls.length, triageBeforeRefImg + 1);
+    const lastRefImgPrompt =
+      typeof h.triageCalls.at(-1) === 'string'
+        ? h.triageCalls.at(-1)
+        : h.triageCalls.at(-1)?.prompt || '';
+    assert.ok(
+      lastRefImgPrompt.includes('下面这张截图帮我看下报错原因'),
+      'pure media DM must auto-link recent referential direct-chat text'
+    );
+
+    // 11. Clicking UPGRADE_DIRECT_CHAT card button launches direct code QA
+    const analyzeBeforeUpgradeClick = h.analyzeCalls.length;
+    await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      message_id: 'om_upgrade_btn_card_1',
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.UPGRADE_DIRECT_CHAT,
+        upgradeKind: 'code_qa',
+        repoId: 'kb-docs',
+        question: 'E03 阈值是多少',
+      }),
+    });
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    assert.equal(h.analyzeCalls.length, analyzeBeforeUpgradeClick + 1);
+
+    // 12. Delayed startup auth check fires cleanly and cancels cleanly on stop
+    let startupAuthCalls = 0;
+    const hAuth = createHarness({
+      extraConfig: { authCheckIntervalMs: 600000, startupAuthCheckDelayMs: 25 },
+    });
+    const origCheck = hAuth.orchestrator.checkAuthStatus.bind(hAuth.orchestrator);
+    hAuth.orchestrator.checkAuthStatus = async (...args) => {
+      startupAuthCalls += 1;
+      return origCheck(...args);
+    };
+    try {
+      hAuth.orchestrator.start();
+      assert.equal(startupAuthCalls, 0, 'startup auth check must be delayed, not synchronous');
+      await sleep(70);
+      assert.equal(startupAuthCalls, 1, 'delayed startup auth check should run once');
+    } finally {
+      await hAuth.cleanup();
+    }
+  } finally {
+    await h.cleanup();
+    fs.rmSync(kbDir, { recursive: true, force: true });
   }
 });

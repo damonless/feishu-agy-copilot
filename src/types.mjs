@@ -43,6 +43,11 @@ export const INTENTS = Object.freeze({
   READY_TASK: 'READY_TASK',
 });
 
+export const SOURCE_KINDS = Object.freeze({
+  CODE: 'code',
+  KNOWLEDGE: 'knowledge',
+});
+
 export const CARD_ACTIONS = Object.freeze({
   PICK_LOOKUP_TARGET: 'pick_lookup_target',
   SELECT_REPO: 'select_repo',
@@ -69,6 +74,8 @@ export const CARD_ACTIONS = Object.freeze({
   FORCE_ANALYZE_WAITING: 'force_analyze_waiting',
   CONFIRM_NEW_CHAT: 'confirm_new_chat',
   CANCEL_NEW_CHAT: 'cancel_new_chat',
+  UPGRADE_DIRECT_CHAT: 'upgrade_direct_chat',
+  APPLY_PENDING_FOLLOWUPS: 'apply_pending_followups',
   QUICK_PICK_RECENT_CONTACT: 'quick_pick_recent_contact',
   SUBMIT_QUICK_LOOKUP: 'submit_quick_lookup',
   SUBMIT_QUICK_CODE_QA: 'submit_quick_code_qa',
@@ -86,6 +93,14 @@ export const BOT_MENU_KEYS = Object.freeze({
   AUTH: 'menu_auth',
   HELP: 'menu_help',
 });
+
+export const RECOMMENDED_BOT_MENU_KEYS = Object.freeze([
+  BOT_MENU_KEYS.LOOKUP_COLLEAGUE,
+  BOT_MENU_KEYS.CODE_QA,
+  BOT_MENU_KEYS.CREATE_TASK,
+  BOT_MENU_KEYS.NEW_CHAT,
+  BOT_MENU_KEYS.HELP,
+]);
 
 export function resolveProjectPath(...segments) {
   return path.join(PROJECT_ROOT, ...segments);

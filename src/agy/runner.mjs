@@ -504,6 +504,7 @@ export class AgyRunner {
     });
     this._chatLastActiveAt = 0;
     this._chatSessionTurns = 0;
+    this._chatPendingResetReason = '';
     this._activeOneShots = new Set();
     this._activeRetryTimers = new Set();
     this._activeByKey = new Map();
@@ -692,12 +693,16 @@ export class AgyRunner {
         ? String(promptOrBuilder({ isFirstTurn }) ?? '')
         : String(promptOrBuilder ?? '');
 
-    const finalize = (res, usedStream) => {
+    const finalize = (res, usedStream, autoResetReason = '') => {
       const now = nowMs();
       this._chatLastActiveAt = now;
       if (usedStream) {
-        this._chatSessionTurns =
+        const turnsAfter =
           this._chatSlot.worker && !this._chatSlot.worker.closed ? this._chatSlot.worker.turns : 0;
+        this._chatSessionTurns = turnsAfter;
+        if (turnsAfter === 0) {
+          this._chatPendingResetReason = 'max_turns';
+        }
       } else {
         this._chatSessionTurns = 0;
       }
@@ -708,6 +713,7 @@ export class AgyRunner {
         reply,
         turns: this._chatSessionTurns,
         maxTurns: this.directChatMaxTurns,
+        autoResetReason,
       };
     };
 
@@ -720,6 +726,7 @@ export class AgyRunner {
       allowPlainTextReply: true,
     };
 
+    let autoResetReason = '';
     if (this.directChatMode === 'stream') {
       try {
         const res = await this._enqueueStreamSlotTurn(this._chatSlot, resolvePrompt, {
@@ -733,10 +740,15 @@ export class AgyRunner {
             ) {
               this._closeStreamSlot(this._chatSlot);
               this._chatSessionTurns = 0;
+              autoResetReason = 'idle_timeout';
+              this._chatPendingResetReason = '';
+            } else if (this._chatPendingResetReason) {
+              autoResetReason = this._chatPendingResetReason;
+              this._chatPendingResetReason = '';
             }
           },
         });
-        return finalize(res, true);
+        return finalize(res, true, autoResetReason);
       } catch (err) {
         if (
           this._disposed ||
@@ -753,7 +765,7 @@ export class AgyRunner {
           ...oneShotOptions,
           cancelKey,
         });
-        return finalize(fallbackRes, false);
+        return finalize(fallbackRes, false, autoResetReason);
       }
     }
 
@@ -762,7 +774,7 @@ export class AgyRunner {
       ...oneShotOptions,
       cancelKey,
     });
-    return finalize(res, false);
+    return finalize(res, false, autoResetReason);
   }
 
   resetDirectChat() {
@@ -777,6 +789,7 @@ export class AgyRunner {
     }
     this._chatLastActiveAt = 0;
     this._chatSessionTurns = 0;
+    this._chatPendingResetReason = '';
   }
 
   getDirectChatStatus({ nowMs = () => Date.now() } = {}) {
