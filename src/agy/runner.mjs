@@ -6,7 +6,15 @@ import { StringDecoder } from 'node:string_decoder';
 import { resolveProjectPath } from '../types.mjs';
 import { sanitizeExternalDraft } from './prompts.mjs';
 
-export const DEFAULT_AGY_BIN = 'C:\\Users\\Administrator\\AppData\\Local\\agy\\bin\\agy.exe';
+export const DEFAULT_AGY_BIN =
+  process.platform === 'win32'
+    ? path.join(
+        process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
+        'agy',
+        'bin',
+        'agy.exe'
+      )
+    : 'agy';
 
 export const CODE_QA_READONLY_SETTINGS = JSON.stringify({
   permissions: {

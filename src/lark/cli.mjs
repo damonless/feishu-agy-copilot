@@ -1,10 +1,34 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { FeishuFastPatcher } from './fast-patch.mjs';
 
-export const DEFAULT_LARK_CLI_EXE =
-  'C:\\Users\\Administrator\\AppData\\Local\\NodeJS\\node-v22.23.3-win-x64\\node_modules\\@larksuite\\cli\\bin\\lark-cli.exe';
+function detectDefaultLarkCliExe() {
+  if (process.platform !== 'win32') {
+    return 'lark-cli';
+  }
+  const candidates = [
+    path.join(path.dirname(process.execPath), 'node_modules', '@larksuite', 'cli', 'bin', 'lark-cli.exe'),
+    path.join(
+      process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
+      'npm',
+      'node_modules',
+      '@larksuite',
+      'cli',
+      'bin',
+      'lark-cli.exe'
+    ),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return candidates[0];
+}
+
+export const DEFAULT_LARK_CLI_EXE = detectDefaultLarkCliExe();
 
 export function resolveLarkCliBin(preferredPath) {
   if (typeof preferredPath === 'string' && preferredPath.trim()) {

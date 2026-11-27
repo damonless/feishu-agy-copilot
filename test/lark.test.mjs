@@ -3960,7 +3960,7 @@ test('Batch 1 UX cards & LarkEventBus CLI degradation: ISO due date slicing, sta
 });
 
 test('Batch 2 cards & enricher: unified discard labels, no unjustified primary highlight in picker, clean RepoPicker, knowledge approval card, direct-chat upgrade card, and unsupported cloud link warnings', async () => {
-  const { buildDirectChatUpgradeCard, buildRepoPickerCard } = await import('../src/lark/cards.mjs');
+  const { buildDirectChatUpgradeCard } = await import('../src/lark/cards.mjs');
   const { extractFeishuUnsupportedCloudUrls } = await import('../src/lark/enricher.mjs');
 
   // 1. Target picker: marks (无私聊记录), uses default (no unjustified primary_filled), footer uses 暂不处理
@@ -4012,4 +4012,16 @@ test('Batch 2 cards & enricher: unified discard labels, no unjustified primary h
   );
   assert.equal(urls.length, 5);
   assert.equal(urls.some((u) => u.includes('/docx/')), false);
+
+  // 6. Task preview card supports pendingFollowupsCount bring-in button and unified 改为查仓库 / 暂不处理 labels
+  const taskCard = buildTaskPreviewCard({
+    caseId: 'c_task_b2',
+    taskDraft: { summary: '核对参数表', description: '检查电压阈值' },
+    pendingFollowupsCount: 1,
+  });
+  assert.equal(validateCard2Schema(taskCard), true);
+  const taskJson = JSON.stringify(taskCard);
+  assert.ok(taskJson.includes(CARD_ACTIONS.APPLY_PENDING_FOLLOWUPS));
+  assert.ok(taskJson.includes('改为查仓库'));
+  assert.ok(taskJson.includes('暂不处理'));
 });

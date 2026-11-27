@@ -3,69 +3,21 @@
   "appId": "cli_your_app_id",
   "appSecret": "",
   "defaultTasklistGuid": "",
-  "flagPoller": {
-    "enabled": true,
-    "intervalMs": 60000,
-    "flagDebounceMs": 4000
-  },
-  "debounce": {
-    "textMs": 8000,
-    "mediaMs": 15000,
-    "maxWaitMs": 45000
-  },
-  "triage": {
-    "mode": "stream",
-    "model": "gemini-4-hydrogen-low",
-    "timeoutMs": 90000,
-    "recycleAfterTurns": 10
-  },
-  "directChat": {
-    "mode": "stream",
-    "model": "gemini-4-hydrogen-low",
-    "timeoutMs": 60000,
-    "maxTurns": 10,
-    "idleTimeoutMs": 1800000,
-    "thinkingEmoji": "THINKING"
-  },
-  "demandWindow": {
-    "mode": "stream",
-    "model": "gemini-4-hydrogen-medium",
-    "timeoutMs": 120000,
-    "recycleAfterTurns": 10
-  },
-  "codeQa": {
-    "model": "gemini-4-hydrogen-medium",
-    "timeoutMs": 240000
-  },
-  "lookup": {
-    "pageSize": 25,
-    "maxPages": 3,
-    "maxMessages": 60,
-    "expandStep": 20,
-    "maxLookbackDays": 7,
-    "maxAttachmentBytes": 15728640
-  },
-  "watchdog": {
-    "processName": "Feishu.exe",
-    "pollIntervalMs": 3000,
-    "exitGraceMs": 120000,
-    "pipeName": "\\\\.\\pipe\\feishu-agy-copilot-ctl"
-  },
-  "authCheckIntervalMs": 21600000,
   "repos": [
     {
       "id": "UPS1-3K",
       "label": "UPS1-3K",
-      "path": "D:\\Code\\u.psdr.l.ct3k",
+      "kind": "code",
+      "path": "D:\\Code\\ups-1-3k",
       "projectSubdir": ".",
-      "hint": "UPS 1-3K 低压单相平台（CT1K / CT3K / 1KLI / 2-3KLV）"
+      "hint": "UPS 1-3K 单相固件仓库（填写机型、关键词与职责范围）"
     },
     {
-      "id": "INV3KU",
-      "label": "INV3KU",
-      "path": "D:\\Code\\vmh_ct3k_center_ctr",
-      "projectSubdir": "INV3K_5K_VMH",
-      "hint": "离网逆变器 3KU 平台（中控与主控同库多分支）"
+      "id": "KB-DOCS",
+      "label": "产品知识库",
+      "kind": "knowledge",
+      "path": "D:\\Docs\\product-kb",
+      "hint": "本地文档与表格知识库（支持 .md/.txt/.csv/.xlsx，无需 Git）"
     }
   ]
 }

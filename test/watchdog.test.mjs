@@ -9,6 +9,7 @@ import { afterEach, describe, it } from 'node:test';
 
 import {
   FeishuWatchdog,
+  parseProcessNames,
   probeControlPipe,
   resolveControlPipeName,
 } from '../scripts/feishu-watchdog.mjs';
@@ -418,5 +419,59 @@ describe('FeishuWatchdog', () => {
     assert.match(content, /\[copilot:stderr\] err-after-exit/);
     assert.match(content, /\[copilot:stderr\] final-stderr-tail/);
     assert.match(content, /\[watchdog\] Copilot exited \(code=0, signal=null\)/);
+  });
+
+  it('supports Feishu.exe + Lark.exe process compatibility and trips/resets rapid-crash circuit breaker', async () => {
+    assert.deepEqual(parseProcessNames('Feishu.exe'), ['Feishu.exe', 'Lark.exe']);
+    assert.deepEqual(parseProcessNames('Feishu.exe,Lark.exe'), ['Feishu.exe', 'Lark.exe']);
+    assert.deepEqual(parseProcessNames(['Lark.exe']), ['Lark.exe']);
+
+    const dir = makeTempDir();
+    const logDir = path.join(dir, 'logs');
+    let now = 5_000_000;
+    let feishuRunning = true;
+    const spawned = [];
+
+    const wd = new FeishuWatchdog({
+      projectRoot: dir,
+      logDir,
+      pipeName: makeTestPipeName(),
+      checkFeishuRunningFn: async () => feishuRunning,
+      probePipeFn: async () => ({ ok: false }),
+      crashBackoffMs: [100, 100, 100],
+      circuitBreakerMaxCrashes: 3,
+      circuitBreakerWindowMs: 60_000,
+      spawnFn: () => {
+        const child = makeMockChild(7000 + spawned.length);
+        spawned.push(child);
+        return child;
+      },
+      nowFn: () => now,
+    });
+
+    // 3 rapid crashes trip the circuit breaker
+    for (let i = 0; i < 3; i += 1) {
+      await wd.tick();
+      assert.equal(spawned.length, i + 1);
+      now += 1000;
+      spawned[i].emit('close', 1, null);
+      await wd._childExitPromise;
+      now += 200;
+    }
+
+    assert.equal(wd._circuitBreakerTripped, true);
+    // Subsequent tick while Feishu stays running MUST NOT spawn another child
+    await wd.tick();
+    assert.equal(spawned.length, 3);
+
+    // When Feishu exits and comes back, circuit breaker resets cleanly and spawns again
+    feishuRunning = false;
+    await wd.tick();
+    assert.equal(wd._circuitBreakerTripped, false);
+
+    feishuRunning = true;
+    now += 500;
+    await wd.tick();
+    assert.equal(spawned.length, 4);
   });
 });

@@ -133,7 +133,8 @@ export function buildDeepHandoffPrompt({
   const demandSummary =
     payload.demand_summary || triage.demand_summary || '请基于同事原话排查根因并给出回复建议';
   const combinedText = payload.combinedText || caseData?.combinedText || '(无原始消息文本)';
-  const attachments = payload.attachments || caseData?.attachments || [];
+  const attachments =
+    payload.attachments || payload.enriched?.attachments || caseData?.attachments || [];
   const attachmentLines = formatAttachmentPaths(attachments);
   const guidance = [ownerNotes, focusHint, payload.extraGuidance, payload.focusHint]
     .map((v) => String(v ?? '').trim())

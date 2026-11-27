@@ -268,21 +268,21 @@ const DEFAULT_ADAPTERS = new Map([
 
 export function getSourceAdapter(source) {
   const rawKind = typeof source?.kind === 'string' ? source.kind.trim().toLowerCase() : '';
-  if (rawKind && DEFAULT_ADAPTERS.has(rawKind)) {
-    const custom = DEFAULT_ADAPTERS.get(rawKind);
-    return {
-      ...custom,
-      capabilities: custom.capabilities || {
-        supportsBranches: Boolean(custom.supportsBranches),
-        supportsIdeHandoff: Boolean(custom.supportsIdeHandoff),
-      },
-    };
-  }
-  const kind = resolveSourceKind(source);
-  const adapter = DEFAULT_ADAPTERS.get(kind) || DEFAULT_ADAPTERS.get(SOURCE_KINDS.CODE);
+  const resolvedKind = resolveSourceKind(source);
+  const adapter =
+    (rawKind && DEFAULT_ADAPTERS.get(rawKind)) ||
+    DEFAULT_ADAPTERS.get(resolvedKind) ||
+    DEFAULT_ADAPTERS.get(SOURCE_KINDS.CODE);
+  const isBuiltinKind =
+    adapter.kind === SOURCE_KINDS.CODE || adapter.kind === SOURCE_KINDS.KNOWLEDGE;
   return {
     ...adapter,
-    capabilities: resolveSourceCapabilities(source),
+    capabilities: isBuiltinKind
+      ? resolveSourceCapabilities(source)
+      : adapter.capabilities || {
+          supportsBranches: Boolean(adapter.supportsBranches),
+          supportsIdeHandoff: Boolean(adapter.supportsIdeHandoff),
+        },
   };
 }
 

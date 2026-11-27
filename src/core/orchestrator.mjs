@@ -494,6 +494,22 @@ function buildInfoCard({ title, subtitle, template = 'blue', tagText, markdown, 
   };
 }
 
+function dedupeDocExcerpts(primary = [], secondary = []) {
+  const result = [];
+  const seen = new Set();
+  for (const d of [
+    ...(Array.isArray(primary) ? primary : []),
+    ...(Array.isArray(secondary) ? secondary : []),
+  ]) {
+    if (!d) continue;
+    const key = String(d.url || d.documentId || d.title || '').trim() || JSON.stringify(d);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(d);
+  }
+  return result;
+}
+
 const DM_RECENT_MEDIA_TTL_MS = 30 * 1000;
 const REFERENTIAL_MEDIA_RE =
   /(?:这张|这个图|上面|刚才|截图|图里|图片|看下|看看|帮我看|报错|告警|故障|波形|什么意思|怎么回事|看一眼|分析一下)/;
@@ -1520,16 +1536,24 @@ export class CopilotOrchestrator {
             const extraText = quotedText ? `\n\n引用背景：${quotedText}` : '';
             if (postCmd.kind === 'code_qa_direct') {
               await this._handleHashCodeQaDirect(msg, postCmd.repo, `${postCmd.question}${extraText}`, {
+                branchHint: postCmd.branchHint || '',
                 preEnriched: mediaEnriched,
               });
             } else if (postCmd.kind === 'code_qa_auto') {
               await this._handleHashCodeQaAuto(msg, `${postCmd.question}${extraText}`, {
+                branchHint: postCmd.branchHint || '',
                 preEnriched: mediaEnriched,
               });
             } else if (postCmd.kind === 'task_quick') {
-              await this._handleBangQuickTask(msg, postCmd.text, { quotedText });
+              await this._handleBangQuickTask(msg, postCmd.text, {
+                quotedText,
+                preEnriched: mediaEnriched,
+              });
             } else if (postCmd.kind === 'handoff_direct') {
-              await this._handleTildeDirectHandoff(msg, postCmd.repo, `${postCmd.question}${extraText}`);
+              await this._handleTildeDirectHandoff(msg, postCmd.repo, `${postCmd.question}${extraText}`, {
+                branchHint: postCmd.branchHint || '',
+                preEnriched: mediaEnriched,
+              });
             }
           });
           return;
@@ -1788,10 +1812,9 @@ export class CopilotOrchestrator {
     const chatId = msg?.chat_id || '';
     const senderId = getSenderId(msg) || this.config.ownerOpenId;
     const messageId = getMsgId(msg) || '';
-    const docExcerpts = [
-      ...(Array.isArray(preEnriched?.docExcerpts) ? preEnriched.docExcerpts : []),
-      ...(await this._fetchDocExcerptsForText(question)),
-    ];
+    const preDocs = Array.isArray(preEnriched?.docExcerpts) ? preEnriched.docExcerpts : [];
+    const fetchedDocs = await this._fetchDocExcerptsForText(question);
+    const docExcerpts = dedupeDocExcerpts(preDocs, fetchedDocs);
     const adapter = getSourceAdapter(repo);
 
     let caseData = this.db.createCase({
@@ -1887,10 +1910,9 @@ export class CopilotOrchestrator {
     const senderId = getSenderId(msg) || this.config.ownerOpenId;
     const messageId = getMsgId(msg) || '';
     const repos = this._reloadReposSafe();
-    const docExcerpts = [
-      ...(Array.isArray(preEnriched?.docExcerpts) ? preEnriched.docExcerpts : []),
-      ...(await this._fetchDocExcerptsForText(question)),
-    ];
+    const preDocs = Array.isArray(preEnriched?.docExcerpts) ? preEnriched.docExcerpts : [];
+    const fetchedDocs = await this._fetchDocExcerptsForText(question);
+    const docExcerpts = dedupeDocExcerpts(preDocs, fetchedDocs);
 
     let caseData = this.db.createCase({
       state: CASE_STATES.ENRICHING,
@@ -1997,7 +2019,11 @@ export class CopilotOrchestrator {
     });
   }
 
-  async _handleBangQuickTask(msg, text, { quotedText = '', cardMsgId = null, syncContext = null } = {}) {
+  async _handleBangQuickTask(
+    msg,
+    text,
+    { quotedText = '', cardMsgId = null, syncContext = null, preEnriched = null } = {}
+  ) {
     const chatId = msg?.chat_id || '';
     const senderId = getSenderId(msg) || this.config.ownerOpenId;
     const messageId = getMsgId(msg) || '';
@@ -2007,7 +2033,7 @@ export class CopilotOrchestrator {
       source_chat_id: chatId,
       source_msg_id: messageId,
       source_sender_open_id: senderId,
-      source_app_link: '',
+      source_app_link: preEnriched?.sourceAppLink || '',
       inbox_card_msg_id: cardMsgId || null,
       payload: {
         trigger: 'bang_task',
@@ -2015,12 +2041,18 @@ export class CopilotOrchestrator {
         ownerNotes: '',
         enriched: {
           combinedText: quotedText ? `${text}\n\n引用背景：${quotedText}` : text,
-          attachments: [],
-          attachmentPreviews: [],
-          docExcerpts: [],
-          sourceAppLink: '',
-          rawMessages: msg ? [msg] : [],
-          warnings: [],
+          attachments: Array.isArray(preEnriched?.attachments) ? preEnriched.attachments : [],
+          attachmentPreviews: Array.isArray(preEnriched?.attachmentPreviews)
+            ? preEnriched.attachmentPreviews
+            : [],
+          docExcerpts: Array.isArray(preEnriched?.docExcerpts) ? preEnriched.docExcerpts : [],
+          sourceAppLink: preEnriched?.sourceAppLink || '',
+          rawMessages: Array.isArray(preEnriched?.rawMessages)
+            ? preEnriched.rawMessages
+            : msg
+              ? [msg]
+              : [],
+          warnings: Array.isArray(preEnriched?.warnings) ? preEnriched.warnings : [],
         },
       },
     });
@@ -2097,7 +2129,7 @@ export class CopilotOrchestrator {
     msg,
     repo,
     question,
-    { branchHint = '', cardMsgId = null, syncContext = null } = {}
+    { branchHint = '', cardMsgId = null, syncContext = null, preEnriched = null } = {}
   ) {
     const adapter = getSourceAdapter(repo);
     if (!adapter.supportsIdeHandoff) {
@@ -2124,14 +2156,17 @@ export class CopilotOrchestrator {
     const senderId = getSenderId(msg) || this.config.ownerOpenId;
     const messageId = getMsgId(msg) || '';
     const cleanBranchHint = String(branchHint || '').trim();
-    const docExcerpts = await this._fetchDocExcerptsForText(question);
+    const docExcerpts = dedupeDocExcerpts(
+      Array.isArray(preEnriched?.docExcerpts) ? preEnriched.docExcerpts : [],
+      await this._fetchDocExcerptsForText(question)
+    );
 
     let caseData = this.db.createCase({
       state: CASE_STATES.PENDING_APPROVAL,
       source_chat_id: chatId,
       source_msg_id: messageId,
       source_sender_open_id: senderId,
-      source_app_link: '',
+      source_app_link: preEnriched?.sourceAppLink || '',
       inbox_card_msg_id: cardMsgId || null,
       repo_id: repo.id,
       payload: {
@@ -2145,12 +2180,18 @@ export class CopilotOrchestrator {
         combinedText: question,
         enriched: {
           combinedText: question,
-          attachments: [],
-          attachmentPreviews: [],
+          attachments: Array.isArray(preEnriched?.attachments) ? preEnriched.attachments : [],
+          attachmentPreviews: Array.isArray(preEnriched?.attachmentPreviews)
+            ? preEnriched.attachmentPreviews
+            : [],
           docExcerpts,
-          sourceAppLink: '',
-          rawMessages: msg ? [msg] : [],
-          warnings: [],
+          sourceAppLink: preEnriched?.sourceAppLink || '',
+          rawMessages: Array.isArray(preEnriched?.rawMessages)
+            ? preEnriched.rawMessages
+            : msg
+              ? [msg]
+              : [],
+          warnings: Array.isArray(preEnriched?.warnings) ? preEnriched.warnings : [],
         },
       },
     });
@@ -2333,8 +2374,11 @@ export class CopilotOrchestrator {
       .map((item) => String(item?.rawText || '').trim())
       .filter(Boolean)
       .join('\n');
+    const mediaMessages = queued
+      .filter((item) => Boolean(item?.hasMedia) && item?.msg)
+      .map((item) => item.msg);
     const firstItem = queued[0] || {};
-    const anyMedia = queued.some((item) => Boolean(item?.hasMedia));
+    const anyMedia = mediaMessages.length > 0 || queued.some((item) => Boolean(item?.hasMedia));
 
     const clearedCase = this.db.updateCase(caseId, {
       payload: {
@@ -2342,17 +2386,25 @@ export class CopilotOrchestrator {
         queuedQuotedReplies: [],
       },
     });
-    this.db.appendAudit(caseId, 'queued_quoted_reply_drained', { count: queued.length });
+    this.db.appendAudit(caseId, 'queued_quoted_reply_drained', {
+      count: queued.length,
+      mediaCount: mediaMessages.length,
+    });
 
     return await this._handleQuotedCaseReply(
-      firstItem.msg || { message_id: firstItem.messageId || '', content: combinedQueuedText },
+      mediaMessages[0] || firstItem.msg || { message_id: firstItem.messageId || '', content: combinedQueuedText },
       clearedCase,
       combinedQueuedText,
-      { hasMedia: anyMedia }
+      { hasMedia: anyMedia, mediaMessages }
     );
   }
 
-  async _handleQuotedCaseReply(msg, linkedCase, rawText, { hasMedia = false } = {}) {
+  async _handleQuotedCaseReply(
+    msg,
+    linkedCase,
+    rawText,
+    { hasMedia = false, mediaMessages = null } = {}
+  ) {
     const caseId = linkedCase.case_id;
     const payload = linkedCase.payload || {};
 
@@ -2386,24 +2438,36 @@ export class CopilotOrchestrator {
 
     let mediaEnriched = null;
     if (hasMedia) {
-      try {
-        mediaEnriched = await enrichIncomingBatch({
-          batch: [msg],
-          larkCli: this.larkCli,
-          uatQueue: this.uatQueue,
-          resourceDir: this.resourceDir,
-          maxAttachmentBytes: this.config.lookup?.maxAttachmentBytes ?? 15728640,
-        });
-      } catch (err) {
-        this.logger.warn?.(
-          `[Orchestrator] Quoted media enrich failed for ${caseId}:`,
-          err?.message || err
-        );
+      const batchToEnrich =
+        Array.isArray(mediaMessages) && mediaMessages.length > 0
+          ? mediaMessages
+          : msg
+            ? [msg]
+            : [];
+      if (batchToEnrich.length > 0) {
+        try {
+          mediaEnriched = await enrichIncomingBatch({
+            batch: batchToEnrich,
+            larkCli: this.larkCli,
+            uatQueue: this.uatQueue,
+            resourceDir: this.resourceDir,
+            maxAttachmentBytes: this.config.lookup?.maxAttachmentBytes ?? 15728640,
+          });
+        } catch (err) {
+          this.logger.warn?.(
+            `[Orchestrator] Quoted media enrich failed for ${caseId}:`,
+            err?.message || err
+          );
+        }
       }
     }
 
+    const mediaText = String(mediaEnriched?.combinedText || '').trim();
+    const trimmedRawText = String(rawText || '').trim();
     const effectiveText =
-      String(mediaEnriched?.combinedText || rawText || '').trim() ||
+      (trimmedRawText && mediaText && !mediaText.includes(trimmedRawText)
+        ? `${trimmedRawText}\n${mediaText}`
+        : mediaText || trimmedRawText) ||
       (hasMedia ? `[${getMsgType(msg)}]` : '');
     const nextNotes = [payload.ownerNotes, effectiveText].filter(Boolean).join('\n');
     const extraDocs = !hasMedia && effectiveText ? await this._fetchDocExcerptsForText(effectiveText) : [];
@@ -2540,6 +2604,12 @@ export class CopilotOrchestrator {
     if (linkedCase.state === CASE_STATES.PENDING_REPLY_REVIEW) {
       const targetRepoId = linkedCase.repo_id || payload.selectedRepoId || '';
       const savedBranch = payload.selectedBranch;
+      const targetRepoObj = targetRepoId
+        ? this._reloadReposSafe().find((r) => r.id === targetRepoId) || null
+        : null;
+      const targetSupportsBranches = targetRepoObj
+        ? Boolean(getSourceAdapter(targetRepoObj).supportsBranches)
+        : true;
       const workingCase = hasEnrichedAdditions
         ? this.db.updateCase(caseId, {
             payload: {
@@ -2548,7 +2618,7 @@ export class CopilotOrchestrator {
             },
           })
         : linkedCase;
-      if (targetRepoId && savedBranch?.ref) {
+      if (targetRepoId && (savedBranch?.ref || !targetSupportsBranches)) {
         this.db.appendAudit(caseId, 'quoted_reply_reanalyze', {
           addedLength: effectiveText.length,
           hasMedia,
@@ -2559,7 +2629,7 @@ export class CopilotOrchestrator {
             targetRepoId,
             nextNotes,
             [CASE_STATES.PENDING_REPLY_REVIEW],
-            { branch: savedBranch }
+            { branch: targetSupportsBranches ? savedBranch : null }
           );
         } catch (err) {
           return await failQuotedCase(workingCase, err, '引用追问分析失败');
@@ -2619,13 +2689,21 @@ export class CopilotOrchestrator {
       }
     }
 
-    // Terminal COMPLETED with repo+branch -> spawn linked follow-up Case without mutating terminal row
+    // Terminal COMPLETED with repo (plus branch for code repos, or branchless for knowledge bases)
+    // -> spawn linked follow-up Case without mutating terminal row
+    const completedRepoId = linkedCase.repo_id || payload.selectedRepoId || '';
+    const completedRepoObj = completedRepoId
+      ? this._reloadReposSafe().find((r) => r.id === completedRepoId) || null
+      : null;
+    const completedSupportsBranches = completedRepoObj
+      ? Boolean(getSourceAdapter(completedRepoObj).supportsBranches)
+      : true;
     if (
       linkedCase.state === CASE_STATES.COMPLETED &&
-      (linkedCase.repo_id || payload.selectedRepoId) &&
-      payload.selectedBranch?.ref
+      completedRepoId &&
+      (payload.selectedBranch?.ref || !completedSupportsBranches)
     ) {
-      const repoId = linkedCase.repo_id || payload.selectedRepoId;
+      const repoId = completedRepoId;
       const priorSummary = String(linkedCase.analysis?.internal_analysis || '').slice(0, 800);
       const followupNotes = [
         payload.ownerNotes,
@@ -2654,8 +2732,8 @@ export class CopilotOrchestrator {
           enriched: followupEnriched,
           recommendedRepoId: repoId,
           selectedRepoId: repoId,
-          selectedBranchRef: payload.selectedBranch.ref,
-          selectedBranch: payload.selectedBranch,
+          selectedBranchRef: completedSupportsBranches ? payload.selectedBranch?.ref || '' : '',
+          selectedBranch: completedSupportsBranches ? payload.selectedBranch || null : null,
           ownerNotes: followupNotes,
         },
       });
@@ -2671,7 +2749,7 @@ export class CopilotOrchestrator {
           repoId,
           followupNotes,
           [CASE_STATES.PENDING_APPROVAL],
-          { branch: payload.selectedBranch }
+          { branch: completedSupportsBranches ? payload.selectedBranch : null }
         );
       } catch (err) {
         return await failQuotedCase(followupCase, err, '引用追问分析失败');
@@ -3358,6 +3436,10 @@ export class CopilotOrchestrator {
       recommendedRepoId: recommendedRepo?.id || '',
     });
 
+    const pendingFollowupsCount = Array.isArray(caseData.payload?.queuedQuotedReplies)
+      ? caseData.payload.queuedQuotedReplies.length
+      : 0;
+
     if (demand.decision === INTENTS.READY_TASK) {
       caseData = this.db.updateCase(caseId, { state: CASE_STATES.PENDING_TASK_CONFIRM });
       await this._sendOrPatchCaseCard(
@@ -3366,6 +3448,8 @@ export class CopilotOrchestrator {
           caseId,
           taskDraft: demand.task_draft || {},
           sourceAppLink,
+          sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
+          pendingFollowupsCount,
         })
       );
       return this.db.getCase(caseId);
@@ -3381,6 +3465,8 @@ export class CopilotOrchestrator {
           missingInfo: demand.missing_info || [],
           suggestedFollowup: demand.suggested_followup_reply || '',
           sourceAppLink,
+          sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
+          pendingFollowupsCount,
         })
       );
       return this.db.getCase(caseId);
@@ -3881,6 +3967,9 @@ export class CopilotOrchestrator {
 
       case INTENTS.READY_TASK: {
         caseData = this.db.updateCase(caseId, { state: CASE_STATES.PENDING_TASK_CONFIRM });
+        const pendingFollowupsCount = Array.isArray(caseData.payload?.queuedQuotedReplies)
+          ? caseData.payload.queuedQuotedReplies.length
+          : 0;
         await this._sendOrPatchCaseCard(
           caseData,
           buildTaskPreviewCard({
@@ -3888,6 +3977,7 @@ export class CopilotOrchestrator {
             taskDraft: triage.task_draft,
             sourceAppLink,
             sourceLabel: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
+            pendingFollowupsCount,
           })
         );
         break;
@@ -6104,7 +6194,13 @@ export class CopilotOrchestrator {
           }
 
           const savedBranch = payload.selectedBranch;
-          if (savedBranch?.ref) {
+          const reanalyzeRepoObj = targetRepoId
+            ? this._reloadReposSafe().find((r) => r.id === targetRepoId) || null
+            : null;
+          const reanalyzeSupportsBranches = reanalyzeRepoObj
+            ? Boolean(getSourceAdapter(reanalyzeRepoObj).supportsBranches)
+            : true;
+          if (savedBranch?.ref || !reanalyzeSupportsBranches) {
             // Snapshot previous analysis before re-running so user can cancel and restore
             let caseForReanalyze = caseData;
             if (caseData.state === CASE_STATES.PENDING_REPLY_REVIEW && caseData.analysis) {
@@ -6113,7 +6209,7 @@ export class CopilotOrchestrator {
                   ...payload,
                   previousAnalysis: caseData.analysis,
                   previousRepoId: caseData.repo_id || targetRepoId,
-                  previousBranch: savedBranch,
+                  previousBranch: reanalyzeSupportsBranches ? savedBranch : null,
                 },
               });
             }
@@ -6122,7 +6218,7 @@ export class CopilotOrchestrator {
               targetRepoId,
               undefined,
               [CASE_STATES.PENDING_REPLY_REVIEW, CASE_STATES.ERROR],
-              { branch: savedBranch, syncContext }
+              { branch: reanalyzeSupportsBranches ? savedBranch : null, syncContext }
             );
           } else {
             const { ok, caseData: current } = this.db.transitionCase(
@@ -6449,6 +6545,9 @@ export class CopilotOrchestrator {
             clipboardOk,
           });
 
+          const pendingFollowupsCount = Array.isArray(current.payload?.queuedQuotedReplies)
+            ? current.payload.queuedQuotedReplies.length
+            : 0;
           await this._sendOrPatchCaseCard(
             current,
             buildClarifyCard({
@@ -6459,6 +6558,7 @@ export class CopilotOrchestrator {
               copiedToClipboard: clipboardOk,
               sourceAppLink,
               sourceLabel: formatCaseSourceLabel(current, this.config.ownerOpenId),
+              pendingFollowupsCount,
             }),
             {
               syncContext,
@@ -6732,6 +6832,9 @@ export class CopilotOrchestrator {
             suggestedFollowup: caseData.triage?.suggested_followup_reply || '',
             sourceAppLink,
             sourceLabel,
+            pendingFollowupsCount: Array.isArray(payload.queuedQuotedReplies)
+              ? payload.queuedQuotedReplies.length
+              : 0,
           }),
           { syncContext, toast }
         );
@@ -6743,6 +6846,9 @@ export class CopilotOrchestrator {
             taskDraft: caseData.triage?.task_draft || {},
             sourceAppLink,
             sourceLabel,
+            pendingFollowupsCount: Array.isArray(payload.queuedQuotedReplies)
+              ? payload.queuedQuotedReplies.length
+              : 0,
           }),
           { syncContext, toast }
         );

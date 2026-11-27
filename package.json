@@ -7,6 +7,8 @@
     "node": ">=22"
   },
   "scripts": {
+    "setup": "node scripts/init.mjs",
+    "auth:login": "node scripts/auth-login.mjs",
     "start": "node src/index.mjs",
     "test": "node --test \"test/**/*.test.mjs\"",
     "smoke": "node scripts/smoke-check.mjs",

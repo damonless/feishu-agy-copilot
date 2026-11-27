@@ -9,9 +9,29 @@ import { acquireSingleInstanceLock } from '../src/core/locks.mjs';
 import { PROJECT_ROOT, resolveProjectPath } from '../src/types.mjs';
 
 const DEFAULT_PIPE_NAME = '\\\\.\\pipe\\feishu-agy-copilot-ctl';
+const DEFAULT_PROCESS_NAMES = Object.freeze(['Feishu.exe', 'Lark.exe']);
 const DEFAULT_CRASH_BACKOFF_MS = [3000, 10000, 30000];
 const DEFAULT_STABILITY_RESET_MS = 60000;
+const DEFAULT_CIRCUIT_BREAKER_MAX_CRASHES = 5;
+const DEFAULT_CIRCUIT_BREAKER_WINDOW_MS = 120000;
 const LOG_FILE_PATTERN = /^copilot-(\d{4})-(\d{2})-(\d{2})\.log$/;
+
+export function parseProcessNames(processName) {
+  if (Array.isArray(processName)) {
+    const cleaned = processName.map((n) => String(n ?? '').trim()).filter(Boolean);
+    return cleaned.length > 0 ? cleaned : [...DEFAULT_PROCESS_NAMES];
+  }
+  const raw = typeof processName === 'string' ? processName.trim() : '';
+  if (!raw) return [...DEFAULT_PROCESS_NAMES];
+  if (raw.toLowerCase() === 'feishu.exe') {
+    return ['Feishu.exe', 'Lark.exe'];
+  }
+  const parts = raw
+    .split(/[,;|]+/)
+    .map((n) => n.trim())
+    .filter(Boolean);
+  return parts.length > 0 ? parts : [...DEFAULT_PROCESS_NAMES];
+}
 
 export function resolveControlPipeName(pipeName) {
   const raw = typeof pipeName === 'string' && pipeName.trim() ? pipeName.trim() : DEFAULT_PIPE_NAME;
@@ -101,10 +121,7 @@ export function probeControlPipe(pipeName, cmd = 'ping', timeoutMs = 2000) {
   });
 }
 
-function defaultCheckFeishuRunning(processName = 'Feishu.exe') {
-  if (process.platform !== 'win32') {
-    return Promise.resolve(false);
-  }
+function checkSingleWindowsProcess(procName) {
   return new Promise((resolve) => {
     let stdout = '';
     let settled = false;
@@ -117,7 +134,7 @@ function defaultCheckFeishuRunning(processName = 'Feishu.exe') {
 
     let child;
     try {
-      child = spawn('tasklist', ['/FI', `IMAGENAME eq ${processName}`, '/FO', 'CSV', '/NH'], {
+      child = spawn('tasklist', ['/FI', `IMAGENAME eq ${procName}`, '/FO', 'CSV', '/NH'], {
         shell: false,
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'ignore'],
@@ -144,10 +161,23 @@ function defaultCheckFeishuRunning(processName = 'Feishu.exe') {
     });
     child.on('error', () => finish(false));
     child.on('close', () => {
-      const needle = `"${processName.toLowerCase()}"`;
+      const needle = `"${procName.toLowerCase()}"`;
       finish(stdout.toLowerCase().includes(needle));
     });
   });
+}
+
+async function defaultCheckFeishuRunning(processName = 'Feishu.exe') {
+  if (process.platform !== 'win32') {
+    return false;
+  }
+  const names = parseProcessNames(processName);
+  for (const name of names) {
+    if (await checkSingleWindowsProcess(name)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function defaultKillPidTree(pid) {
@@ -228,11 +258,14 @@ export class FeishuWatchdog {
     nowFn = () => Date.now(),
     crashBackoffMs = DEFAULT_CRASH_BACKOFF_MS,
     stabilityResetMs = DEFAULT_STABILITY_RESET_MS,
+    circuitBreakerMaxCrashes = DEFAULT_CIRCUIT_BREAKER_MAX_CRASHES,
+    circuitBreakerWindowMs = DEFAULT_CIRCUIT_BREAKER_WINDOW_MS,
   } = {}) {
     this.projectRoot = projectRoot;
     this.nodeBin = nodeBin || process.execPath;
     this.pipeName = resolveControlPipeName(pipeName);
-    this.processName = processName || 'Feishu.exe';
+    this.processNames = parseProcessNames(processName);
+    this.processName = this.processNames.join('/');
     this.pollIntervalMs = pollIntervalMs;
     this.exitGraceMs = exitGraceMs;
     this.stopWaitMs = stopWaitMs;
@@ -240,7 +273,7 @@ export class FeishuWatchdog {
     this.logRetentionDays = Math.max(1, Number(logRetentionDays) || 7);
 
     this.checkFeishuRunningFn =
-      checkFeishuRunningFn || (() => defaultCheckFeishuRunning(this.processName));
+      checkFeishuRunningFn || (() => defaultCheckFeishuRunning(this.processNames));
     this.spawnFn = spawnFn;
     this.probePipeFn = probePipeFn;
     this.killPidTreeFn = killPidTreeFn;
@@ -250,6 +283,8 @@ export class FeishuWatchdog {
         ? crashBackoffMs
         : DEFAULT_CRASH_BACKOFF_MS;
     this.stabilityResetMs = stabilityResetMs;
+    this.circuitBreakerMaxCrashes = Math.max(1, Number(circuitBreakerMaxCrashes) || DEFAULT_CIRCUIT_BREAKER_MAX_CRASHES);
+    this.circuitBreakerWindowMs = Math.max(1000, Number(circuitBreakerWindowMs) || DEFAULT_CIRCUIT_BREAKER_WINDOW_MS);
 
     this.feishuGoneSince = null;
     this._child = null;
@@ -259,6 +294,8 @@ export class FeishuWatchdog {
     this._intentionalStop = false;
     this._crashCount = 0;
     this._nextRestartAt = 0;
+    this._recentCrashTimestamps = [];
+    this._circuitBreakerTripped = false;
 
     this._timer = null;
     this._tickPromise = null;
@@ -406,15 +443,29 @@ export class FeishuWatchdog {
         const uptimeMs = startedAt !== null ? exitNow - startedAt : 0;
         if (uptimeMs > this.stabilityResetMs) {
           this._crashCount = 0;
+          this._recentCrashTimestamps = [];
         }
         const idx = Math.min(this._crashCount, this.crashBackoffMs.length - 1);
         const delayMs = this.crashBackoffMs[idx];
         this._crashCount += 1;
         this._nextRestartAt = exitNow + delayMs;
-        this.writeLog(
-          'watchdog',
-          `Unexpected copilot exit (uptime=${uptimeMs}ms); crashCount=${this._crashCount}, backoff=${delayMs}ms`
-        );
+        this._recentCrashTimestamps = this._recentCrashTimestamps
+          .filter((t) => exitNow - t <= this.circuitBreakerWindowMs)
+          .concat(exitNow);
+        if (this._recentCrashTimestamps.length >= this.circuitBreakerMaxCrashes) {
+          this._circuitBreakerTripped = true;
+          this.writeLog(
+            'watchdog',
+            `Circuit breaker tripped: ${this._recentCrashTimestamps.length} rapid crashes within ${Math.round(
+              this.circuitBreakerWindowMs / 1000
+            )}s. Pausing auto-restart until Feishu restarts. Run "npm.cmd run smoke" to diagnose.`
+          );
+        } else {
+          this.writeLog(
+            'watchdog',
+            `Unexpected copilot exit (uptime=${uptimeMs}ms); crashCount=${this._crashCount}, backoff=${delayMs}ms`
+          );
+        }
       }
 
       resolveExit({ code, signal });
@@ -497,6 +548,10 @@ export class FeishuWatchdog {
           return;
         }
 
+        if (this._circuitBreakerTripped) {
+          return;
+        }
+
         if (now < this._nextRestartAt) {
           return;
         }
@@ -505,7 +560,14 @@ export class FeishuWatchdog {
         return;
       }
 
-      // Feishu.exe is NOT running
+      // Feishu/Lark is NOT running: reset circuit breaker so restarting Feishu retries cleanly
+      if (this._circuitBreakerTripped) {
+        this._circuitBreakerTripped = false;
+        this._crashCount = 0;
+        this._recentCrashTimestamps = [];
+        this._nextRestartAt = 0;
+        this.writeLog('watchdog', `${this.processName} exited; circuit breaker reset.`);
+      }
       const childRunning = this._isChildRunning();
       let pipeRunning = false;
       if (!childRunning) {

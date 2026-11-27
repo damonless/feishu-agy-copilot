@@ -7452,3 +7452,276 @@ test('Batch 2 P1 UX E2E: knowledge_base QA, group debounce passthrough, in-fligh
     fs.rmSync(kbDir, { recursive: true, force: true });
   }
 });
+
+test('Batch 2 regression: knowledge-base reanalyze/quoted followups, mixed text+media in-flight queue drain, media post ~/doc dedupe, and CJK shortcut branch resolution', async () => {
+  const kbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-kb-reg-'));
+  fs.writeFileSync(path.join(kbDir, '售后手册.md'), '# 售后说明\nE03 过压阈值 480V\n', 'utf8');
+
+  let fetchDocCalls = 0;
+  let capturedHandoffPrompt = '';
+  let blockAnalyze = false;
+  let releaseAnalyze = null;
+
+  const h = createHarness({
+    repos: [
+      { id: 'repo-a', label: 'INV3KU', path: 'C:\\repos\\inv3ku', hint: '离网逆变器' },
+      { id: 'kb-docs', label: '售后知识库', path: kbDir, kind: 'knowledge', hint: '文档与参数表' },
+    ],
+    branchesByRepo: {
+      'C:\\repos\\inv3ku': [
+        {
+          ref: 'refs/heads/main',
+          shortName: 'main',
+          refShort: 'main',
+          shortSha: '1111111',
+          fullSha: '1111111111111111111111111111111111111111',
+          source: 'local',
+          isCheckedOut: true,
+        },
+        {
+          ref: 'refs/heads/Dev_6KU_Para_天科纳能_GTH',
+          shortName: 'Dev_6KU_Para_天科纳能_GTH',
+          refShort: 'Dev_6KU_Para_天科纳能_GTH',
+          shortSha: '2222222',
+          fullSha: '2222222222222222222222222222222222222222',
+          source: 'local',
+          isCheckedOut: false,
+        },
+      ],
+    },
+    handoffHandler: async ({ prompt }) => {
+      capturedHandoffPrompt = prompt;
+      return {
+        ok: true,
+        mode: 'clipboard_file',
+        filePath: 'C:\\tmp\\handoff_reg.md',
+        copiedToClipboard: true,
+      };
+    },
+    analyzeHandler: async (opts) => {
+      if (blockAnalyze) {
+        blockAnalyze = false;
+        await new Promise((r) => {
+          releaseAnalyze = r;
+        });
+      }
+      return {
+        structured: {
+          internal_analysis: '结论：已核对。依据：文档或源码。边界：无。',
+          evidence_files: ['售后手册.md'],
+          external_reply_draft: '已核对，阈值 480V。',
+          needs_more_info: false,
+          followup_questions: [],
+          confidence: 'HIGH',
+          checked_macros: [],
+        },
+        conversationId: 'conv_reg',
+        prompt: opts.prompt,
+      };
+    },
+  });
+
+  // Mock fetchDoc & mgetMessages for media post and queued media tests
+  h.orchestrator.larkCli.fetchDoc = async ({ url }) => {
+    fetchDocCalls += 1;
+    return { ok: true, data: { document: { document_id: 'doc_1', content: `doc body for ${url}` } } };
+  };
+  h.orchestrator.larkCli.mgetMessages = async ({ messageIds }) => ({
+    ok: true,
+    data: {
+      messages: messageIds.map((id) => ({
+        message_id: id,
+        message_type: 'image',
+        content: `[image:${id}]`,
+        resources: [
+          {
+            type: 'image',
+            key: `img_${id}`,
+            name: `${id}.png`,
+            local_path: path.join(kbDir, `${id}.png`),
+          },
+        ],
+      })),
+    },
+  });
+
+  try {
+    // 1. Knowledge-base review card supports REANALYZE, quoted reply on PENDING_REPLY_REVIEW, and quoted reply on COMPLETED without demanding a branch
+    await h.orchestrator.handleMessage({
+      message_id: 'om_reg_kb_1',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '#kb-docs E03 阈值是多少',
+    });
+    const kbCase = h.db.listRecentCases(10).find((c) => c.source_msg_id === 'om_reg_kb_1');
+    assert.equal(kbCase.state, CASE_STATES.PENDING_REPLY_REVIEW);
+    assert.equal(kbCase.payload.selectedBranch, null);
+
+    // 1a. REANALYZE directly reruns knowledge base instead of bouncing back to PENDING_APPROVAL
+    const analyzeBeforeRe = h.analyzeCalls.length;
+    await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({ action: CARD_ACTIONS.REANALYZE, caseId: kbCase.case_id }),
+    });
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    assert.equal(h.analyzeCalls.length, analyzeBeforeRe + 1, 'knowledge base REANALYZE must rerun directly');
+    assert.equal(h.db.getCase(kbCase.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
+
+    // 1b. Quoted reply on knowledge-base PENDING_REPLY_REVIEW directly reruns knowledge base
+    const analyzeBeforeQuoteReview = h.analyzeCalls.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_reg_kb_quote_review',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      parent_id: kbCase.inbox_card_msg_id,
+      content: '顺便看下恢复阈值',
+    });
+    assert.equal(
+      h.analyzeCalls.length,
+      analyzeBeforeQuoteReview + 1,
+      'quoting knowledge-base review card must rerun directly without asking for a branch'
+    );
+    assert.equal(h.db.getCase(kbCase.case_id).state, CASE_STATES.PENDING_REPLY_REVIEW);
+
+    // 1c. Quoted reply on knowledge-base COMPLETED spawns linked follow-up case and analyzes branchlessly
+    h.db.updateCase(kbCase.case_id, { state: CASE_STATES.COMPLETED });
+    const analyzeBeforeQuoteDone = h.analyzeCalls.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_reg_kb_quote_done',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      parent_id: kbCase.inbox_card_msg_id,
+      content: '再核对一下恢复延时',
+    });
+    assert.equal(
+      h.analyzeCalls.length,
+      analyzeBeforeQuoteDone + 1,
+      'quoting COMPLETED knowledge-base card must spawn linked follow-up analysis'
+    );
+    assert.equal(h.db.getCase(kbCase.case_id).state, CASE_STATES.COMPLETED, 'terminal case stays immutable');
+
+    // 2. Mixed text-first + image-second queued quoted replies during ANALYZING_CODE preserve BOTH text & image when drained
+    blockAnalyze = true;
+    const inflightPromise = h.orchestrator.handleMessage({
+      message_id: 'om_reg_kb_inflight',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '#kb-docs 查一下过压保护',
+    });
+    await sleep(30);
+    const runningCase = h.db.listRecentCases(10).find((c) => c.source_msg_id === 'om_reg_kb_inflight');
+    assert.equal(runningCase.state, CASE_STATES.ANALYZING_CODE);
+
+    // Queue item 1: text-only; Queue item 2: image media
+    await h.orchestrator.handleMessage({
+      message_id: 'om_reg_q_txt',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      parent_id: runningCase.inbox_card_msg_id,
+      content: '重点核对480V那条',
+    });
+    await h.orchestrator.handleMessage({
+      message_id: 'om_reg_q_img',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'image',
+      parent_id: runningCase.inbox_card_msg_id,
+      content: '[image]',
+    });
+
+    releaseAnalyze?.();
+    await inflightPromise;
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+
+    const beforeDrainAnalyze = h.analyzeCalls.length;
+    await h.orchestrator.handleCardActionSync({
+      operator_id: OWNER_ID,
+      action_value: JSON.stringify({
+        action: CARD_ACTIONS.APPLY_PENDING_FOLLOWUPS,
+        caseId: runningCase.case_id,
+      }),
+    });
+    await Promise.allSettled([...h.orchestrator._inFlightTasks]);
+    assert.equal(h.analyzeCalls.length, beforeDrainAnalyze + 1);
+    const drainedAfter = h.db.getCase(runningCase.case_id);
+    assert.ok(String(drainedAfter.payload?.ownerNotes || '').includes('重点核对480V那条'));
+    assert.ok(
+      (drainedAfter.payload?.enriched?.attachments || []).some((a) => a.key === 'img_om_reg_q_img'),
+      'draining text-first + image-second queued replies must preserve the queued image attachment'
+    );
+
+    // 3. Media `post` with ~repo preserves attachments in IDE handoff prompt, and #repo post deduplicates docExcerpts
+    capturedHandoffPrompt = '';
+    await h.orchestrator.handleMessage({
+      message_id: 'om_reg_post_tilde',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'post',
+      content: '~repo-a 请结合截图深查母线保护 [image]',
+    });
+    assert.ok(
+      capturedHandoffPrompt.includes('om_reg_post_tilde.png'),
+      '~repo media post must include downloaded attachment path in IDE handoff prompt'
+    );
+
+    fetchDocCalls = 0;
+    const analyzeBeforeDocPost = h.analyzeCalls.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_reg_post_hash_doc',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'post',
+      content: '#kb-docs 看下 https://corp.feishu.cn/docx/DedupDoc1 里的说明 [image]',
+    });
+    assert.equal(h.analyzeCalls.length, analyzeBeforeDocPost + 1);
+    const docPostCase = h.db.listRecentCases(10).find((c) => c.source_msg_id === 'om_reg_post_hash_doc');
+    assert.equal(
+      (docPostCase.payload?.enriched?.docExcerpts || []).length,
+      1,
+      '#repo media post must deduplicate docExcerpts by URL'
+    );
+
+    // 4. #repo 天科纳能 PAYGO shortcut resolves CJK customer branch Dev_6KU_Para_天科纳能_GTH
+    const analyzeBeforeCjkShortcut = h.analyzeCalls.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'om_reg_cjk_branch',
+      chat_id: 'oc_dm_owner',
+      chat_type: 'p2p',
+      sender_id: OWNER_ID,
+      sender_type: 'user',
+      message_type: 'text',
+      content: '#repo-a 天科纳能 PAYGO 逻辑怎么触发',
+    });
+    assert.equal(h.analyzeCalls.length, analyzeBeforeCjkShortcut + 1);
+    const cjkCase = h.db.listRecentCases(10).find((c) => c.source_msg_id === 'om_reg_cjk_branch');
+    assert.equal(
+      cjkCase.payload?.selectedBranch?.shortName,
+      'Dev_6KU_Para_天科纳能_GTH',
+      '#repo with Chinese customer name must match CJK branch in shortcut resolution'
+    );
+  } finally {
+    await h.cleanup();
+    fs.rmSync(kbDir, { recursive: true, force: true });
+  }
+});

@@ -1,14 +1,75 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { loadConfig } from '../src/config.mjs';
-import { resolveProjectPath } from '../src/types.mjs';
+import { fileURLToPath } from 'node:url';
+import { loadConfig, resolveSourceKind } from '../src/config.mjs';
+import { SOURCE_KINDS, resolveProjectPath } from '../src/types.mjs';
 import { LarkCli } from '../src/lark/cli.mjs';
 import { extractAttachmentPreview } from '../src/lark/attachments.mjs';
 import { DEFAULT_AGY_BIN } from '../src/agy/runner.mjs';
 import { resolveRepoProjectSubdir } from '../src/agy/ide-handoff.mjs';
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const PLACEHOLDER_RE_LIST = [
+  /^ou_your_/i,
+  /^cli_your_/i,
+  /^your_/i,
+  /^D:\\Code\\(u\.psdr\.l\.ct3k|vmh_ct3k_center_ctr|ups-1-3k)$/i,
+  /^D:\\Docs\\product-kb$/i,
+];
+
+export function hasTemplatePlaceholder(configObj) {
+  const hits = [];
+  if (!configObj || typeof configObj !== 'object') return hits;
+  for (const field of ['ownerOpenId', 'appId']) {
+    const val = String(configObj[field] ?? '').trim();
+    if (val && PLACEHOLDER_RE_LIST.some((re) => re.test(val))) {
+      hits.push(`${field}=${val}`);
+    }
+  }
+  for (const repo of Array.isArray(configObj.repos) ? configObj.repos : []) {
+    const p = String(repo?.path ?? '').trim();
+    if (p && PLACEHOLDER_RE_LIST.some((re) => re.test(p))) {
+      hits.push(`repo.${repo.id}.path=${p}`);
+    }
+  }
+  return hits;
+}
+
+export function checkConfigFileHealth(configPath = resolveProjectPath('config', 'repos.json')) {
+  if (!fs.existsSync(configPath)) {
+    return {
+      ok: false,
+      missing: true,
+      config: null,
+      detail: `未找到配置文件：${configPath}`,
+      fix: 'npm.cmd run setup',
+    };
+  }
+  try {
+    const config = loadConfig(configPath);
+    const placeholders = hasTemplatePlaceholder(config);
+    if (placeholders.length > 0) {
+      return {
+        ok: false,
+        missing: false,
+        config,
+        detail: `检测到示例模板占位符未替换：${placeholders.join(', ')}`,
+        fix: 'npm.cmd run setup（或手动编辑 config/repos.json 填入真实 OpenID/AppID/仓库路径）',
+      };
+    }
+    return { ok: true, missing: false, config, detail: 'config/repos.json 校验通过', fix: '' };
+  } catch (err) {
+    return {
+      ok: false,
+      missing: false,
+      config: null,
+      detail: err?.message || String(err),
+      fix: 'npm.cmd run setup（或检查 config/repos.json 的 JSON 格式）',
+    };
+  }
+}
 
 function parseTimestampMs(val) {
   if (typeof val === 'number' && Number.isFinite(val)) {
@@ -34,7 +95,7 @@ function isRefreshTokenNotExpired(refreshExpiresAt) {
   return Number.isFinite(ms) && ms > Date.now();
 }
 
-function evaluateEventDryRun(res) {
+export function evaluateEventDryRun(res) {
   const decision = res?.data?.data?.decision;
   const combinedOutput = [
     res?.stdout,
@@ -123,16 +184,60 @@ function runCommand(bin, args, { timeoutMs = 15000 } = {}) {
   });
 }
 
+function printResultsTable(results) {
+  const nameWidth = Math.max(40, ...results.map((r) => r.name.length)) + 2;
+  const statusWidth = 8;
+  console.log('');
+  console.log(`${'CHECK'.padEnd(nameWidth)}${'STATUS'.padEnd(statusWidth)}DETAIL`);
+  console.log('-'.repeat(nameWidth + statusWidth + 46));
+  for (const r of results) {
+    const status = r.ok ? 'PASS' : 'FAIL';
+    console.log(`${r.name.padEnd(nameWidth)}${status.padEnd(statusWidth)}${r.detail}`);
+    if (!r.ok && r.fix) {
+      console.log(`${''.padEnd(nameWidth)}${''.padEnd(statusWidth)}↳ Fix: ${r.fix}`);
+    }
+  }
+  console.log('');
+}
+
 async function main() {
   const results = [];
+  const configPath = resolveProjectPath('config', 'repos.json');
+  const configHealth = checkConfigFileHealth(configPath);
 
-  let loadedConfig = null;
-  let configError = null;
-  try {
-    const configPath = resolveProjectPath('config', 'repos.json');
-    loadedConfig = loadConfig(configPath);
-  } catch (err) {
-    configError = err;
+  // Short-circuit cleanly when config/repos.json is missing so newcomers get one crisp action
+  if (configHealth.missing) {
+    results.push({
+      name: 'config/repos.json',
+      ok: false,
+      detail: configHealth.detail,
+      fix: configHealth.fix,
+    });
+    printResultsTable(results);
+    process.exit(1);
+  }
+
+  const loadedConfig = configHealth.config;
+  if (!configHealth.ok || !loadedConfig) {
+    results.push({
+      name: 'config/repos.json & placeholders',
+      ok: false,
+      detail: configHealth.detail,
+      fix: configHealth.fix,
+    });
+  } else {
+    const missing = loadedConfig.repos.filter(
+      (r) => !fs.existsSync(r.path) || !fs.statSync(r.path).isDirectory()
+    );
+    results.push({
+      name: 'config/repos.json & repo paths',
+      ok: missing.length === 0,
+      detail:
+        missing.length === 0
+          ? `${loadedConfig.repos.length} 个仓库/知识库路径已验证存在`
+          : `目录不存在：${missing.map((m) => `${m.id} (${m.path})`).join(', ')}`,
+      fix: '编辑 config/repos.json 修正仓库 path，或重新运行 npm.cmd run setup',
+    });
   }
 
   const larkCli = new LarkCli({
@@ -141,31 +246,16 @@ async function main() {
     appSecret: loadedConfig?.appSecret,
   });
 
-  // 1. Verify every repo.path in config/repos.json exists on disk
-  if (loadedConfig) {
-    const missing = loadedConfig.repos.filter(
-      (r) => !fs.existsSync(r.path) || !fs.statSync(r.path).isDirectory()
-    );
-    if (missing.length === 0) {
-      results.push({
-        name: 'config/repos.json & repo paths',
-        ok: true,
-        detail: `${loadedConfig.repos.length} repo(s) verified on disk`,
-      });
-    } else {
-      results.push({
-        name: 'config/repos.json & repo paths',
-        ok: false,
-        detail: `Missing path(s): ${missing.map((m) => `${m.id} (${m.path})`).join(', ')}`,
-      });
-    }
-  } else {
-    results.push({
-      name: 'config/repos.json & repo paths',
-      ok: false,
-      detail: configError?.message || String(configError),
-    });
-  }
+  // 1b. Check appSecret presence for native WS fast card response & bot menu
+  const hasAppSecret = Boolean(loadedConfig?.appSecret && loadedConfig.appSecret.trim());
+  results.push({
+    name: 'feishu appSecret (native WS & menu)',
+    ok: hasAppSecret,
+    detail: hasAppSecret
+      ? '已配置（原生 WS 卡片秒回与自定义菜单可用）'
+      : '未配置 appSecret（将降级为 CLI 轮询模式，按钮响应偏慢且自定义菜单可能受限）',
+    fix: '在 config/repos.json 填入 appSecret 或设置环境变量 FEISHU_APP_SECRET',
+  });
 
   // 2. Check node:sqlite availability
   try {
@@ -178,12 +268,14 @@ async function main() {
       name: 'node:sqlite',
       ok: row?.x === 1,
       detail: `DatabaseSync operational (${process.version})`,
+      fix: '请升级 Node.js 至 >= 22.x',
     });
   } catch (err) {
     results.push({
       name: 'node:sqlite',
       ok: false,
       detail: err?.message || String(err),
+      fix: '请升级 Node.js 至 >= 22.x',
     });
   }
 
@@ -194,14 +286,15 @@ async function main() {
     (fs.existsSync(DEFAULT_AGY_BIN) ? DEFAULT_AGY_BIN : 'agy.exe');
   const agyRes = await runCommand(agyBin, ['--version']);
   results.push({
-    name: 'agy.exe --version',
+    name: 'agy --version',
     ok: agyRes.ok && Boolean(agyRes.stdout.trim()),
     detail: agyRes.ok
       ? agyRes.stdout.trim().split(/\r?\n/)[0]
       : agyRes.stderr.trim() || `exit ${agyRes.exitCode}`,
+    fix: '确认已安装 Antigravity CLI (agy)，或在 config/repos.json 中设置 agyBin',
   });
 
-  // 3b. Run git --version and verify each configured repo is a valid Git repository
+  // 3b. Run git --version and verify code repos are valid Git work-trees (skip knowledge repos)
   const gitRes = await runCommand('git', ['--version']);
   results.push({
     name: 'git --version',
@@ -209,11 +302,18 @@ async function main() {
     detail: gitRes.ok
       ? gitRes.stdout.trim().split(/\r?\n/)[0]
       : gitRes.stderr.trim() || `exit ${gitRes.exitCode}`,
+    fix: '安装 Git for Windows 并确保 git 在 PATH 中',
   });
 
   if (loadedConfig && loadedConfig.repos.length > 0) {
+    const codeRepos = loadedConfig.repos.filter(
+      (r) => resolveSourceKind(r) === SOURCE_KINDS.CODE
+    );
+    const kbRepos = loadedConfig.repos.filter(
+      (r) => resolveSourceKind(r) === SOURCE_KINDS.KNOWLEDGE
+    );
     const invalidRepos = [];
-    for (const repo of loadedConfig.repos) {
+    for (const repo of codeRepos) {
       if (!fs.existsSync(repo.path) || !fs.statSync(repo.path).isDirectory()) {
         invalidRepos.push(`${repo.id} (missing dir)`);
         continue;
@@ -230,14 +330,16 @@ async function main() {
       ok: invalidRepos.length === 0,
       detail:
         invalidRepos.length === 0
-          ? `${loadedConfig.repos.length} git repo(s) verified`
-          : `Invalid git repo(s): ${invalidRepos.join(', ')}`,
+          ? `${codeRepos.length} 个代码仓库 Git 正常${kbRepos.length > 0 ? `，${kbRepos.length} 个知识库跳过 Git 检查` : ''}`
+          : `无效 Git 仓库：${invalidRepos.join(', ')}`,
+      fix: '若是文档/表格知识库，请在 config/repos.json 中将该项设为 "kind": "knowledge"',
     });
   } else {
     results.push({
       name: 'git repo work-tree check',
       ok: false,
-      detail: configError?.message || 'config/repos.json not loaded or empty repos',
+      detail: '未配置任何仓库',
+      fix: '运行 npm.cmd run setup 添加至少一个仓库或知识库',
     });
   }
 
@@ -285,50 +387,30 @@ async function main() {
     detail: authRes?.ok
       ? `bot=${botReady ? 'ready' : 'not-ready'}, user=${userDetail}`
       : authRes?.error?.message || authRes?.stderr || 'authStatus failed',
+    fix: 'npm.cmd run auth:login',
   });
 
-  // 5. Run lark-cli event consume im.message.receive_v1 --as bot --dry-run
-  const msgDryRes = await larkCli.exec([
-    'event',
-    'consume',
-    'im.message.receive_v1',
-    '--as',
-    'bot',
-    '--dry-run',
-  ]);
-  const msgEval = evaluateEventDryRun(msgDryRes);
-  results.push({
-    name: 'event dry-run (im.message.receive_v1)',
-    ok: msgEval.ok,
-    detail: msgEval.detail,
-  });
-
-  await delay(300);
-
-  // 6. Run lark-cli event consume card.action.trigger --as bot --dry-run
-  const cardDryRes = await larkCli.exec([
-    'event',
-    'consume',
-    'card.action.trigger',
-    '--as',
-    'bot',
-    '--dry-run',
-  ]);
-  const cardEval = evaluateEventDryRun(cardDryRes);
-  results.push({
-    name: 'event dry-run (card.action.trigger)',
-    ok: cardEval.ok,
-    detail: cardEval.detail,
-  });
-
-  // 7. Verify all config repo hints are non-empty and extractAttachmentPreview is callable
-  if (!loadedConfig) {
+  // 5. Event dry-runs: im.message.receive_v1, card.action.trigger, application.bot.menu_v6
+  const eventChecks = [
+    { key: 'im.message.receive_v1', fix: '在飞书开放平台 → 事件与回调中订阅 im.message.receive_v1（长连接）' },
+    { key: 'card.action.trigger', fix: '在飞书开放平台 → 事件与回调中开启卡片回传交互（card.action.trigger）' },
+    { key: 'application.bot.menu_v6', fix: '在飞书开放平台 → 事件与回调中订阅机器人自定义菜单事件（application.bot.menu_v6）' },
+  ];
+  for (let i = 0; i < eventChecks.length; i += 1) {
+    if (i > 0) await delay(250);
+    const { key, fix } = eventChecks[i];
+    const dryRes = await larkCli.exec(['event', 'consume', key, '--as', 'bot', '--dry-run']);
+    const evalRes = evaluateEventDryRun(dryRes);
     results.push({
-      name: 'config repo hints & attachments parser',
-      ok: false,
-      detail: configError?.message || 'config/repos.json not loaded',
+      name: `event dry-run (${key})`,
+      ok: evalRes.ok,
+      detail: evalRes.detail,
+      fix,
     });
-  } else {
+  }
+
+  // 6. Verify all config repo hints are non-empty and extractAttachmentPreview is callable
+  if (loadedConfig) {
     const missingHints = loadedConfig.repos.filter(
       (r) => typeof r.hint !== 'string' || r.hint.trim().length === 0
     );
@@ -341,9 +423,7 @@ async function main() {
         size_bytes: 128,
       });
       parserOk = typeof extractAttachmentPreview === 'function' && probe?.status === 'image';
-      if (!parserOk) {
-        parserDetail = `unexpected probe status=${probe?.status ?? 'null'}`;
-      }
+      if (!parserOk) parserDetail = `unexpected probe status=${probe?.status ?? 'null'}`;
     } catch (err) {
       parserDetail = err?.message || String(err);
     }
@@ -358,24 +438,19 @@ async function main() {
           : [
               !hintsOk
                 ? missingHints.length > 0
-                  ? `Missing hint(s): ${missingHints.map((r) => r.id).join(', ')}`
-                  : 'No repos configured'
+                  ? `缺少说明 hint：${missingHints.map((r) => r.id).join(', ')}`
+                  : '未配置任何仓库'
                 : null,
               !parserOk ? `attachments parser error: ${parserDetail}` : null,
             ]
               .filter(Boolean)
               .join('; '),
+      fix: '在 config/repos.json 中为每个仓库补齐 hint 字段',
     });
   }
 
-  // 8. Verify 4-tier model config (triage, directChat, demandWindow, codeQa)
-  if (!loadedConfig) {
-    results.push({
-      name: '4-tier model config',
-      ok: false,
-      detail: configError?.message || 'config/repos.json not loaded',
-    });
-  } else {
+  // 7. Verify 4-tier model config & projectSubdir
+  if (loadedConfig) {
     const tiers = [
       ['triage', loadedConfig.triage?.model],
       ['directChat', loadedConfig.directChat?.model],
@@ -392,19 +467,12 @@ async function main() {
         missingTiers.length === 0
           ? tiers.map(([k, m]) => `${k}=${m}`).join(', ')
           : `Missing model(s): ${missingTiers.join(', ')}`,
+      fix: '检查 config/repos.json 中的模型配置（留空将自动使用默认配置）',
     });
-  }
 
-  // 9. Verify projectSubdir resolves to an existing directory on disk & fastPatch config status
-  if (!loadedConfig) {
-    results.push({
-      name: 'projectSubdir & fastPatch config',
-      ok: false,
-      detail: configError?.message || 'config/repos.json not loaded',
-    });
-  } else {
     const badSubdirs = [];
     for (const repo of loadedConfig.repos) {
+      if (resolveSourceKind(repo) === SOURCE_KINDS.KNOWLEDGE) continue;
       if (!fs.existsSync(repo.path) || !fs.statSync(repo.path).isDirectory()) {
         badSubdirs.push(`${repo.id} (missing repo path)`);
         continue;
@@ -417,17 +485,18 @@ async function main() {
       }
     }
     const fastPatchConfigured = Boolean(larkCli.fastPatcher?.isEnabled?.());
-    const subdirsOk = loadedConfig.repos.length > 0 && badSubdirs.length === 0;
     results.push({
       name: 'projectSubdir & fastPatch config',
-      ok: subdirsOk,
-      detail: subdirsOk
-        ? `${loadedConfig.repos.length} projectSubdir(s) verified on disk, fastPatch.configured=${fastPatchConfigured}`
-        : `Invalid projectSubdir(s): ${badSubdirs.join(', ')}; fastPatch.configured=${fastPatchConfigured}`,
+      ok: loadedConfig.repos.length > 0 && badSubdirs.length === 0,
+      detail:
+        badSubdirs.length === 0
+          ? `${loadedConfig.repos.length} 项目录校验通过, fastPatch=${fastPatchConfigured}`
+          : `无效子目录：${badSubdirs.join(', ')}`,
+      fix: '检查 config/repos.json 中的 projectSubdir 相对路径',
     });
   }
 
-  // 10. Verify @larksuiteoapi/node-sdk imports cleanly and exposes WSClient, EventDispatcher, Domain
+  // 8. Verify @larksuiteoapi/node-sdk
   try {
     const larkSdk = await import('@larksuiteoapi/node-sdk');
     const missingExports = ['WSClient', 'EventDispatcher', 'Domain'].filter(
@@ -441,29 +510,31 @@ async function main() {
         missingExports.length === 0
           ? `WSClient/EventDispatcher/Domain available, nativeWs=${nativeWsEnabled ? 'enabled' : 'disabled'}`
           : `Missing export(s): ${missingExports.join(', ')}`,
+      fix: 'npm.cmd install',
     });
   } catch (err) {
     results.push({
       name: '@larksuiteoapi/node-sdk',
       ok: false,
       detail: err?.message || String(err),
+      fix: 'npm.cmd install',
     });
   }
 
-  // Print PASS/FAIL table
-  const nameWidth = Math.max(38, ...results.map((r) => r.name.length)) + 2;
-  const statusWidth = 8;
-  console.log('');
-  console.log(`${'CHECK'.padEnd(nameWidth)}${'STATUS'.padEnd(statusWidth)}DETAIL`);
-  console.log('-'.repeat(nameWidth + statusWidth + 40));
-  for (const r of results) {
-    const status = r.ok ? 'PASS' : 'FAIL';
-    console.log(`${r.name.padEnd(nameWidth)}${status.padEnd(statusWidth)}${r.detail}`);
-  }
-  console.log('');
-
+  printResultsTable(results);
   const allPassed = results.every((r) => r.ok);
   process.exit(allPassed ? 0 : 1);
 }
 
-await main();
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  await main();
+}

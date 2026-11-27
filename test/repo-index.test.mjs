@@ -252,6 +252,15 @@ describe('buildRepoReadOnlyIndex', () => {
     assert.equal(keywords[1], 'Fault_BusOVP');
     assert.ok(keywords.length <= 10);
 
+    // Adjacent CJK without spaces still extracts exact codes & C identifiers while rejecting unsafe tokens
+    const cjkAdjacent = extractSearchKeywords(
+      '机器报E03故障，逆变器50Hz并网报错Fault_BusOVP怎么办 --open-files-in-pager=calc foo|bar $PATH om_abc123456'
+    );
+    assert.equal(cjkAdjacent[0], 'E03');
+    assert.equal(cjkAdjacent[1], '50Hz');
+    assert.equal(cjkAdjacent[2], 'Fault_BusOVP');
+    assert.equal(cjkAdjacent.some((k) => k.includes('pager') || k.includes('om_')), false);
+
     // Verify bounded concurrency <= 4 during git grep fan-out
     const dir = makeTempDir('feishu-conc-idx-');
     let activeGreps = 0;

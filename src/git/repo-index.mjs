@@ -272,9 +272,10 @@ export function extractSearchKeywords(queryText) {
     return true;
   };
 
-  // Split ASCII tokens upfront so Bucket 0 (exact fault codes & C identifiers) precedes
-  // broad Chinese domain dictionary stems and is never starved out of grep budget.
-  const rawTokens = queryText.split(/[\s,，。、：；！？()（）【】《》"'\`[\]{}]+/);
+  // Split ASCII tokens upfront (including across CJK boundaries so e.g. "机器报E03故障"
+  // or "逆变器50Hz报错Fault_BusOVP" extracts E03/50Hz/Fault_BusOVP cleanly while keeping
+  // unsafe CLI/shell tokens like "--open-files-in-pager=calc" or "foo|bar" intact for rejection).
+  const rawTokens = queryText.split(/[\s,，。、：；！？()（）【】《》"'\`[\]{}\u4e00-\u9fa5]+/);
   const priorityIdentifiers = [];
   const genericTokens = [];
   for (const token of rawTokens) {

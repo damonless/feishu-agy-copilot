@@ -2747,6 +2747,24 @@ test('Batch 2: sanitizeExternalDraft strips [VERY LOW]/[UNKNOWN]/Markdown, direc
     // sanitizeExternalDraft optional stripMarkdown=false preserves Markdown while stripping confidence tags
     const keepMd = sanitizeExternalDraft('**重点** [VERY LOW]', { stripMarkdown: false });
     assert.equal(keepMd, '**重点**');
+
+    // sanitizeExternalDraft preserves C compiler double-underscore identifiers while stripping __bold__ prose
+    const cCodeDraft = sanitizeExternalDraft(
+      '__注意事项__：结构使用了 __attribute__((packed)) 和 __weak__ 宏，见 __LINE__ 行，__bold text__ 生效。'
+    );
+    assert.ok(cCodeDraft.includes('注意事项'));
+    assert.ok(cCodeDraft.includes('__attribute__((packed))'));
+    assert.ok(cCodeDraft.includes('__weak__'));
+    assert.ok(cCodeDraft.includes('__LINE__'));
+    assert.ok(cCodeDraft.includes('bold text'));
+    assert.equal(cCodeDraft.includes('__注意事项__'), false);
+    assert.equal(cCodeDraft.includes('__bold text__'), false);
+
+    // getSourceAdapter returns consistent capabilities (including fileTypes) for explicit and implicit built-in kinds
+    const explicitCodeAdapter = getSourceAdapter({ id: 'r1', kind: SOURCE_KINDS.CODE });
+    const implicitCodeAdapter = getSourceAdapter({ id: 'r1' });
+    assert.deepEqual(explicitCodeAdapter.capabilities, implicitCodeAdapter.capabilities);
+    assert.ok(Array.isArray(adapter.capabilities?.fileTypes) && adapter.capabilities.fileTypes.includes('.xlsx'));
   } finally {
     fs.rmSync(kbDir, { recursive: true, force: true });
   }

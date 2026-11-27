@@ -622,3 +622,147 @@ describe('live .githooks/commit-msg and setup-git-hooks.mjs', () => {
     assert.equal(logSubject, 'feat(core): add initial entrypoint');
   });
 });
+
+describe('Batch 3 onboarding, smoke-check hardening, zero-hardcode, and HTML manual verification', () => {
+  it('eliminates C:\\Users\\Administrator hardcoding and deprecated autostart scripts', () => {
+    assert.equal(
+      fs.existsSync(path.join(REPO_ROOT, 'scripts', 'install-autostart.ps1')),
+      false,
+      'deprecated install-autostart.ps1 must be removed'
+    );
+    assert.equal(
+      fs.existsSync(path.join(REPO_ROOT, 'scripts', 'uninstall-autostart.ps1')),
+      false,
+      'deprecated uninstall-autostart.ps1 must be removed'
+    );
+
+    const filesToCheck = [
+      'src/agy/runner.mjs',
+      'src/lark/cli.mjs',
+      'scripts/feishu-watchdog-launcher.vbs',
+      'scripts/install-watchdog.ps1',
+      'scripts/uninstall-watchdog.ps1',
+      'scripts/smoke-check.mjs',
+      'scripts/init.mjs',
+      'scripts/auth-login.mjs',
+      'config/repos.example.json',
+      'README.md',
+      'docs/Joey-Copilot-产品设计说明书.html',
+    ];
+    for (const rel of filesToCheck) {
+      const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+      assert.equal(
+        /C:\\Users\\Administrator/i.test(content),
+        false,
+        `Found hardcoded C:\\Users\\Administrator path in ${rel}`
+      );
+    }
+
+    const uninstallPs = fs.readFileSync(
+      path.join(REPO_ROOT, 'scripts', 'uninstall-watchdog.ps1'),
+      'utf8'
+    );
+    assert.ok(uninstallPs.includes('watchdog.pipeName'), 'uninstall-watchdog.ps1 must read pipeName dynamically');
+
+    const vbs = fs.readFileSync(
+      path.join(REPO_ROOT, 'scripts', 'feishu-watchdog-launcher.vbs'),
+      'utf8'
+    );
+    assert.ok(vbs.includes('launcher-error.log'), 'VBS launcher must log startup errors');
+  });
+
+  it('validates interactive init.mjs helpers and smoke-check.mjs missing/placeholder short-circuit', async () => {
+    const {
+      validateConfigAnswers,
+      buildConfigFromAnswers,
+      isPlaceholderValue,
+    } = await import('../scripts/init.mjs');
+    const {
+      checkConfigFileHealth,
+      hasTemplatePlaceholder,
+    } = await import('../scripts/smoke-check.mjs');
+
+    assert.equal(isPlaceholderValue('ou_your_open_id'), true);
+    assert.equal(isPlaceholderValue('cli_your_app_id'), true);
+    assert.equal(isPlaceholderValue('ou_real_12345'), false);
+
+    const badErrors = validateConfigAnswers({
+      ownerOpenId: 'ou_your_open_id',
+      appId: 'cli_your_app_id',
+      repos: [],
+    });
+    assert.ok(badErrors.length >= 3);
+
+    const goodAnswers = {
+      ownerOpenId: 'ou_real_owner_1',
+      appId: 'cli_real_app_1',
+      appSecret: 'sec_123',
+      repos: [
+        { id: 'r1', label: 'Repo 1', kind: 'code', path: 'D:\\RealCode\\r1', projectSubdir: '.', hint: 'Firmware' },
+        { id: 'kb1', label: 'KB 1', kind: 'knowledge', path: 'D:\\RealDocs\\kb1', hint: 'Docs' },
+      ],
+    };
+    assert.deepEqual(validateConfigAnswers(goodAnswers), []);
+    const built = buildConfigFromAnswers(goodAnswers);
+    assert.equal(built.repos[0].kind, 'code');
+    assert.equal(built.repos[0].projectSubdir, '.');
+    assert.equal(built.repos[1].kind, 'knowledge');
+    assert.equal('projectSubdir' in built.repos[1], false);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-smoke-check-'));
+    try {
+      const missingRes = checkConfigFileHealth(path.join(tmpDir, 'nonexistent.json'));
+      assert.equal(missingRes.ok, false);
+      assert.equal(missingRes.missing, true);
+      assert.ok(missingRes.fix.includes('npm.cmd run setup'));
+
+      const placeholderCfgPath = path.join(tmpDir, 'placeholder.json');
+      fs.writeFileSync(
+        placeholderCfgPath,
+        JSON.stringify({
+          ownerOpenId: 'ou_your_open_id',
+          appId: 'cli_your_app_id',
+          repos: [{ id: 'r1', path: 'D:\\Code\\ups-1-3k', hint: 'demo' }],
+        }),
+        'utf8'
+      );
+      const phRes = checkConfigFileHealth(placeholderCfgPath);
+      assert.equal(phRes.ok, false);
+      assert.equal(phRes.missing, false);
+      assert.ok(phRes.detail.includes('占位符'));
+      assert.ok(hasTemplatePlaceholder(phRes.config).length >= 2);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('verifies refactored HTML manual satisfies all 6 UX/CSS/JS requirements', () => {
+    const html = fs.readFileSync(
+      path.join(REPO_ROOT, 'docs', 'Joey-Copilot-产品设计说明书.html'),
+      'utf8'
+    );
+    // 1. Dual-role toggle
+    assert.ok(html.includes('data-role="daily"'));
+    assert.ok(html.includes('data-role="ops"'));
+    // 2. Zero inline style= and zero rowspan
+    assert.equal(/\sstyle\s*=/i.test(html), false, 'HTML manual must not contain inline style= attributes');
+    assert.equal(/\srowspan\s*=/i.test(html), false, 'HTML manual must not contain rowspan attributes');
+    // 3. Search collapses hero, multi-term highlight, chips, keyboard shortcuts
+    assert.ok(html.includes('body.searching .hero'));
+    assert.ok(html.includes('mark.hl'));
+    assert.ok(html.includes('class="search-chip"'));
+    assert.ok(html.includes("ev.key.toLowerCase() === 'k'"));
+    // 4. Bottom-of-page TOC highlight
+    assert.ok(html.includes('window.innerHeight + window.scrollY'));
+    // 5. Mobile drawer & 1-click copy buttons for menu_* and npm.cmd
+    assert.ok(html.includes('id="mobileMenuBtn"'));
+    assert.ok(html.includes('id="drawerBackdrop"'));
+    assert.ok(html.includes('data-copy="menu_lookup_colleague"'));
+    assert.ok(html.includes('data-copy="npm.cmd run setup"'));
+    assert.ok(html.includes('data-copy="npm.cmd run auth:login"'));
+    // 6. Mock card 示意图 label & print light hero
+    assert.ok(html.includes('示意图'));
+    assert.ok(html.includes('@media print'));
+    assert.ok(html.includes('knowledge'));
+  });
+});

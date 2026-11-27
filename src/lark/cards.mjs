@@ -990,6 +990,7 @@ export function buildTaskPreviewCard({
   sourceLabel = '',
   isQuickPanel = false,
   notice = '',
+  pendingFollowupsCount = 0,
 } = {}) {
   const quickMode = Boolean(isQuickPanel || !caseId);
   const cleanSource =
@@ -1068,9 +1069,23 @@ export function buildTaskPreviewCard({
   });
 
   if (!quickMode) {
+    if (pendingFollowupsCount > 0 && caseId) {
+      elements.push(
+        {
+          tag: 'markdown',
+          content: `📌 刚才处理期间你引用暂存了 **${pendingFollowupsCount} 条补充信息**，可一键带入任务描述。`,
+        },
+        callbackButton({
+          text: `🔄 带入暂存补充（${pendingFollowupsCount}条）`,
+          type: 'default',
+          width: 'fill',
+          value: { action: ACTION_APPLY_PENDING_FOLLOWUPS, caseId },
+        })
+      );
+    }
     const actionButtons = [
       callbackButton({
-        text: '改为查代码',
+        text: '改为查仓库',
         type: 'default',
         value: { action: ACTION_CONVERT_TO_CODE_QA, caseId },
       }),

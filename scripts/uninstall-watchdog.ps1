@@ -3,7 +3,22 @@ $ErrorActionPreference = 'Stop'
 $TaskName = 'FeishuAgyCopilotWatchdog'
 $LegacyTaskName = 'FeishuAgyCopilot'
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
+$ConfigPath = Join-Path $ProjectRoot 'config\repos.json'
 $PipeName = 'feishu-agy-copilot-ctl'
+
+# Dynamically read custom watchdog.pipeName from config/repos.json when present
+if (Test-Path -LiteralPath $ConfigPath) {
+    try {
+        $cfgJson = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $configuredPipe = $cfgJson.watchdog.pipeName
+        if (-not [string]::IsNullOrWhiteSpace($configuredPipe)) {
+            $PipeName = $configuredPipe -replace '^\\\\\.\\pipe\\', ''
+        }
+    } catch {
+        # Keep default pipeName if config JSON cannot be parsed
+    }
+}
+
 $NormalizedRoot = [System.IO.Path]::GetFullPath($ProjectRoot).TrimEnd('\', '/').ToLowerInvariant()
 
 function Get-ProjectNodeProcesses {

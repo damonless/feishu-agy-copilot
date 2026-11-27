@@ -497,9 +497,12 @@ export function sanitizeExternalDraft(text, { stripMarkdown = true } = {}) {
   // Strip Windows absolute paths (e.g. C:\Users\...\file.c)
   cleaned = cleaned.replace(/[A-Za-z]:\\[^\s)>'"\]，。；：！？、]+/g, '');
   if (stripMarkdown) {
-    // Strip Markdown bold wrappers (**text** / __text__) and ATX headings (### Title) in plain-text replies
+    // Strip Markdown bold wrappers (**text** / __text__) and ATX headings (### Title) in plain-text replies,
+    // while preserving C/Python double-underscore identifiers such as __attribute__, __weak__, __LINE__.
     cleaned = cleaned.replace(/\*\*([^*\n]+?)\*\*/g, '$1');
-    cleaned = cleaned.replace(/(?<![A-Za-z0-9_])__([^_\n]+?)__(?![A-Za-z0-9_])/g, '$1');
+    cleaned = cleaned.replace(/(?<![A-Za-z0-9_])__([^_\n]+?)__(?![A-Za-z0-9_])/g, (match, inner) =>
+      /^[A-Za-z][A-Za-z0-9_]*$/.test(inner) ? match : inner
+    );
     cleaned = cleaned.replace(/^[ \t]*#{1,6}[ \t]+/gm, '');
     cleaned = cleaned.replace(/^([ \t]*)\*[ \t]+/gm, '$1- ');
   }
