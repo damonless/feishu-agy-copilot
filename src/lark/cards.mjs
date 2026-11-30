@@ -28,7 +28,6 @@ const ACTION_FORCE_ANALYZE_WAITING =
   CARD_ACTIONS.FORCE_ANALYZE_WAITING || 'force_analyze_waiting';
 const ACTION_CONFIRM_NEW_CHAT = CARD_ACTIONS.CONFIRM_NEW_CHAT || 'confirm_new_chat';
 const ACTION_CANCEL_NEW_CHAT = CARD_ACTIONS.CANCEL_NEW_CHAT || 'cancel_new_chat';
-const ACTION_UPGRADE_DIRECT_CHAT = CARD_ACTIONS.UPGRADE_DIRECT_CHAT || 'upgrade_direct_chat';
 const ACTION_APPLY_PENDING_FOLLOWUPS =
   CARD_ACTIONS.APPLY_PENDING_FOLLOWUPS || 'apply_pending_followups';
 const ACTION_QUICK_PICK_RECENT_CONTACT =
@@ -716,55 +715,6 @@ export function buildClarifyCard({
     template: 'orange',
     tagText: '待澄清',
     elements,
-  });
-}
-
-export function buildDirectChatUpgradeCard({
-  kind = 'code_qa',
-  question = '',
-  repo = null,
-} = {}) {
-  const isTask = kind === 'task';
-  const cleanQuestion = String(question || '').trim().slice(0, 600);
-  const repoId = repo?.id || '';
-  const repoLabel = repo?.label || repoId || '';
-  const knowledgeMode = isKnowledgeSource(repo);
-
-  const buttonText = isTask
-    ? '📝 立即建飞书任务'
-    : repoLabel
-      ? knowledgeMode
-        ? `⚡ 检索「${repoLabel}」知识库`
-        : `⚡ 查「${repoLabel}」源码`
-      : '⚡ 立即去查仓库';
-
-  const hintText = isTask
-    ? '看起来像一条待办事项，可直接一键生成任务确认卡（也可随时发 `!事项`）：'
-    : repoLabel
-      ? `如需核对 \`${repoLabel}\` 实际内容，可一键发起排查（也可随时发 \`#${repoId} 问题\`）：`
-      : '如需核对仓库实际源码/文档，可一键发起排查（也可随时发 `#问题`）：';
-
-  return baseCard({
-    title: isTask ? '💡 快捷转为飞书任务' : '💡 快捷升级为仓库排查',
-    template: isTask ? 'wathet' : 'blue',
-    tagText: isTask ? '建任务' : '查仓库',
-    elements: [
-      {
-        tag: 'markdown',
-        content: hintText,
-      },
-      callbackButton({
-        text: buttonText,
-        type: 'primary_filled',
-        width: 'fill',
-        value: {
-          action: ACTION_UPGRADE_DIRECT_CHAT,
-          upgradeKind: isTask ? 'task' : 'code_qa',
-          repoId,
-          question: cleanQuestion,
-        },
-      }),
-    ],
   });
 }
 

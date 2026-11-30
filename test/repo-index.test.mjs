@@ -182,7 +182,7 @@ describe('buildRepoReadOnlyIndex', () => {
     assert.equal(/\bif\b/.test(outlineSection), false);
   });
 
-  it('skips symlinked C files in C function outline extraction', async () => {
+  it('skips symlinked C files in C function outline extraction', async (t) => {
     const repoDir = makeTempDir('feishu-symlink-idx-');
     const outsideDir = makeTempDir('feishu-outside-idx-');
     git(repoDir, ['init', '-b', 'main']);
@@ -192,7 +192,15 @@ describe('buildRepoReadOnlyIndex', () => {
 
     writeAndStage(repoDir, 'App/main.c', 'void Main_Loop(void)\n{\n}\n');
     const symlinkPath = path.join(repoDir, 'App', 'linked.c');
-    fs.symlinkSync(outsideFile, symlinkPath);
+    try {
+      fs.symlinkSync(outsideFile, symlinkPath);
+    } catch (err) {
+      if (err?.code === 'EPERM' || err?.code === 'EACCES') {
+        t.skip(`OS symlink permission unavailable (${err.code})`);
+        return;
+      }
+      throw err;
+    }
     git(repoDir, ['add', 'App/linked.c']);
     git(repoDir, ['commit', '-m', 'init with symlink']);
 
@@ -203,6 +211,36 @@ describe('buildRepoReadOnlyIndex', () => {
 
     assert.ok(index.includes('App/main.c:1 Main_Loop'));
     assert.equal(index.includes('Outside_SecretFn'), false);
+    assert.equal(index.includes('App/linked.c:1'), false);
+  });
+
+  it('skips symlinked C files via fs.lstatSync check regardless of OS symlink privileges', async (t) => {
+    const repoDir = makeTempDir('feishu-symlink-mock-idx-');
+    git(repoDir, ['init', '-b', 'main']);
+
+    writeAndStage(repoDir, 'App/main.c', 'void Main_Loop(void)\n{\n}\n');
+    writeAndStage(repoDir, 'App/linked.c', 'void Mocked_SymlinkFn(void)\n{\n}\n');
+    git(repoDir, ['commit', '-m', 'init with mocked symlink target']);
+
+    const origLstatSync = fs.lstatSync.bind(fs);
+    t.mock.method(fs, 'lstatSync', (targetPath, ...args) => {
+      if (path.basename(String(targetPath)) === 'linked.c') {
+        return {
+          isSymbolicLink: () => true,
+          isFile: () => false,
+          size: 64,
+        };
+      }
+      return origLstatSync(targetPath, ...args);
+    });
+
+    const index = await buildRepoReadOnlyIndex({
+      worktreePath: repoDir,
+      queryText: '',
+    });
+
+    assert.ok(index.includes('App/main.c:1 Main_Loop'));
+    assert.equal(index.includes('Mocked_SymlinkFn'), false);
     assert.equal(index.includes('App/linked.c:1'), false);
   });
 

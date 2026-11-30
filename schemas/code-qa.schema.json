@@ -3,7 +3,7 @@
   "properties": {
     "internal_analysis": {
       "type": "string",
-      "description": "Concise 3-part internal technical analysis for the owner (<= 300 Chinese chars: 结论 / 依据 / 边界), citing files, symbols, and uncertainty."
+      "description": "Concise 3-part internal analysis for the owner (<= 300 Chinese chars: 结论 / 依据 / 边界) in 100% plain-spoken Chinese, separating verified facts from uncertainty without raw C identifiers, file paths, line numbers, or macro names (put file/line citations strictly in evidence_files)."
     },
     "evidence_files": {
       "type": "array",

@@ -24,7 +24,7 @@ export function formatUserError(err, { context = '', allowIdeHandoff = true } = 
     /timed?\s*out|timeout|etimedout/i.test(lower)
   ) {
     if (context === 'direct_chat') {
-      return '这次响应超时了，可以稍后再发一次，或发 /new 开启新对话。';
+      return '这次响应超时了，可以稍后再发一次，或点击底部菜单「新对话」开启新对话。';
     }
     return allowIdeHandoff
       ? '本次处理超时了，可以点击「重试分析」；如果是复杂跨模块问题，建议点击「转本机 IDE 深查」。'
@@ -45,7 +45,7 @@ export function formatUserError(err, { context = '', allowIdeHandoff = true } = 
       raw
     )
   ) {
-    return '飞书授权已过期或权限不足，请发送 /auth 检查状态，或在终端运行 `npm.cmd run auth:login` 重新授权。';
+    return '飞书授权已过期或权限不足，请点击底部菜单「授权检查」检查状态，或在终端运行 `npm.cmd run auth:login` 重新授权。';
   }
 
   if (
@@ -59,7 +59,7 @@ export function formatUserError(err, { context = '', allowIdeHandoff = true } = 
   if (
     /set-clipboard|clipboard|clipbrd|openclipboard/i.test(lower)
   ) {
-    return '写入系统剪贴板失败（可能正被其他程序占用），可以点击「发纯文本」直接复制。';
+    return '写入系统剪贴板失败（可能正被其他程序占用），可以点击「获取可复制回复/追问」直接复制。';
   }
 
   if (

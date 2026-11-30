@@ -8,6 +8,7 @@ import { loadConfig } from '../src/config.mjs';
 import { CopilotDb } from '../src/store/db.mjs';
 import { CopilotOrchestrator } from '../src/core/orchestrator.mjs';
 import { buildCodeQaPrompt, buildDirectChatPrompt } from '../src/agy/prompts.mjs';
+import { formatUserError } from '../src/core/user-errors.mjs';
 import { buildKnowledgeBaseQaPrompt } from '../src/core/source-adapter.mjs';
 import { normalizeSdkBotMenuEvent } from '../src/lark/event-bus.mjs';
 import {
@@ -140,18 +141,18 @@ test('G-1: Ultra-clean entry boundary (flagPoller default false, all unquoted DM
 
   const h = createHarness();
   try {
-    // 1. Symbol-prefixed DMs, slash, merge_forward, and image all go purely to Direct Chat (zero cards, zero UPGRADE_DIRECT_CHAT)
+    // 1. Symbol-prefixed text DMs go purely to Direct Chat (zero cards, zero UPGRADE_DIRECT_CHAT);
+    //    unquoted pure-media DMs (image/file/media/merge_forward) return direct guidance with zero LLM calls.
     const dmInputs = [
       { message_id: 'm1', chat_id: 'oc_dm', chat_type: 'p2p', sender_id: 'ou_owner', sender_type: 'user', message_type: 'text', content: '@张三 E03' },
       { message_id: 'm2', chat_id: 'oc_dm', chat_type: 'p2p', sender_id: 'ou_owner', sender_type: 'user', message_type: 'text', content: '#UPS1-3K 查一下母线过压' },
       { message_id: 'm3', chat_id: 'oc_dm', chat_type: 'p2p', sender_id: 'ou_owner', sender_type: 'user', message_type: 'text', content: '!周五前发固件包' },
       { message_id: 'm4', chat_id: 'oc_dm', chat_type: 'p2p', sender_id: 'ou_owner', sender_type: 'user', message_type: 'text', content: '~UPS1-3K 深查' },
-      { message_id: 'm5', chat_id: 'oc_dm', chat_type: 'p2p', sender_id: 'ou_owner', sender_type: 'user', message_type: 'merge_forward', content: '[merge_forward]' },
     ];
     for (const msg of dmInputs) {
       await h.orchestrator.handleMessage(msg);
     }
-    assert.equal(h.directChatCalls.length, 5);
+    assert.equal(h.directChatCalls.length, 4);
     assert.equal(h.sentCards.length, 0, 'No structured or upgrade cards should be sent from DM chat box');
 
     // 2. Group @Joey is completely ignored
@@ -165,7 +166,7 @@ test('G-1: Ultra-clean entry boundary (flagPoller default false, all unquoted DM
       content: '@Joey 帮查一下 E03',
       mentions: [{ id: { open_id: 'ou_bot' }, name: 'Joey' }],
     });
-    assert.equal(h.directChatCalls.length, 5);
+    assert.equal(h.directChatCalls.length, 4);
     assert.equal(h.sentCards.length, 0);
 
     // 3. Quoted reply on Joey's existing Case card STILL binds to that Case
@@ -189,7 +190,7 @@ test('G-1: Ultra-clean entry boundary (flagPoller default false, all unquoted DM
       parent_id: 'om_existing_card',
       content: '补充：顺便核对一下高低温记录',
     });
-    assert.equal(h.directChatCalls.length, 5, 'Quoted case reply must NOT route to direct chat');
+    assert.equal(h.directChatCalls.length, 4, 'Quoted case reply must NOT route to direct chat');
     const updated = h.db.getCase('case_quoted_1');
     assert.ok(String(updated.triage?.task_draft?.description || '').includes('高低温记录'));
   } finally {
@@ -393,6 +394,103 @@ test('G-5: Stale replayed bot_menu events (>60s) are dropped, marked seen, logge
     assert.ok(
       h.warnLogs.some((l) => l.includes('[Orchestrator] Dropped stale replayed bot_menu event')),
       'Must log stale replayed bot_menu drop'
+    );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('P0-2: Code QA prompt and JSON schema agree on plain-spoken Chinese internal_analysis without file/symbol citations', () => {
+  const codePrompt = buildCodeQaPrompt({
+    combinedText: 'E03 故障保护阈值',
+    repo: { id: 'repo-a', label: 'UPS1-3K', path: 'D:\\repo-a' },
+  });
+  assert.equal(codePrompt.includes('with file/line evidence'), false);
+  assert.ok(codePrompt.includes('100% plain-spoken Chinese'));
+  assert.ok(codePrompt.includes('evidence_files'));
+
+  const schemaPath = path.resolve('schemas/code-qa.schema.json');
+  const schema = JSON.parse(fs.readFileSync(schemaPath, 'utf8'));
+  const desc = String(schema?.properties?.internal_analysis?.description || '');
+  assert.equal(desc.includes('citing files, symbols'), false);
+  assert.ok(desc.includes('plain-spoken Chinese'));
+  assert.ok(desc.includes('evidence_files'));
+});
+
+test('P0-3: formatUserError aligns copy with bottom menu and unified copy CTA', () => {
+  const chatTimeout = formatUserError(new Error('Request timed out'), { context: 'direct_chat' });
+  assert.ok(chatTimeout.includes('点击底部菜单「新对话」'));
+  assert.equal(chatTimeout.includes('/new'), false);
+
+  const authErr = formatUserError(new Error('token expired 99991663'));
+  assert.ok(authErr.includes('点击底部菜单「授权检查」'));
+  assert.equal(authErr.includes('/auth'), false);
+
+  const clipErr = formatUserError(new Error('Set-Clipboard failed: OpenClipboard denied'));
+  assert.ok(clipErr.includes('点击「获取可复制回复/追问」'));
+  assert.equal(clipErr.includes('发纯文本'), false);
+});
+
+test('P0-4: Unquoted pure-media DM replies with concise Chinese guidance (0 LLM calls), while text+image post and quoted card media still work', async () => {
+  const h = createHarness();
+  try {
+    const pureMediaMsgs = [
+      { message_id: 'pm_img', chat_id: 'oc_dm', chat_type: 'p2p', sender_id: 'ou_owner', sender_type: 'user', message_type: 'image', content: '{"image_key":"img_v3_1"}' },
+      { message_id: 'pm_file', chat_id: 'oc_dm', chat_type: 'p2p', sender_id: 'ou_owner', sender_type: 'user', message_type: 'file', content: '{"file_key":"file_v3_1","file_name":"log.txt"}' },
+      { message_id: 'pm_media', chat_id: 'oc_dm', chat_type: 'p2p', sender_id: 'ou_owner', sender_type: 'user', message_type: 'media', content: '{"file_key":"file_v3_2"}' },
+      { message_id: 'pm_mf', chat_id: 'oc_dm', chat_type: 'p2p', sender_id: 'ou_owner', sender_type: 'user', message_type: 'merge_forward', content: '[merge_forward]' },
+      { message_id: 'pm_post', chat_id: 'oc_dm', chat_type: 'p2p', sender_id: 'ou_owner', sender_type: 'user', message_type: 'post', content: '[image]\n[file:a.xlsx]' },
+    ];
+    for (const m of pureMediaMsgs) {
+      await h.orchestrator.handleMessage(m);
+    }
+    assert.equal(h.directChatCalls.length, 0, 'Unquoted pure-media DMs must NOT invoke directChat LLM');
+    assert.equal(h.sentCards.length, 0);
+    assert.equal(h.plainTexts.length, pureMediaMsgs.length);
+    for (const sent of h.plainTexts) {
+      assert.ok(sent.text.includes('纯文本'));
+      assert.ok(sent.text.includes('底部菜单'));
+      assert.ok(sent.text.includes('引用'));
+    }
+
+    // A post message with meaningful text + image still routes to direct chat
+    await h.orchestrator.handleMessage({
+      message_id: 'pm_post_text',
+      chat_id: 'oc_dm',
+      chat_type: 'p2p',
+      sender_id: 'ou_owner',
+      sender_type: 'user',
+      message_type: 'post',
+      content: '顺便问一下这个告警概念\n[image]',
+    });
+    assert.equal(h.directChatCalls.length, 1);
+
+    // Quoted image reply to an existing Case card still binds to the Case (not guidance, not directChat)
+    h.db.createCase({
+      case_id: 'case_quoted_media',
+      state: CASE_STATES.PENDING_TASK_CONFIRM,
+      source_chat_id: 'oc_dm',
+      source_chat_type: 'p2p',
+      source_sender_open_id: 'ou_owner',
+      inbox_card_msg_id: 'om_card_media',
+      triage_json: { task_draft: { summary: '任务', description: '原描述', due_iso: '' } },
+    });
+    const prevPlainCount = h.plainTexts.length;
+    await h.orchestrator.handleMessage({
+      message_id: 'pm_quoted_img',
+      chat_id: 'oc_dm',
+      chat_type: 'p2p',
+      sender_id: 'ou_owner',
+      sender_type: 'user',
+      message_type: 'image',
+      parent_id: 'om_card_media',
+      content: '{"image_key":"img_v3_quoted"}',
+    });
+    assert.equal(h.directChatCalls.length, 1);
+    assert.equal(
+      h.plainTexts.slice(prevPlainCount).some((p) => p.text.includes('仅支持纯文本')),
+      false,
+      'Quoted media on an existing Case card must not be intercepted as unquoted pure-media DM'
     );
   } finally {
     h.cleanup();

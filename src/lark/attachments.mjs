@@ -4,6 +4,7 @@ import zlib from 'node:zlib';
 
 const DEFAULT_MAX_BYTES = 15 * 1024 * 1024; // 15 MiB
 const DEFAULT_MAX_CHARS = 4000;
+export const DEFAULT_MAX_ZIP_ENTRY_BYTES = 32 * 1024 * 1024; // 32 MiB
 
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
 const TEXT_EXTENSIONS = new Set([
@@ -70,10 +71,14 @@ function findEocdOffset(buf) {
   return -1;
 }
 
-function parseZipEntries(buf) {
+function parseZipEntries(buf, { maxEntryBytes = DEFAULT_MAX_ZIP_ENTRY_BYTES } = {}) {
   if (!Buffer.isBuffer(buf) || buf.length < 22) {
     throw new Error('Invalid ZIP buffer');
   }
+  const effectiveMaxEntryBytes =
+    typeof maxEntryBytes === 'number' && Number.isFinite(maxEntryBytes) && maxEntryBytes > 0
+      ? Math.floor(maxEntryBytes)
+      : DEFAULT_MAX_ZIP_ENTRY_BYTES;
   const eocdOffset = findEocdOffset(buf);
   if (eocdOffset === -1) {
     throw new Error('ZIP End of Central Directory not found');
@@ -96,6 +101,7 @@ function parseZipEntries(buf) {
     }
     const method = buf.readUInt16LE(pos + 10);
     const compressedSize = buf.readUInt32LE(pos + 20);
+    const uncompressedSize = buf.readUInt32LE(pos + 24);
     const fileNameLen = buf.readUInt16LE(pos + 28);
     const extraLen = buf.readUInt16LE(pos + 30);
     const commentLen = buf.readUInt16LE(pos + 32);
@@ -109,6 +115,7 @@ function parseZipEntries(buf) {
       name,
       method,
       compressedSize,
+      uncompressedSize,
       localHeaderOffset,
     });
 
@@ -118,9 +125,20 @@ function parseZipEntries(buf) {
   const readEntryBuffer = (entryName) => {
     const entry = entries.get(entryName);
     if (!entry) return null;
+    if (entry.uncompressedSize > effectiveMaxEntryBytes) {
+      throw new Error(
+        `ZIP entry ${entryName} declared uncompressed size (${entry.uncompressedSize} bytes) exceeds limit (${effectiveMaxEntryBytes} bytes)`
+      );
+    }
     const lh = entry.localHeaderOffset;
     if (lh + 30 > buf.length || buf.readUInt32LE(lh) !== 0x04034b50) {
       throw new Error(`Invalid local file header for ${entryName}`);
+    }
+    const lhUncompressedSize = buf.readUInt32LE(lh + 22);
+    if (lhUncompressedSize > effectiveMaxEntryBytes) {
+      throw new Error(
+        `ZIP entry ${entryName} local header uncompressed size (${lhUncompressedSize} bytes) exceeds limit (${effectiveMaxEntryBytes} bytes)`
+      );
     }
     const lfNameLen = buf.readUInt16LE(lh + 26);
     const lfExtraLen = buf.readUInt16LE(lh + 28);
@@ -131,10 +149,15 @@ function parseZipEntries(buf) {
     }
     const compressed = buf.subarray(dataStart, dataEnd);
     if (entry.method === 0) {
+      if (compressed.length > effectiveMaxEntryBytes) {
+        throw new Error(
+          `ZIP entry ${entryName} size (${compressed.length} bytes) exceeds limit (${effectiveMaxEntryBytes} bytes)`
+        );
+      }
       return compressed;
     }
     if (entry.method === 8) {
-      return zlib.inflateRawSync(compressed);
+      return zlib.inflateRawSync(compressed, { maxOutputLength: effectiveMaxEntryBytes });
     }
     throw new Error(`Unsupported ZIP compression method ${entry.method} for ${entryName}`);
   };
@@ -381,10 +404,16 @@ function truncateCleanly(text, maxChars) {
 
 export function extractXlsxPreview(
   filePath,
-  { maxSheets = 5, maxRowsPerSheet = 30, maxCols = 16, maxChars = DEFAULT_MAX_CHARS } = {}
+  {
+    maxSheets = 5,
+    maxRowsPerSheet = 30,
+    maxCols = 16,
+    maxChars = DEFAULT_MAX_CHARS,
+    maxZipEntryBytes = DEFAULT_MAX_ZIP_ENTRY_BYTES,
+  } = {}
 ) {
   const buf = fs.readFileSync(filePath);
-  const { entries, readEntryBuffer } = parseZipEntries(buf);
+  const { entries, readEntryBuffer } = parseZipEntries(buf, { maxEntryBytes: maxZipEntryBytes });
 
   const sharedBuf = readEntryBuffer('xl/sharedStrings.xml');
   const sharedStrings = sharedBuf ? parseSharedStrings(sharedBuf.toString('utf8')) : [];

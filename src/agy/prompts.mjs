@@ -371,7 +371,7 @@ export function buildCodeQaPrompt({
     'Inverter embedded-C firmware inspection SOP:',
     '- Check active #ifdef / #if conditional compilation macros (product model, hardware revision, build flags) before concluding which branch is compiled.',
     '- Trace the full control/protection chain: fault code -> threshold -> debounce/filter count -> protection action & recovery condition.',
-    '- In "internal_analysis", explicitly separate source-verified facts (with file/line evidence) from hardware, waveform, or runtime assumptions.',
+    '- In "internal_analysis", explicitly separate source-verified facts (in plain-spoken Chinese; put exact file paths and line ranges strictly in "evidence_files") from hardware, waveform, or runtime assumptions.',
     `- Focused inspection budget (anti-compaction hard limit): max 6 tool rounds and <= 25 total read_file calls. Use the provided file list, keyword hits, and function index to jump straight to target files and read focused ±80–250-line windows via read_file rather than paginating entire multi-thousand-line .c files; strictly forbid reading unrelated large UI/font files (e.g., display_vp.c, CVTE_ASCII.c) to avoid context bloat and compaction. Check only conditional compilation macros relevant to the matched files, and stop reading once the key definitions, timing/thresholds, and control/protection chain are verified.${
       deepHandoffHint
         ? ' If root cause requires deep multi-module tracing beyond this budget, return your preliminary clues and note at the end of "internal_analysis" to click "转本机 IDE 深查".'

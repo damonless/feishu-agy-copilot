@@ -62,6 +62,7 @@ function createTempConfigFile(repos, extraConfig = {}) {
     ...(extraConfig.startupAuthCheckDelayMs !== undefined
       ? { startupAuthCheckDelayMs: extraConfig.startupAuthCheckDelayMs }
       : {}),
+    ...(extraConfig.maintenance ? { maintenance: extraConfig.maintenance } : {}),
     repos: repos || [
       { id: 'repo-ups', label: '6-10k-ups-hv-single', path: 'C:\\repos\\ups', hint: 'UPS firmware' },
       { id: 'repo-wt', label: 'vmh_ct3k_wt', path: 'C:\\repos\\wt', hint: 'WT firmware' },
@@ -441,6 +442,7 @@ function createHarness({
     writeClipboard: async (text) => {
       clipboardWrites.push(text);
     },
+    resourceDir: path.join(dir, 'resources'),
     logger: { info() {}, warn() {}, error() {} },
   });
 
@@ -450,6 +452,7 @@ function createHarness({
   };
 
   return {
+    dir,
     config,
     configPath: filePath,
     db,
@@ -3007,6 +3010,257 @@ test('Adversarial review: ERROR-state IDE handoff resolves triage.recommended_re
       String(fallbackRes?.toast?.content || '').includes('请先选择或输入目标分支'),
       'empty branch fallback must guide owner to select or input a branch'
     );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('Auth false-positive: checkAuthStatus re-queries once on needs_refresh and avoids false alert while still alerting on real failures', async () => {
+  // 1. First call returns needs_refresh after auto-refresh; second call returns ready -> ok:true, 0 alert cards
+  let callCount1 = 0;
+  const h1 = createHarness({
+    authStatusHandler: async () => {
+      callCount1 += 1;
+      if (callCount1 === 1) {
+        return {
+          ok: true,
+          data: {
+            identities: {
+              bot: { available: true, verified: true, status: 'ready' },
+              user: {
+                available: true,
+                verified: true,
+                status: 'needs_refresh',
+                tokenStatus: 'needs_refresh',
+                message: 'server verification succeeded after refresh',
+                refreshExpiresAt: new Date(Date.now() + 20 * 86400_000).toISOString(),
+              },
+            },
+          },
+        };
+      }
+      return {
+        ok: true,
+        data: {
+          identities: {
+            bot: { available: true, verified: true, status: 'ready' },
+            user: {
+              available: true,
+              verified: true,
+              status: 'ready',
+              tokenStatus: 'valid',
+              refreshExpiresAt: new Date(Date.now() + 20 * 86400_000).toISOString(),
+            },
+          },
+        },
+      };
+    },
+  });
+  try {
+    const res1 = await h1.orchestrator.checkAuthStatus({ alertOnFailure: true });
+    assert.equal(res1.ok, true);
+    assert.equal(callCount1, 2);
+    assert.equal(h1.sentCards.length, 0, 'Must NOT send red auth alert card after auto-refresh succeeds');
+  } finally {
+    await h1.cleanup();
+  }
+
+  // 2. Second call still reports needs_refresh with verified:true -> accepted cleanly, 0 alert cards
+  let callCount2 = 0;
+  const h2 = createHarness({
+    authStatusHandler: async () => {
+      callCount2 += 1;
+      return {
+        ok: true,
+        data: {
+          identities: {
+            bot: { available: true, verified: true, status: 'ready' },
+            user: {
+              available: true,
+              verified: true,
+              status: 'needs_refresh',
+              tokenStatus: 'needs_refresh',
+              message: 'server verification succeeded after refresh',
+            },
+          },
+        },
+      };
+    },
+  });
+  try {
+    const res2 = await h2.orchestrator.checkAuthStatus({ alertOnFailure: true });
+    assert.equal(res2.ok, true);
+    assert.equal(callCount2, 2);
+    assert.equal(h2.sentCards.length, 0);
+  } finally {
+    await h2.cleanup();
+  }
+
+  // 3. Real failure: needs_refresh with verified:false on both calls -> ok:false and alert card sent
+  let callCount3 = 0;
+  const h3 = createHarness({
+    authStatusHandler: async () => {
+      callCount3 += 1;
+      return {
+        ok: true,
+        data: {
+          identities: {
+            bot: { available: true, verified: true, status: 'ready' },
+            user: {
+              available: true,
+              verified: false,
+              status: 'needs_refresh',
+              tokenStatus: 'needs_refresh',
+              message: 'refresh token rejected by server',
+            },
+          },
+        },
+      };
+    },
+  });
+  try {
+    const res3 = await h3.orchestrator.checkAuthStatus({ alertOnFailure: true });
+    assert.equal(res3.ok, false);
+    assert.equal(callCount3, 2);
+    assert.match(res3.reason, /refresh token rejected/);
+    assert.equal(h3.sentCards.length, 1, 'Real auth failure must send alert card');
+  } finally {
+    await h3.cleanup();
+  }
+
+  // 4. Unavailable user with needs_refresh does NOT retry and alerts immediately
+  let callCount4 = 0;
+  const h4 = createHarness({
+    authStatusHandler: async () => {
+      callCount4 += 1;
+      return {
+        ok: true,
+        data: {
+          identities: {
+            bot: { available: true, verified: true, status: 'ready' },
+            user: {
+              available: false,
+              verified: false,
+              status: 'needs_refresh',
+              message: 'user token missing',
+            },
+          },
+        },
+      };
+    },
+  });
+  try {
+    const res4 = await h4.orchestrator.checkAuthStatus({ alertOnFailure: true });
+    assert.equal(res4.ok, false);
+    assert.equal(callCount4, 1);
+    assert.equal(h4.sentCards.length, 1);
+  } finally {
+    await h4.cleanup();
+  }
+
+  // 5. Expiring refreshExpiresAt still alerts even after retry becomes ready
+  const h5 = createHarness({
+    authStatusHandler: async () => ({
+      ok: true,
+      data: {
+        identities: {
+          bot: { available: true, verified: true, status: 'ready' },
+          user: {
+            available: true,
+            verified: true,
+            status: 'ready',
+            tokenStatus: 'valid',
+            refreshExpiresAt: new Date(Date.now() + 2 * 3600_000).toISOString(),
+          },
+        },
+      },
+    }),
+  });
+  try {
+    const res5 = await h5.orchestrator.checkAuthStatus({ alertOnFailure: true });
+    assert.equal(res5.ok, false);
+    assert.match(res5.reason, /刷新令牌即将过期/);
+    assert.equal(h5.sentCards.length, 1);
+  } finally {
+    await h5.cleanup();
+  }
+});
+
+test('P1-2: start() and runMaintenance() prune expired SQLite rows, checkpoint WAL(PASSIVE), clean expired resource/handoff files, and stop() clears timer', async () => {
+  const h = createHarness({
+    extraConfig: {
+      maintenance: {
+        intervalMs: 86400000,
+        seenTtlDays: 30,
+        caseTtlDays: 90,
+        auditTtlDays: 90,
+        resourceTtlDays: 14,
+        handoffTtlDays: 30,
+      },
+    },
+  });
+
+  try {
+    const now = Date.now();
+    const oldSeenTs = now - 40 * 86400_000;
+    const oldCaseTs = now - 100 * 86400_000;
+    const oldResMtime = new Date(now - 20 * 86400_000);
+    const freshResMtime = new Date(now - 2 * 86400_000);
+    const oldHandoffMtime = new Date(now - 45 * 86400_000);
+    const freshHandoffMtime = new Date(now - 5 * 86400_000);
+
+    // Seed expired & fresh SQLite rows
+    h.db.db
+      .prepare('INSERT INTO seen_messages (message_id, chat_id, sender_id, received_at) VALUES (?, ?, ?, ?)')
+      .run('om_old_seen', 'oc_1', 'ou_1', oldSeenTs);
+    h.db.markMessageSeen('om_fresh_seen', 'oc_1', 'ou_1');
+
+    h.db.createCase({ case_id: 'case_old_done', state: CASE_STATES.COMPLETED });
+    h.db.db.prepare('UPDATE cases SET updated_at = ? WHERE case_id = ?').run(oldCaseTs, 'case_old_done');
+    h.db.createCase({ case_id: 'case_fresh_done', state: CASE_STATES.COMPLETED });
+
+    // Seed expired & fresh disk files in resourceDir/lark-im-resources and handoffDir
+    const resSubDir = path.join(h.orchestrator.resourceDir, 'lark-im-resources');
+    fs.mkdirSync(resSubDir, { recursive: true });
+    const oldResFile = path.join(resSubDir, 'old.png');
+    const freshResFile = path.join(resSubDir, 'fresh.png');
+    fs.writeFileSync(oldResFile, 'old');
+    fs.writeFileSync(freshResFile, 'fresh');
+    fs.utimesSync(oldResFile, oldResMtime, oldResMtime);
+    fs.utimesSync(freshResFile, freshResMtime, freshResMtime);
+
+    const handoffDir = h.config.ideHandoff.handoffDir;
+    fs.mkdirSync(handoffDir, { recursive: true });
+    const oldHandoffFile = path.join(handoffDir, 'old_case.md');
+    const freshHandoffFile = path.join(handoffDir, 'fresh_case.md');
+    fs.writeFileSync(oldHandoffFile, '# old');
+    fs.writeFileSync(freshHandoffFile, '# fresh');
+    fs.utimesSync(oldHandoffFile, oldHandoffMtime, oldHandoffMtime);
+    fs.utimesSync(freshHandoffFile, freshHandoffMtime, freshHandoffMtime);
+
+    const checkpointModes = [];
+    const origCheckpoint = h.db.checkpoint.bind(h.db);
+    h.db.checkpoint = (mode) => {
+      checkpointModes.push(mode);
+      return origCheckpoint(mode);
+    };
+
+    h.orchestrator.start();
+
+    assert.ok(checkpointModes.includes('PASSIVE'), 'start() must run db.checkpoint("PASSIVE")');
+    assert.ok(h.orchestrator._maintenanceTimer, 'start() must arm daily maintenance timer');
+    assert.equal(h.db.isMessageSeen('om_old_seen'), false);
+    assert.equal(h.db.isMessageSeen('om_fresh_seen'), true);
+    assert.equal(h.db.getCase('case_old_done'), null);
+    assert.ok(h.db.getCase('case_fresh_done'));
+
+    assert.equal(fs.existsSync(oldResFile), false, 'Expired resource file must be deleted');
+    assert.equal(fs.existsSync(freshResFile), true, 'Fresh resource file must be kept');
+    assert.equal(fs.existsSync(oldHandoffFile), false, 'Expired handoff file must be deleted');
+    assert.equal(fs.existsSync(freshHandoffFile), true, 'Fresh handoff file must be kept');
+
+    await h.orchestrator.stop();
+    assert.equal(h.orchestrator._maintenanceTimer, null, 'stop() must clear maintenance timer');
   } finally {
     await h.cleanup();
   }

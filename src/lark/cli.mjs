@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { DEFAULT_RESOURCE_DIR } from '../types.mjs';
 import { FeishuFastPatcher } from './fast-patch.mjs';
 
 function detectDefaultLarkCliExe() {
@@ -156,6 +157,7 @@ export class LarkCli {
   } = {}) {
     this.binPath = resolveLarkCliBin(binPath);
     this.spawnFn = spawnFn || spawn;
+    this._hasExplicitCwd = Boolean(cwd);
     this.cwd = cwd || process.cwd();
     this.logger = logger;
     this.fastPatcher = null;
@@ -564,7 +566,8 @@ export class LarkCli {
       };
     }
 
-    const effectiveCwd = cwd || this.cwd;
+    const effectiveCwd =
+      cwd || (this._hasExplicitCwd ? this.cwd : downloadResources ? DEFAULT_RESOURCE_DIR : this.cwd);
     if (
       as === 'bot' &&
       this.fastPatcher?.isEnabled?.() &&
@@ -605,7 +608,14 @@ export class LarkCli {
       '--no-reactions',
       '--json',
     ];
-    return this.exec(args, { cwd });
+    if (downloadResources && effectiveCwd && !cwd) {
+      try {
+        fs.mkdirSync(effectiveCwd, { recursive: true });
+      } catch {
+        // Non-fatal if cwd creation fails; exec will report if unreadable
+      }
+    }
+    return this.exec(args, { cwd: cwd ?? (downloadResources ? effectiveCwd : undefined) });
   }
 
   listChatMessages({ chatId, userId, start, end, pageSize = 20, pageToken, noReactions = false, as = 'user' } = {}) {

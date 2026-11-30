@@ -33,7 +33,6 @@ import {
   buildProgressCard,
   buildTargetPickerCard,
   buildDemandApprovalCard,
-  buildDirectChatUpgradeCard,
   buildClarifyCard,
   buildReplyReviewCard,
   buildTaskPreviewCard,
@@ -116,11 +115,6 @@ test('All 8 card builders pass validateCard2Schema', () => {
       missingInfo: ['固件版本', '故障时母线电压'],
       suggestedFollowup: '您好，方便提供下固件版本号和报 E03 时的母线电压吗？',
       sourceAppLink: 'https://applink.feishu.cn/client/chat/open?openId=ou_123',
-    }),
-    buildDirectChatUpgradeCard({
-      kind: 'code_qa',
-      question: 'INV3KU 报 E03 阈值是多少？',
-      repo: { id: 'repo-a', label: '6-10k-ups-hv-single' },
     }),
     buildReplyReviewCard({
       caseId: 'case_4',
@@ -1076,14 +1070,7 @@ test('New and upgraded Card 2.0 builders pass validateCard2Schema and enforce si
     false
   );
 
-  // DirectChatUpgradeCard + TargetPicker (无私聊记录) marking
-  const upgradeCard = buildDirectChatUpgradeCard({
-    kind: 'code_qa',
-    question: 'r2 报 E03 故障',
-    repo: { id: 'r2', label: 'Repo Two' },
-  });
-  assert.equal(validateCard2Schema(upgradeCard), true);
-  assert.ok(JSON.stringify(upgradeCard).includes(CARD_ACTIONS.UPGRADE_DIRECT_CHAT));
+  // TargetPicker (无私聊记录) marking
   const noP2pPicker = buildTargetPickerCard({
     caseId: 'case_nop2p',
     query: '李',
@@ -3989,8 +3976,7 @@ test('Batch 1 UX cards & LarkEventBus CLI degradation: ISO due date slicing, sta
   await stopPromise;
 });
 
-test('Batch 2 cards & enricher: unified discard labels, no unjustified primary highlight in picker, clean RepoPicker, knowledge approval card, direct-chat upgrade card, and unsupported cloud link warnings', async () => {
-  const { buildDirectChatUpgradeCard } = await import('../src/lark/cards.mjs');
+test('Batch 2 cards & enricher: unified discard labels, no unjustified primary highlight in picker, clean RepoPicker, knowledge approval card, removed upgrade card, and unsupported cloud link warnings', async () => {
   const { extractFeishuUnsupportedCloudUrls } = await import('../src/lark/enricher.mjs');
 
   // 1. Target picker: marks (无私聊记录), uses default (no unjustified primary_filled), footer uses 暂不处理
@@ -4008,9 +3994,14 @@ test('Batch 2 cards & enricher: unified discard labels, no unjustified primary h
   assert.ok(pickerBtns[1].text.content.includes('(无私聊记录)'));
   assert.ok(JSON.stringify(picker).includes('"content":"暂不处理"'));
 
-  // 2. Deprecated buildRepoPickerCard has been removed from cards.mjs
+  // 2. Deprecated buildRepoPickerCard and buildDirectChatUpgradeCard have been removed from cards.mjs
   const cardsModule = await import('../src/lark/cards.mjs');
   assert.equal('buildRepoPickerCard' in cardsModule, false, 'deprecated buildRepoPickerCard must be removed');
+  assert.equal(
+    'buildDirectChatUpgradeCard' in cardsModule,
+    false,
+    'unreachable buildDirectChatUpgradeCard must be removed'
+  );
 
   // 3. DemandApproval card for knowledge repo hides branch select & IDE handoff button
   const kbApproval = buildDemandApprovalCard({
@@ -4027,16 +4018,7 @@ test('Batch 2 cards & enricher: unified discard labels, no unjustified primary h
   assert.ok(kbJson.includes('开始检索知识库'));
   assert.ok(kbJson.includes(CARD_ACTIONS.APPLY_PENDING_FOLLOWUPS));
 
-  // 4. DirectChatUpgradeCard validates under Card 2.0
-  const upgradeCard = buildDirectChatUpgradeCard({
-    kind: 'code_qa',
-    question: 'E03 阈值是多少',
-    repo: { id: 'r1', label: '6-10k-ups', kind: 'code' },
-  });
-  assert.equal(validateCard2Schema(upgradeCard), true);
-  assert.ok(JSON.stringify(upgradeCard).includes(CARD_ACTIONS.UPGRADE_DIRECT_CHAT));
-
-  // 5. Unsupported Feishu cloud URLs cover slides, mindnotes, file, drive/folder, docs
+  // 4. Unsupported Feishu cloud URLs cover slides, mindnotes, file, drive/folder, docs
   const urls = extractFeishuUnsupportedCloudUrls(
     '看下 https://corp.feishu.cn/slides/S1 https://corp.feishu.cn/mindnotes/M1 https://corp.feishu.cn/file/F1 https://corp.feishu.cn/drive/folder/D1 https://corp.feishu.cn/docs/OldDoc1 以及支持的 https://corp.feishu.cn/docx/NewDoc1'
   );
@@ -4170,4 +4152,138 @@ test('buildErrorCard renders optional IDE handoff button only when showHandoffBu
   assert.ok(codeJson.includes(`"action":"${CARD_ACTIONS.HANDOFF_DEEP_QA}"`));
   assert.ok(codeJson.includes('"caseId":"case_err_code"'));
   assert.ok(codeJson.includes('打开原会话'));
+});
+
+test('P0-1: LarkEventBus tracks wsReady/transportMode health and retries native WS startup failures with bounded exponential backoff', async () => {
+  const wsErrors = [];
+  const logErrors = [];
+  let startAttempts = 0;
+  let capturedCallbacks = null;
+  let closeCalls = 0;
+
+  class FakeEventDispatcher {
+    register() {
+      return this;
+    }
+  }
+
+  class FakeWSClient {
+    constructor(opts) {
+      capturedCallbacks = opts;
+    }
+    async start() {
+      startAttempts += 1;
+      if (startAttempts <= 2) {
+        throw new Error(`network fail #${startAttempts}`);
+      }
+      // 3rd attempt succeeds and fires onReady
+      capturedCallbacks.onReady?.();
+    }
+    close() {
+      closeCalls += 1;
+    }
+  }
+
+  const bus = new LarkEventBus({
+    appId: 'cli_test_ws_retry',
+    appSecret: 'sec_test_ws_retry',
+    backoffMs: [15, 30],
+    sdkModule: {
+      EventDispatcher: FakeEventDispatcher,
+      WSClient: FakeWSClient,
+      Domain: { Feishu: 0 },
+      LoggerLevel: { warn: 2 },
+    },
+    logger: {
+      info() {},
+      warn() {},
+      error: (...args) => logErrors.push(args.map(String).join(' ')),
+    },
+  });
+
+  assert.equal(bus.transportMode, 'native_ws');
+  assert.equal(bus.wsReady, false);
+  assert.equal(bus.isReady(), false);
+
+  bus.on('ws_error', (ev) => wsErrors.push(ev));
+  bus.start();
+
+  // Wait for 2 failed attempts + 3rd successful attempt (15ms + 30ms + margin)
+  await new Promise((r) => setTimeout(r, 150));
+
+  assert.equal(startAttempts, 3);
+  assert.equal(wsErrors.length, 2);
+  assert.equal(wsErrors[0].willRetry, true);
+  assert.equal(wsErrors[0].retryDelayMs, 15);
+  assert.equal(wsErrors[1].willRetry, true);
+  assert.equal(wsErrors[1].retryDelayMs, 30);
+  assert.ok(logErrors.some((l) => l.includes('retrying in 15ms')));
+  assert.ok(logErrors.some((l) => l.includes('retrying in 30ms')));
+  assert.equal(bus.wsReady, true);
+  assert.equal(bus.isReady(), true);
+  assert.deepEqual(bus.getHealth(), {
+    ready: true,
+    wsReady: true,
+    transportMode: 'native_ws',
+    degradedReason: '',
+    lastError: null,
+  });
+
+  // Reconnecting sets wsReady=false; reconnected restores wsReady=true
+  capturedCallbacks.onReconnecting?.();
+  assert.equal(bus.wsReady, false);
+  assert.equal(bus.isReady(), false);
+  capturedCallbacks.onReconnected?.();
+  assert.equal(bus.wsReady, true);
+  assert.equal(bus.isReady(), true);
+
+  // Runtime onError surfaces unhealthy state
+  capturedCallbacks.onError?.(new Error('ws terminal error'));
+  assert.equal(bus.wsReady, false);
+  assert.equal(bus.isReady(), false);
+  assert.equal(bus.getHealth().lastError, 'ws terminal error');
+
+  await bus.stop();
+  assert.equal(bus.wsReady, false);
+  assert.equal(bus.isReady(), false);
+  assert.ok(closeCalls >= 1);
+
+  // Exhausted maxWsStartRetries surfaces terminal unhealthy state and stops retrying
+  let terminalAttempts = 0;
+  const terminalEvents = [];
+  const failingBus = new LarkEventBus({
+    appId: 'cli_test_ws_fail',
+    appSecret: 'sec_test_ws_fail',
+    backoffMs: [10],
+    maxWsStartRetries: 2,
+    sdkModule: {
+      EventDispatcher: FakeEventDispatcher,
+      WSClient: class {
+        async start() {
+          terminalAttempts += 1;
+          throw new Error('permanent auth reject');
+        }
+        close() {}
+      },
+      Domain: { Feishu: 0 },
+      LoggerLevel: { warn: 2 },
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  failingBus.on('ws_error', (ev) => terminalEvents.push(ev));
+  failingBus.start();
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(terminalAttempts, 2);
+  assert.equal(terminalEvents.length, 2);
+  assert.equal(terminalEvents[1].willRetry, false);
+  assert.equal(failingBus.isReady(), false);
+  assert.equal(failingBus.getHealth().lastError, 'permanent auth reject');
+  await failingBus.stop();
+});
+
+test('P1-2: resolveResourceDownloadDir unifies resource download paths without double-nesting', async () => {
+  const { DEFAULT_RESOURCE_DIR, resolveResourceDownloadDir } = await import('../src/types.mjs');
+  const defaultOut = resolveResourceDownloadDir();
+  assert.equal(defaultOut, path.join(DEFAULT_RESOURCE_DIR, 'lark-im-resources'));
+  assert.equal(resolveResourceDownloadDir(defaultOut), defaultOut);
 });

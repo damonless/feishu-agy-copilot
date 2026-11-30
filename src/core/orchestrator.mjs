@@ -4,6 +4,8 @@ import {
   BOT_MENU_KEYS,
   CASE_STATES,
   CARD_ACTIONS,
+  DEFAULT_HANDOFF_DIR,
+  DEFAULT_RESOURCE_DIR,
   IN_FLIGHT_CASE_STATES,
   INTENTS,
   SOURCE_KINDS,
@@ -35,7 +37,6 @@ import {
   buildColleagueQuickPickerCard,
   buildCompletedCard,
   buildDemandApprovalCard,
-  buildDirectChatUpgradeCard,
   buildErrorCard,
   buildNewChatConfirmCard,
   buildProgressCard,
@@ -514,42 +515,97 @@ function dedupeDocExcerpts(primary = [], secondary = []) {
   return result;
 }
 
-const DM_RECENT_MEDIA_TTL_MS = 30 * 1000;
-const REFERENTIAL_MEDIA_RE =
-  /(?:这张|这个图|上面|刚才|截图|图里|图片|看下|看看|帮我看|报错|告警|故障|波形|什么意思|怎么回事|看一眼|分析一下)/;
-const STRONG_CODE_QA_KEYWORDS_RE =
-  /(?:报错|故障|告警|保护阈值|阈值|消抖|宏开关|条件编译|源码|代码里|代码怎么|逻辑怎么|为什么会报|触发条件|怎么实现|在哪定义|查一下代码|查代码)/;
-const STRONG_TASK_INTENT_RE =
-  /(?:帮我记个|建个任务|新建任务|建个待办|记个待办|加个待办|创建飞书任务|提醒我(?:今天|明天|后天|下周|本周|\d+点|\d+号))/;
+const DEFAULT_MAINTENANCE_INTERVAL_MS = DAY_MS;
+const PURE_MEDIA_DM_TYPES = new Set(['image', 'file', 'media', 'audio', 'video', 'merge_forward']);
+const PURE_MEDIA_DM_GUIDANCE =
+  '直聊模式仅支持纯文本对话，暂无法直接查看图片、文件或转发消息。请点击底部菜单发起查代码、找消息或建任务，或先打开对应卡片后引用回复补充附件。';
 
-function isReferentialMediaFollowup(text) {
-  const s = typeof text === 'string' ? text.trim() : '';
-  return s.length > 0 && s.length <= 200 && REFERENTIAL_MEDIA_RE.test(s);
+function hasMeaningfulPostText(rawText) {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('{') && parseJsonSafe(trimmed)) return false;
+  const stripped = trimmed
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, ' ')
+    .replace(/<(?:img|image|file|media|audio|video|folder)\b[^>]*\/?>/gi, ' ')
+    .replace(/\[(?:image|file|video|audio|media|merge_forward)(?::[^\]]*)?\]/gi, ' ')
+    .trim();
+  return stripped.length > 0;
 }
 
-function detectDirectChatUpgradeIntent(userText, repos = []) {
-  const clean = typeof userText === 'string' ? userText.trim() : '';
-  if (!clean || clean.length < 4 || clean.length > 180) return null;
-  // Never fire upgrade cards on Markdown headings or multi-line pasted notes
-  if (/^[#＃]{1,6}\s/.test(clean) || clean.split(/\r?\n/).length > 2) return null;
-
-  if (STRONG_TASK_INTENT_RE.test(clean)) {
-    return { kind: 'task', repo: null };
+function isUnquotedPureMediaDm(msg, rawText, isPlainText) {
+  const msgType = getMsgType(msg);
+  if (PURE_MEDIA_DM_TYPES.has(msgType)) {
+    return true;
   }
-
-  const lower = clean.toLowerCase();
-  const matchedRepo = Array.isArray(repos)
-    ? repos.find((r) => {
-        const id = String(r?.id || '').trim().toLowerCase();
-        const label = String(r?.label || '').trim().toLowerCase();
-        return (id.length >= 2 && lower.includes(id)) || (label.length >= 2 && lower.includes(label));
-      }) || null
-    : null;
-
-  if (STRONG_CODE_QA_KEYWORDS_RE.test(clean) && (matchedRepo || /\b[EF]\d{2,3}\b/i.test(clean))) {
-    return { kind: 'code_qa', repo: matchedRepo };
+  if (msgType === 'post' && !isPlainText) {
+    return !hasMeaningfulPostText(rawText);
   }
-  return null;
+  return false;
+}
+
+export function pruneDirectoryByTtl(dirPath, ttlDays, { nowMs = Date.now(), logger = null } = {}) {
+  const result = { deletedFiles: 0, deletedDirs: 0 };
+  if (
+    typeof dirPath !== 'string' ||
+    !dirPath.trim() ||
+    typeof ttlDays !== 'number' ||
+    !Number.isFinite(ttlDays) ||
+    ttlDays < 0
+  ) {
+    return result;
+  }
+  const rootDir = path.resolve(dirPath);
+  if (!fs.existsSync(rootDir)) {
+    return result;
+  }
+  const cutoffMs = nowMs - ttlDays * DAY_MS;
+
+  const walk = (currentDir, isRoot) => {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(currentDir);
+    } catch (err) {
+      logger?.warn?.(`[Maintenance] Failed to read directory "${currentDir}":`, err?.message || err);
+      return;
+    }
+
+    for (const name of entries) {
+      const fullPath = path.join(currentDir, name);
+      let stat;
+      try {
+        stat = fs.lstatSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (stat.isSymbolicLink()) {
+        continue;
+      }
+      if (stat.isDirectory()) {
+        walk(fullPath, false);
+        try {
+          const remaining = fs.readdirSync(fullPath);
+          if (remaining.length === 0) {
+            fs.rmdirSync(fullPath);
+            result.deletedDirs += 1;
+          }
+        } catch {
+          // Ignore individual rmdir errors
+        }
+      } else if (stat.isFile() && stat.mtimeMs < cutoffMs) {
+        try {
+          fs.unlinkSync(fullPath);
+          result.deletedFiles += 1;
+        } catch (err) {
+          logger?.warn?.(`[Maintenance] Failed to unlink "${fullPath}":`, err?.message || err);
+        }
+      }
+    }
+
+    if (isRoot) return;
+  };
+
+  walk(rootDir, true);
+  return result;
 }
 
 const HUMAN_CASE_STATE_LABELS = Object.freeze({
@@ -613,7 +669,8 @@ export class CopilotOrchestrator {
     debouncer,
     writeClipboard = writeClipboardWindows,
     createTask = createFeishuTask,
-    resourceDir = resolveProjectPath('data', 'resources'),
+    resourceDir = DEFAULT_RESOURCE_DIR,
+    handoffDir = config?.ideHandoff?.handoffDir || DEFAULT_HANDOFF_DIR,
     logger = console,
   } = {}) {
     if (!config || !config.ownerOpenId) {
@@ -641,12 +698,14 @@ export class CopilotOrchestrator {
     this.writeClipboard = writeClipboard;
     this.createTask = createTask;
     this.resourceDir = resourceDir;
+    this.handoffDir = handoffDir;
     this.logger = logger || console;
 
     this._started = false;
     this._listenersBound = false;
     this._authTimer = null;
     this._startupAuthTimer = null;
+    this._maintenanceTimer = null;
     this._lastAuthAlertAt = 0;
     this._handledFlagMsgIds = new Set();
     this._activeCaseActions = new Map();
@@ -656,8 +715,6 @@ export class CopilotOrchestrator {
     this._cardPatchQueues = new Map();
     this._inFlightTasks = new Set();
     this._recentChatMessages = new Map();
-    this._recentDmMediaByChat = new Map();
-    this._recentDmRefTextByChat = new Map();
     this._quickCardDrafts = new Map();
     this._activeQuickCardIds = new Set();
     this._pendingReactions = new Map();
@@ -797,6 +854,78 @@ export class CopilotOrchestrator {
     }
   }
 
+  runMaintenance({ nowMs = Date.now() } = {}) {
+    const maintCfg = this.config.maintenance || {};
+    const seenTtlDays =
+      typeof maintCfg.seenTtlDays === 'number' && Number.isFinite(maintCfg.seenTtlDays) && maintCfg.seenTtlDays >= 0
+        ? maintCfg.seenTtlDays
+        : 30;
+    const caseTtlDays =
+      typeof maintCfg.caseTtlDays === 'number' && Number.isFinite(maintCfg.caseTtlDays) && maintCfg.caseTtlDays >= 0
+        ? maintCfg.caseTtlDays
+        : 90;
+    const auditTtlDays =
+      typeof maintCfg.auditTtlDays === 'number' && Number.isFinite(maintCfg.auditTtlDays) && maintCfg.auditTtlDays >= 0
+        ? maintCfg.auditTtlDays
+        : 90;
+    const resourceTtlDays =
+      typeof maintCfg.resourceTtlDays === 'number' &&
+      Number.isFinite(maintCfg.resourceTtlDays) &&
+      maintCfg.resourceTtlDays >= 0
+        ? maintCfg.resourceTtlDays
+        : 14;
+    const handoffTtlDays =
+      typeof maintCfg.handoffTtlDays === 'number' &&
+      Number.isFinite(maintCfg.handoffTtlDays) &&
+      maintCfg.handoffTtlDays >= 0
+        ? maintCfg.handoffTtlDays
+        : 30;
+
+    let dbPruned = { seenDeleted: 0, casesDeleted: 0, auditDeleted: 0 };
+    try {
+      if (typeof this.db?.pruneExpiredData === 'function') {
+        dbPruned = this.db.pruneExpiredData({ seenTtlDays, caseTtlDays, auditTtlDays });
+      }
+    } catch (err) {
+      this.logger.warn?.('[Orchestrator] db.pruneExpiredData failed:', err?.message || err);
+    }
+
+    try {
+      this.db?.checkpoint?.('PASSIVE');
+    } catch (err) {
+      this.logger.warn?.('[Orchestrator] db.checkpoint(PASSIVE) failed:', err?.message || err);
+    }
+
+    const resourcesPruned = pruneDirectoryByTtl(this.resourceDir, resourceTtlDays, {
+      nowMs,
+      logger: this.logger,
+    });
+    const effectiveHandoffDir =
+      this.config.ideHandoff?.handoffDir || this.handoffDir || DEFAULT_HANDOFF_DIR;
+    const handoffsPruned = pruneDirectoryByTtl(effectiveHandoffDir, handoffTtlDays, {
+      nowMs,
+      logger: this.logger,
+    });
+
+    if (
+      dbPruned.seenDeleted > 0 ||
+      dbPruned.casesDeleted > 0 ||
+      dbPruned.auditDeleted > 0 ||
+      resourcesPruned.deletedFiles > 0 ||
+      handoffsPruned.deletedFiles > 0
+    ) {
+      this.logger.info?.(
+        `[Orchestrator] Maintenance pruned db(seen=${dbPruned.seenDeleted}, cases=${dbPruned.casesDeleted}, audit=${dbPruned.auditDeleted}), resources=${resourcesPruned.deletedFiles}, handoffs=${handoffsPruned.deletedFiles}`
+      );
+    }
+
+    return {
+      db: dbPruned,
+      resources: resourcesPruned,
+      handoffs: handoffsPruned,
+    };
+  }
+
   start() {
     if (this._started) return;
     this._started = true;
@@ -805,6 +934,30 @@ export class CopilotOrchestrator {
       this._recoverStaleInFlightCases();
     } catch (err) {
       this.logger.warn?.('[Orchestrator] Startup recovery check failed:', err?.message || err);
+    }
+
+    try {
+      this.runMaintenance();
+    } catch (err) {
+      this.logger.warn?.('[Orchestrator] Startup maintenance failed:', err?.message || err);
+    }
+
+    const maintIntervalMs =
+      typeof this.config.maintenance?.intervalMs === 'number' &&
+      Number.isFinite(this.config.maintenance.intervalMs)
+        ? this.config.maintenance.intervalMs
+        : DEFAULT_MAINTENANCE_INTERVAL_MS;
+    if (maintIntervalMs > 0) {
+      this._maintenanceTimer = setInterval(() => {
+        try {
+          this.runMaintenance();
+        } catch (err) {
+          this.logger.warn?.('[Orchestrator] Periodic maintenance error:', err?.message || err);
+        }
+      }, maintIntervalMs);
+      if (typeof this._maintenanceTimer.unref === 'function') {
+        this._maintenanceTimer.unref();
+      }
     }
 
     Promise.resolve(
@@ -862,6 +1015,10 @@ export class CopilotOrchestrator {
       clearInterval(this._authTimer);
       this._authTimer = null;
     }
+    if (this._maintenanceTimer) {
+      clearInterval(this._maintenanceTimer);
+      this._maintenanceTimer = null;
+    }
 
     this._unbindListeners();
     this._pendingSelectRepo.clear();
@@ -913,8 +1070,6 @@ export class CopilotOrchestrator {
 
     this._cardPatchQueues.clear();
     this._recentChatMessages.clear();
-    this._recentDmMediaByChat.clear();
-    this._recentDmRefTextByChat.clear();
     this._quickCardDrafts.clear();
     this._activeQuickCardIds.clear();
     this._pendingReceiptReactions.clear();
@@ -1373,7 +1528,9 @@ export class CopilotOrchestrator {
 
     // 3. Private DM Routing:
     //    - Quoted reply to an existing Case card binds to that Case (text or media/attachments).
-    //    - ANY unquoted DM message goes purely to Direct Chat (structured workflows launch from bottom menu).
+    //    - Unquoted pure-media DM (image/file/media/merge_forward without meaningful text) gets a
+    //      direct plain-Chinese guidance message without invoking the no-tool Direct Chat LLM.
+    //    - Other unquoted DM messages go purely to Direct Chat (structured workflows launch from bottom menu).
     const quoteId = typeof msg.parent_id === 'string' ? msg.parent_id.trim() : '';
     const rootQuoteId = typeof msg.root_id === 'string' ? msg.root_id.trim() : '';
     const isPlainText = isPlainTextOrPostWithoutMedia(msg, rawText);
@@ -1389,6 +1546,11 @@ export class CopilotOrchestrator {
         );
         return;
       }
+    }
+
+    if (isUnquotedPureMediaDm(msg, rawText, isPlainText)) {
+      await this._sendPlainTextToOwner(PURE_MEDIA_DM_GUIDANCE);
+      return;
     }
 
     const chatText = rawText || (!isPlainText ? `[${msgType}]` : '');
@@ -6824,18 +6986,34 @@ export class CopilotOrchestrator {
   }
 
   async checkAuthStatus({ alertOnFailure = true } = {}) {
-    const res = await this._runUat(() => this.larkCli.authStatus());
-    const data = res?.data || {};
-    const identities = data.identities || {};
-    const user = identities.user || {};
-    const bot = identities.bot || {};
+    let res = await this._runUat(() => this.larkCli.authStatus());
+    let data = res?.data || {};
+    let identities = data.identities || {};
+    let user = identities.user || {};
+    let bot = identities.bot || {};
+
+    // When lark-cli auto-refreshes an expired 2h access token on --verify, the first call can
+    // succeed ("server verification succeeded after refresh") while still reporting
+    // user.status === 'needs_refresh'. Re-query once and judge by the second result.
+    if (res?.ok && user.status === 'needs_refresh' && user.available !== false) {
+      res = await this._runUat(() => this.larkCli.authStatus());
+      data = res?.data || {};
+      identities = data.identities || {};
+      user = identities.user || {};
+      bot = identities.bot || {};
+    }
+
+    const userStatusOk =
+      !user.status ||
+      user.status === 'ready' ||
+      (user.status === 'needs_refresh' && user.verified === true);
 
     let reason = '';
     if (!res?.ok) {
       reason = res?.error?.message || res?.stderr || '授权检测命令执行失败';
     } else if (!bot.available || bot.verified === false || (bot.status && bot.status !== 'ready')) {
       reason = bot.message || '飞书机器人授权不可用或未验证';
-    } else if (!user.available || user.verified === false || (user.status && user.status !== 'ready')) {
+    } else if (!user.available || user.verified === false || !userStatusOk) {
       reason = user.message || '个人飞书授权不可用或未验证';
     } else if (
       user.tokenStatus &&

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { DEFAULT_RESOURCE_DIR, resolveResourceDownloadDir } from '../types.mjs';
 
 const DEFAULT_FEISHU_BASE_URL = 'https://open.feishu.cn';
 const TOKEN_REFRESH_BUFFER_MS = 300_000;
@@ -1034,7 +1035,7 @@ export class FeishuFastPatcher {
     }
 
     if (downloadResources && downloadTasks.length > 0) {
-      const outDir = path.resolve(cwd || process.cwd(), 'lark-im-resources');
+      const outDir = resolveResourceDownloadDir(cwd || DEFAULT_RESOURCE_DIR);
       fs.mkdirSync(outDir, { recursive: true });
       const effectiveMaxBytes =
         typeof maxAttachmentBytes === 'number' && Number.isFinite(maxAttachmentBytes) && maxAttachmentBytes >= 0

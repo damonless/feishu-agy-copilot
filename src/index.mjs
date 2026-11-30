@@ -76,7 +76,7 @@ function listenControlServer(server, pipePath) {
   });
 }
 
-async function startControlPipeServer(pipePath, onShutdown) {
+async function startControlPipeServer(pipePath, onShutdown, getStatus = null) {
   const createServer = () => {
     const server = net.createServer((socket) => {
       let buffer = '';
@@ -105,7 +105,8 @@ async function startControlPipeServer(pipePath, onShutdown) {
           }
 
           if (msg?.cmd === 'ping') {
-            socket.write(`${JSON.stringify({ ok: true, pid: process.pid })}\n`);
+            const extraStatus = typeof getStatus === 'function' ? getStatus() || {} : {};
+            socket.write(`${JSON.stringify({ ok: true, pid: process.pid, ...extraStatus })}\n`);
           } else if (msg?.cmd === 'shutdown') {
             socket.end(`${JSON.stringify({ ok: true, stopping: true })}\n`, () => {
               onShutdown('PIPE_SHUTDOWN');
@@ -290,9 +291,16 @@ async function main() {
     });
 
     const pipePath = resolveControlPipeName(config.watchdog?.pipeName);
-    controlServer = await startControlPipeServer(pipePath, (sig) => {
-      void shutdown(sig, 0);
-    });
+    controlServer = await startControlPipeServer(
+      pipePath,
+      (sig) => {
+        void shutdown(sig, 0);
+      },
+      () => ({
+        eventBusReady: Boolean(eventBus.isReady?.()),
+        transportMode: eventBus.transportMode || eventBus.mode || 'cli',
+      })
+    );
 
     orchestrator.start();
     console.info(

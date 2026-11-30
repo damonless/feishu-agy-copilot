@@ -6,6 +6,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 
 import {
+  DEFAULT_MAX_ZIP_ENTRY_BYTES,
   extractXlsxPreview,
   extractTextPreview,
   extractAttachmentPreview,
@@ -17,11 +18,19 @@ function buildSyntheticZip(entries) {
   const cdParts = [];
   let offset = 0;
 
-  for (const { name, data, deflate = true } of entries) {
+  for (const {
+    name,
+    data,
+    deflate = true,
+    declaredUncompressedSize,
+    localUncompressedSize,
+  } of entries) {
     const nameBuf = Buffer.from(name, 'utf8');
     const rawBuf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
     const method = deflate ? 8 : 0;
     const compBuf = deflate ? zlib.deflateRawSync(rawBuf) : rawBuf;
+    const cdUncompSize = declaredUncompressedSize ?? rawBuf.length;
+    const lhUncompSize = localUncompressedSize ?? cdUncompSize;
 
     const localHeader = Buffer.alloc(30);
     localHeader.writeUInt32LE(0x04034b50, 0);
@@ -29,7 +38,7 @@ function buildSyntheticZip(entries) {
     localHeader.writeUInt16LE(0x0800, 6); // UTF-8 flag
     localHeader.writeUInt16LE(method, 8);
     localHeader.writeUInt32LE(compBuf.length, 18);
-    localHeader.writeUInt32LE(rawBuf.length, 22);
+    localHeader.writeUInt32LE(lhUncompSize, 22);
     localHeader.writeUInt16LE(nameBuf.length, 26);
     localHeader.writeUInt16LE(0, 28);
 
@@ -42,7 +51,7 @@ function buildSyntheticZip(entries) {
     cdHeader.writeUInt16LE(0x0800, 8);
     cdHeader.writeUInt16LE(method, 10);
     cdHeader.writeUInt32LE(compBuf.length, 20);
-    cdHeader.writeUInt32LE(rawBuf.length, 24);
+    cdHeader.writeUInt32LE(cdUncompSize, 24);
     cdHeader.writeUInt16LE(nameBuf.length, 28);
     cdHeader.writeUInt16LE(0, 30);
     cdHeader.writeUInt16LE(0, 32);
@@ -271,6 +280,60 @@ test('extractAttachmentPreview & extractAttachmentPreviews handle large, image, 
     const xlsPreview = extractAttachmentPreview({ key: 'k_xls', name: 'legacy.xls', size_bytes: 100 });
     assert.equal(xlsPreview.status, 'unsupported');
     assert.match(xlsPreview.warning || '', /\.xls.*\.xlsx/i);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('extractXlsxPreview rejects oversized declared ZIP entries and actual ZIP bomb payloads via maxOutputLength', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-agy-zipbomb-'));
+  try {
+    // 1. Central Directory declares uncompressed size > DEFAULT_MAX_ZIP_ENTRY_BYTES (32 MiB)
+    const declaredHugePath = path.join(dir, 'declared-huge.xlsx');
+    fs.writeFileSync(
+      declaredHugePath,
+      buildSyntheticZip([
+        {
+          name: 'xl/worksheets/sheet1.xml',
+          deflate: true,
+          data: '<worksheet><sheetData/></worksheet>',
+          declaredUncompressedSize: DEFAULT_MAX_ZIP_ENTRY_BYTES + 1024,
+        },
+      ])
+    );
+    assert.throws(
+      () => extractXlsxPreview(declaredHugePath),
+      /declared uncompressed size.*exceeds limit/i
+    );
+
+    // 2. Spoofed tiny header sizes, but deflated payload inflates beyond DEFAULT_MAX_ZIP_ENTRY_BYTES (33 MiB)
+    const bombPath = path.join(dir, 'bomb.xlsx');
+    const bombPayload = Buffer.alloc(DEFAULT_MAX_ZIP_ENTRY_BYTES + 1024 * 1024, 0x41);
+    fs.writeFileSync(
+      bombPath,
+      buildSyntheticZip([
+        {
+          name: 'xl/worksheets/sheet1.xml',
+          deflate: true,
+          data: bombPayload,
+          declaredUncompressedSize: 128,
+          localUncompressedSize: 128,
+        },
+      ])
+    );
+    assert.throws(
+      () => extractXlsxPreview(bombPath),
+      (err) => err?.code === 'ERR_BUFFER_TOO_LARGE' || /cannot create a buffer larger than|exceeds|maxOutputLength/i.test(String(err?.message || ''))
+    );
+
+    // 3. extractAttachmentPreview converts ZIP bomb error into safe error status + warning without crashing
+    const res = extractAttachmentPreview({
+      key: 'k_bomb',
+      name: 'bomb.xlsx',
+      local_path: bombPath,
+    });
+    assert.equal(res.status, 'error');
+    assert.match(res.warning || '', /XLSX 解析失败/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

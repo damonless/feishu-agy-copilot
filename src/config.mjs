@@ -88,6 +88,14 @@ const DEFAULT_CONFIG = Object.freeze({
     exitGraceMs: 120000,
     pipeName: '\\\\.\\pipe\\feishu-agy-copilot-ctl',
   }),
+  maintenance: Object.freeze({
+    intervalMs: 86400000,
+    seenTtlDays: 30,
+    caseTtlDays: 90,
+    auditTtlDays: 90,
+    resourceTtlDays: 14,
+    handoffTtlDays: 30,
+  }),
   authCheckIntervalMs: 21600000,
 });
 
@@ -364,6 +372,14 @@ export function loadConfig(configPath = resolveProjectPath('config', 'repos.json
       pollIntervalMs: positiveNumberOrDefault,
       exitGraceMs: nonNegativeNumberOrDefault,
       pipeName: nonEmptyStringOrDefault,
+    }),
+    maintenance: mergeSection(DEFAULT_CONFIG.maintenance, raw.maintenance, {
+      intervalMs: nonNegativeNumberOrDefault,
+      seenTtlDays: nonNegativeNumberOrDefault,
+      caseTtlDays: nonNegativeNumberOrDefault,
+      auditTtlDays: nonNegativeNumberOrDefault,
+      resourceTtlDays: nonNegativeNumberOrDefault,
+      handoffTtlDays: nonNegativeNumberOrDefault,
     }),
     authCheckIntervalMs,
     startupAuthCheckDelayMs,

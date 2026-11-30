@@ -105,3 +105,14 @@ export const RECOMMENDED_BOT_MENU_KEYS = Object.freeze([
 export function resolveProjectPath(...segments) {
   return path.join(PROJECT_ROOT, ...segments);
 }
+
+export const DEFAULT_RESOURCE_DIR = resolveProjectPath('data', 'resources');
+export const DEFAULT_HANDOFF_DIR = resolveProjectPath('data', 'handoffs');
+export const RESOURCE_DOWNLOAD_SUBDIR = 'lark-im-resources';
+
+export function resolveResourceDownloadDir(baseDir = DEFAULT_RESOURCE_DIR) {
+  const resolved = path.resolve(baseDir || DEFAULT_RESOURCE_DIR);
+  return path.basename(resolved) === RESOURCE_DOWNLOAD_SUBDIR
+    ? resolved
+    : path.join(resolved, RESOURCE_DOWNLOAD_SUBDIR);
+}
