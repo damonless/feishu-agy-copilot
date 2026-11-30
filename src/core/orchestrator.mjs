@@ -516,7 +516,6 @@ function dedupeDocExcerpts(primary = [], secondary = []) {
 }
 
 const DEFAULT_MAINTENANCE_INTERVAL_MS = DAY_MS;
-const PURE_MEDIA_DM_TYPES = new Set(['image', 'file', 'media', 'audio', 'video', 'merge_forward']);
 const PURE_MEDIA_DM_GUIDANCE =
   '直聊模式仅支持纯文本对话，暂无法直接查看图片、文件或转发消息。请点击底部菜单发起查代码、找消息或建任务，或先打开对应卡片后引用回复补充附件。';
 
@@ -534,7 +533,7 @@ function hasMeaningfulPostText(rawText) {
 
 function isUnquotedPureMediaDm(msg, rawText, isPlainText) {
   const msgType = getMsgType(msg);
-  if (PURE_MEDIA_DM_TYPES.has(msgType)) {
+  if (MEDIA_MESSAGE_TYPES.has(msgType)) {
     return true;
   }
   if (msgType === 'post' && !isPlainText) {
@@ -901,7 +900,7 @@ export class CopilotOrchestrator {
       logger: this.logger,
     });
     const effectiveHandoffDir =
-      this.config.ideHandoff?.handoffDir || this.handoffDir || DEFAULT_HANDOFF_DIR;
+      this.handoffDir || this.config.ideHandoff?.handoffDir || DEFAULT_HANDOFF_DIR;
     const handoffsPruned = pruneDirectoryByTtl(effectiveHandoffDir, handoffTtlDays, {
       nowMs,
       logger: this.logger,
@@ -6996,7 +6995,11 @@ export class CopilotOrchestrator {
     // succeed ("server verification succeeded after refresh") while still reporting
     // user.status === 'needs_refresh'. Re-query once and judge by the second result.
     if (res?.ok && user.status === 'needs_refresh' && user.available !== false) {
-      res = await this._runUat(() => this.larkCli.authStatus());
+      try {
+        res = await this._runUat(() => this.larkCli.authStatus());
+      } catch (err) {
+        res = { ok: false, error: err };
+      }
       data = res?.data || {};
       identities = data.identities || {};
       user = identities.user || {};

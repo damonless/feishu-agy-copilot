@@ -608,7 +608,7 @@ export class LarkCli {
       '--no-reactions',
       '--json',
     ];
-    if (downloadResources && effectiveCwd && !cwd) {
+    if (downloadResources && effectiveCwd) {
       try {
         fs.mkdirSync(effectiveCwd, { recursive: true });
       } catch {

@@ -301,12 +301,74 @@ export class LarkEventBus extends EventEmitter {
     }
   }
 
+  #handleNativeWsFailure(err, { seq, attempt, wsClient, source = 'start' }) {
+    if (wsClient) {
+      try {
+        wsClient.close?.({ force: true });
+      } catch {
+        // ignore ws close errors
+      }
+      if (this._wsClient === wsClient) {
+        this._wsClient = null;
+      }
+    }
+    if (this.stopping || seq !== this._wsStartSeq) return;
+
+    // Bump sequence so any duplicate error callback or late event from the dead client is ignored.
+    const retrySeq = ++this._wsStartSeq;
+    this.wsReady = false;
+    const errMsg = err?.message || String(err);
+    this.lastWsError = errMsg;
+    const nextAttempt = attempt + 1;
+    const willRetry = nextAttempt < this.maxWsStartRetries;
+    const failureLabel = source === 'runtime' ? 'terminal error' : 'failed to start';
+
+    if (willRetry) {
+      const idx = Math.min(attempt, this.backoffMs.length - 1);
+      const delayMs = this.backoffMs[idx];
+      this.logger.error?.(
+        `[LarkEventBus][native_ws] ${failureLabel} (attempt ${nextAttempt}); retrying in ${delayMs}ms:`,
+        errMsg
+      );
+      this.emit('ws_error', {
+        error: err,
+        message: errMsg,
+        attempt: nextAttempt,
+        willRetry: true,
+        retryDelayMs: delayMs,
+        source,
+      });
+      this._wsRestartTimer = setTimeout(() => {
+        this._wsRestartTimer = null;
+        if (!this.stopping && retrySeq === this._wsStartSeq) {
+          void this.#startNativeWs(nextAttempt);
+        }
+      }, delayMs);
+      if (typeof this._wsRestartTimer.unref === 'function') {
+        this._wsRestartTimer.unref();
+      }
+    } else {
+      this.logger.error?.(
+        `[LarkEventBus][native_ws] ${failureLabel} after ${nextAttempt} attempts; giving up:`,
+        errMsg
+      );
+      this.emit('ws_error', {
+        error: err,
+        message: errMsg,
+        attempt: nextAttempt,
+        willRetry: false,
+        source,
+      });
+    }
+  }
+
   async #startNativeWs(attempt = 0) {
     if (this._wsRestartTimer) {
       clearTimeout(this._wsRestartTimer);
       this._wsRestartTimer = null;
     }
     const seq = ++this._wsStartSeq;
+    let activeAttempt = attempt;
     this.wsReady = false;
     let wsClient = null;
     try {
@@ -396,6 +458,7 @@ export class LarkEventBus extends EventEmitter {
         loggerLevel: sdk.LoggerLevel?.warn ?? 2,
         onReady: () => {
           if (this.stopping || seq !== this._wsStartSeq) return;
+          activeAttempt = 0;
           this.wsReady = true;
           this.lastWsError = null;
           this.logger.info?.('[LarkEventBus][native_ws] connected');
@@ -408,16 +471,18 @@ export class LarkEventBus extends EventEmitter {
         },
         onReconnected: () => {
           if (this.stopping || seq !== this._wsStartSeq) return;
+          activeAttempt = 0;
           this.wsReady = true;
           this.lastWsError = null;
           this.logger.info?.('[LarkEventBus][native_ws] reconnected');
         },
         onError: (err) => {
-          if (this.stopping || seq !== this._wsStartSeq) return;
-          this.wsReady = false;
-          this.lastWsError = err?.message || String(err);
-          this.logger.error?.('[LarkEventBus][native_ws] error:', this.lastWsError);
-          this.emit('ws_error', { error: err, message: this.lastWsError });
+          this.#handleNativeWsFailure(err, {
+            seq,
+            attempt: activeAttempt,
+            wsClient,
+            source: 'runtime',
+          });
         },
       });
 
@@ -435,59 +500,12 @@ export class LarkEventBus extends EventEmitter {
         }
       }
     } catch (err) {
-      if (wsClient) {
-        try {
-          wsClient.close?.({ force: true });
-        } catch {
-          // ignore ws close errors
-        }
-        if (this._wsClient === wsClient) {
-          this._wsClient = null;
-        }
-      }
-      if (this.stopping || seq !== this._wsStartSeq) return;
-
-      this.wsReady = false;
-      const errMsg = err?.message || String(err);
-      this.lastWsError = errMsg;
-      const nextAttempt = attempt + 1;
-      const willRetry = nextAttempt < this.maxWsStartRetries;
-
-      if (willRetry) {
-        const idx = Math.min(attempt, this.backoffMs.length - 1);
-        const delayMs = this.backoffMs[idx];
-        this.logger.error?.(
-          `[LarkEventBus][native_ws] failed to start (attempt ${nextAttempt}); retrying in ${delayMs}ms:`,
-          errMsg
-        );
-        this.emit('ws_error', {
-          error: err,
-          message: errMsg,
-          attempt: nextAttempt,
-          willRetry: true,
-          retryDelayMs: delayMs,
-        });
-        this._wsRestartTimer = setTimeout(() => {
-          this._wsRestartTimer = null;
-          if (!this.stopping && seq === this._wsStartSeq) {
-            void this.#startNativeWs(nextAttempt);
-          }
-        }, delayMs);
-        if (typeof this._wsRestartTimer.unref === 'function') {
-          this._wsRestartTimer.unref();
-        }
-      } else {
-        this.logger.error?.(
-          `[LarkEventBus][native_ws] failed to start after ${nextAttempt} attempts; giving up:`,
-          errMsg
-        );
-        this.emit('ws_error', {
-          error: err,
-          message: errMsg,
-          attempt: nextAttempt,
-          willRetry: false,
-        });
-      }
+      this.#handleNativeWsFailure(err, {
+        seq,
+        attempt: activeAttempt,
+        wsClient,
+        source: 'start',
+      });
     }
   }
 

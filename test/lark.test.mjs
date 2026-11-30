@@ -4287,3 +4287,113 @@ test('P1-2: resolveResourceDownloadDir unifies resource download paths without d
   assert.equal(defaultOut, path.join(DEFAULT_RESOURCE_DIR, 'lark-im-resources'));
   assert.equal(resolveResourceDownloadDir(defaultOut), defaultOut);
 });
+
+test('P0-1: LarkEventBus recovers via bounded backoff when SDK start() resolves and reports terminal failure via onError', async () => {
+  const wsErrors = [];
+  let startCount = 0;
+  let closeCount = 0;
+  let activeCallbacks = null;
+
+  class FakeEventDispatcher {
+    register() {
+      return this;
+    }
+  }
+
+  class AsyncSdkWSClient {
+    constructor(opts) {
+      activeCallbacks = opts;
+    }
+    async start() {
+      startCount += 1;
+      const attempt = startCount;
+      const cbs = activeCallbacks;
+      // Mirrors real @larksuiteoapi/node-sdk: start() resolves immediately, then fires onError/onReady async
+      queueMicrotask(() => {
+        if (attempt <= 2) {
+          cbs.onError?.(new Error(`pullConnectConfig failed #${attempt}`));
+        } else {
+          cbs.onReady?.();
+        }
+      });
+    }
+    close() {
+      closeCount += 1;
+    }
+  }
+
+  const bus = new LarkEventBus({
+    appId: 'cli_test_sdk_onerror',
+    appSecret: 'sec_test_sdk_onerror',
+    backoffMs: [15, 30],
+    sdkModule: {
+      EventDispatcher: FakeEventDispatcher,
+      WSClient: AsyncSdkWSClient,
+      Domain: { Feishu: 0 },
+      LoggerLevel: { warn: 2 },
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  bus.on('ws_error', (ev) => wsErrors.push(ev));
+  bus.start();
+
+  await new Promise((r) => setTimeout(r, 150));
+
+  assert.equal(startCount, 3, 'Must retry via #startNativeWs after SDK onError terminal failures');
+  assert.equal(wsErrors.length, 2);
+  assert.equal(wsErrors[0].source, 'runtime');
+  assert.equal(wsErrors[0].willRetry, true);
+  assert.equal(wsErrors[0].retryDelayMs, 15);
+  assert.equal(wsErrors[1].retryDelayMs, 30);
+  assert.equal(bus.isReady(), true);
+  assert.equal(bus.getHealth().lastError, null);
+  assert.ok(closeCount >= 2, 'Failed WSClient instances must be closed before retrying');
+
+  // Post-connect runtime onError resets backoff to backoffMs[0] and recovers automatically
+  activeCallbacks.onError?.(new Error('reconnect exhausted'));
+  assert.equal(bus.isReady(), false);
+  assert.equal(bus.getHealth().lastError, 'reconnect exhausted');
+  assert.equal(wsErrors[2].retryDelayMs, 15, 'Backoff must reset after successful onReady');
+
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(startCount, 4);
+  assert.equal(bus.isReady(), true);
+  assert.equal(bus.getHealth().lastError, null);
+
+  await bus.stop();
+});
+
+test('P1-2: LarkCli.mgetMessages ensures explicit non-existent cwd exists before spawning lark-cli when downloadResources is true', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-cli-cwd-'));
+  const targetCwd = path.join(tmpDir, 'nested', 'resources');
+  let capturedCwd = '';
+  try {
+    const cli = new LarkCli({
+      binPath: 'lark-cli',
+      spawnFn: (_bin, _args, opts) => {
+        capturedCwd = opts.cwd;
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.stdin = new PassThrough();
+        queueMicrotask(() => {
+          child.stdout.end(JSON.stringify({ ok: true, data: { messages: [] } }));
+          child.emit('close', 0, null);
+        });
+        return child;
+      },
+    });
+    const res = await cli.mgetMessages({
+      messageIds: ['om_test_1'],
+      as: 'user',
+      downloadResources: true,
+      cwd: targetCwd,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(capturedCwd, targetCwd);
+    assert.equal(fs.existsSync(targetCwd), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -104,6 +104,8 @@ function createHarness() {
     db,
     larkCli,
     agyRunner,
+    resourceDir: path.join(dir, 'resources'),
+    handoffDir: path.join(dir, 'handoffs'),
     writeClipboard: async (text) => {
       clipboardWrites.push(text);
     },

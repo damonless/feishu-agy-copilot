@@ -3184,6 +3184,35 @@ test('Auth false-positive: checkAuthStatus re-queries once on needs_refresh and 
   } finally {
     await h5.cleanup();
   }
+
+  // 6. Second authStatus() throws after needs_refresh -> converted into failed result and sends alert card cleanly
+  let callCount6 = 0;
+  const h6 = createHarness({
+    authStatusHandler: async () => {
+      callCount6 += 1;
+      if (callCount6 === 1) {
+        return {
+          ok: true,
+          data: {
+            identities: {
+              bot: { available: true, verified: true, status: 'ready' },
+              user: { available: true, verified: true, status: 'needs_refresh' },
+            },
+          },
+        };
+      }
+      throw new Error('lark-cli transient spawn error');
+    },
+  });
+  try {
+    const res6 = await h6.orchestrator.checkAuthStatus({ alertOnFailure: true });
+    assert.equal(res6.ok, false);
+    assert.equal(callCount6, 2);
+    assert.match(res6.reason, /transient spawn error/);
+    assert.equal(h6.sentCards.length, 1);
+  } finally {
+    await h6.cleanup();
+  }
 });
 
 test('P1-2: start() and runMaintenance() prune expired SQLite rows, checkpoint WAL(PASSIVE), clean expired resource/handoff files, and stop() clears timer', async () => {
@@ -3261,6 +3290,34 @@ test('P1-2: start() and runMaintenance() prune expired SQLite rows, checkpoint W
 
     await h.orchestrator.stop();
     assert.equal(h.orchestrator._maintenanceTimer, null, 'stop() must clear maintenance timer');
+
+    // Explicit constructor handoffDir override must take precedence over config.ideHandoff.handoffDir
+    const overrideHandoffDir = path.join(h.dir, 'override-handoffs');
+    fs.mkdirSync(overrideHandoffDir, { recursive: true });
+    const expiredOverride = path.join(overrideHandoffDir, 'expired_override.md');
+    const expiredConfigFile = path.join(handoffDir, 'config_only_expired.md');
+    fs.writeFileSync(expiredOverride, '# override');
+    fs.writeFileSync(expiredConfigFile, '# config');
+    fs.utimesSync(expiredOverride, oldHandoffMtime, oldHandoffMtime);
+    fs.utimesSync(expiredConfigFile, oldHandoffMtime, oldHandoffMtime);
+
+    const overrideOrch = new CopilotOrchestrator({
+      config: h.config,
+      configPath: h.configPath,
+      db: h.db,
+      larkCli: h.orchestrator.larkCli,
+      agyRunner: h.orchestrator.agyRunner,
+      resourceDir: h.orchestrator.resourceDir,
+      handoffDir: overrideHandoffDir,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    overrideOrch.runMaintenance();
+    assert.equal(fs.existsSync(expiredOverride), false, 'Explicit handoffDir override must be pruned');
+    assert.equal(
+      fs.existsSync(expiredConfigFile),
+      true,
+      'config.ideHandoff.handoffDir must NOT be pruned when explicit handoffDir override is supplied'
+    );
   } finally {
     await h.cleanup();
   }
