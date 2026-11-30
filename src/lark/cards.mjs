@@ -165,6 +165,47 @@ function buildMultilineInputWithOverflow({
   return { aboveElements, inputElement, isOverflow };
 }
 
+function buildStandaloneEditableCopyBox({
+  name,
+  label,
+  text,
+  overflowHeading,
+  placeholder = '可直接编辑后全选复制',
+  rows = 5,
+}) {
+  const cleanText = String(text ?? '');
+  const isOverflow = cleanText.length > INPUT_PREFILL_LIMIT;
+  const elements = [];
+
+  if (isOverflow) {
+    elements.push({
+      tag: 'markdown',
+      content: `**${overflowHeading}（全文共 ${cleanText.length} 字，超出输入框上限，完整正文见下方）**\n${cleanText}`,
+    });
+  }
+
+  // Card 2.0 invariant [card2-no-required-outside-form]:
+  // Standalone input outside form containers must never declare `required` (ErrCode 10002).
+  elements.push({
+    tag: 'input',
+    name,
+    input_type: 'multiline_text',
+    rows,
+    width: 'fill',
+    max_length: INPUT_MAX_LENGTH,
+    label: { tag: 'plain_text', content: label },
+    placeholder: {
+      tag: 'plain_text',
+      content: isOverflow
+        ? '正文超过 900 字，请从上方全文复制（此处可作局部草稿编辑区）'
+        : placeholder,
+    },
+    default_value: isOverflow ? '' : cleanText,
+  });
+
+  return { elements, isOverflow };
+}
+
 export function buildProgressCard({
   title,
   stageText,
@@ -657,18 +698,15 @@ export function buildClarifyCard({
 
   const followupText =
     String(suggestedFollowup || '').trim() || '方便补充一下具体机型、固件版本和报错现场信息吗？';
-  elements.push(
-    {
-      tag: 'markdown',
-      content: `**建议追问话术**\n${followupText}`,
-    },
-    callbackButton({
-      text: '📋 获取可复制追问',
-      type: 'primary_filled',
-      width: 'fill',
-      value: { action: CARD_ACTIONS.COPY_FOLLOWUP, caseId },
-    })
-  );
+  const { elements: followupBoxElements } = buildStandaloneEditableCopyBox({
+    name: 'followup_reply',
+    label: '建议追问话术（可直接编辑后复制）',
+    text: followupText,
+    overflowHeading: '建议追问话术',
+    placeholder: '可直接修改后全选复制发给同事',
+    rows: 4,
+  });
+  elements.push(...followupBoxElements);
 
   if (pendingFollowupsCount > 0 && caseId) {
     elements.push(
@@ -796,18 +834,15 @@ export function buildReplyReviewCard({
   elements.push({ tag: 'hr' });
 
   if (cleanDraft) {
-    elements.push(
-      {
-        tag: 'markdown',
-        content: `**拟对外回复草稿**\n${cleanDraft}`,
-      },
-      callbackButton({
-        text: '📋 获取可复制回复',
-        type: 'primary_filled',
-        width: 'fill',
-        value: { action: CARD_ACTIONS.CONFIRM_COPY_REPLY, caseId },
-      })
-    );
+    const { elements: draftBoxElements } = buildStandaloneEditableCopyBox({
+      name: 'reply_draft',
+      label: '拟对外回复草稿（可直接编辑后复制）',
+      text: cleanDraft,
+      overflowHeading: '拟对外回复草稿',
+      placeholder: '可直接修改后全选复制发给同事',
+      rows: 5,
+    });
+    elements.push(...draftBoxElements);
   } else {
     elements.push({
       tag: 'markdown',
@@ -1088,6 +1123,27 @@ export function buildCompletedCard({
   });
 }
 
+export function buildSupersededCard({
+  title = '卡片已失效',
+  subtitle = '',
+  reason = '该卡片已由新卡片替代，请使用最新卡片继续操作。',
+} = {}) {
+  const cleanSubtitle =
+    typeof subtitle === 'string' ? subtitle.trim() : String(subtitle ?? '').trim();
+  return baseCard({
+    title: String(title || '卡片已失效'),
+    subtitle: cleanSubtitle || undefined,
+    template: 'grey',
+    tagText: '已失效',
+    elements: [
+      {
+        tag: 'markdown',
+        content: String(reason || '该卡片已由新卡片替代，请使用最新卡片继续操作。'),
+      },
+    ],
+  });
+}
+
 export function buildErrorCard({
   caseId,
   title,
@@ -1315,7 +1371,7 @@ export function buildColleagueQuickPickerCard({ recentContacts = [], notice = ''
         label: { tag: 'plain_text', content: '搜索同事姓名或群名称（可附关键词）' },
         placeholder: {
           tag: 'plain_text',
-          content: '例如：张三、张三 E03报错，或 群:技术支持群',
+          content: '输入同事姓名或群名称',
         },
         default_value: '',
       },

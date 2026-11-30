@@ -43,6 +43,7 @@ import {
   buildQuickCodeQaCard,
   buildQuickHandoffCard,
   buildReplyReviewCard,
+  buildSupersededCard,
   buildTargetPickerCard,
   buildTaskPreviewCard,
   buildWaitingMoreCard,
@@ -88,6 +89,36 @@ const STOP_DRAIN_TIMEOUT_MS = 5000;
 const PROGRESS_MIN_PATCH_INTERVAL_MS = 4000;
 const PROGRESS_SAME_STAGE_INTERVAL_MS = 12000;
 const AUTH_ALERT_CARD_KV_KEY = 'auth_alert_card_msg_id';
+
+const QUICK_PANEL_TYPES = Object.freeze({
+  COLLEAGUE_PICKER: 'colleague_picker',
+  QUICK_CODE_QA: 'quick_code_qa',
+  QUICK_TASK: 'quick_task',
+  QUICK_HANDOFF: 'quick_handoff',
+  CONFIRM_NEW_CHAT: 'confirm_new_chat',
+});
+
+const QUICK_PANEL_LABELS = Object.freeze({
+  [QUICK_PANEL_TYPES.COLLEAGUE_PICKER]: '找同事 / 查群',
+  [QUICK_PANEL_TYPES.QUICK_CODE_QA]: '快速查代码',
+  [QUICK_PANEL_TYPES.QUICK_TASK]: '快速新建飞书任务',
+  [QUICK_PANEL_TYPES.QUICK_HANDOFF]: '转交本机 IDE 深度排查',
+  [QUICK_PANEL_TYPES.CONFIRM_NEW_CHAT]: '确认开启新对话',
+});
+
+const ACTION_TO_QUICK_PANEL_TYPE = Object.freeze({
+  [CARD_ACTIONS.QUICK_PICK_RECENT_CONTACT]: QUICK_PANEL_TYPES.COLLEAGUE_PICKER,
+  [CARD_ACTIONS.SUBMIT_QUICK_LOOKUP]: QUICK_PANEL_TYPES.COLLEAGUE_PICKER,
+  [CARD_ACTIONS.SUBMIT_QUICK_CODE_QA]: QUICK_PANEL_TYPES.QUICK_CODE_QA,
+  [CARD_ACTIONS.SUBMIT_QUICK_TASK]: QUICK_PANEL_TYPES.QUICK_TASK,
+  [CARD_ACTIONS.SUBMIT_QUICK_HANDOFF]: QUICK_PANEL_TYPES.QUICK_HANDOFF,
+  [CARD_ACTIONS.CONFIRM_NEW_CHAT]: QUICK_PANEL_TYPES.CONFIRM_NEW_CHAT,
+  [CARD_ACTIONS.CANCEL_NEW_CHAT]: QUICK_PANEL_TYPES.CONFIRM_NEW_CHAT,
+});
+
+function quickPanelKvKey(panelType) {
+  return `active_panel_msg_id:${panelType}`;
+}
 
 function formatToolStageChinese(toolName, stage, target = '', { isKnowledge = false } = {}) {
   const rawTool = String(toolName || '').trim().toLowerCase();
@@ -965,6 +996,17 @@ export class CopilotOrchestrator {
       this.logger.warn?.('[Orchestrator] cleanupOrphanWorktrees error:', err?.message || err);
     });
 
+    if (typeof this.gitManager?.prewarmRepoBranches === 'function') {
+      const branchRepos = (this.config.repos || []).filter(
+        (r) => r && getSourceAdapter(r).supportsBranches
+      );
+      if (branchRepos.length > 0) {
+        Promise.resolve(this.gitManager.prewarmRepoBranches(branchRepos)).catch((err) => {
+          this.logger.warn?.('[Orchestrator] Startup prewarmRepoBranches error:', err?.message || err);
+        });
+      }
+    }
+
     this._bindListeners();
 
     this.eventBus?.start?.();
@@ -1214,9 +1256,119 @@ export class CopilotOrchestrator {
       const sent = await this._sendCardToOwner(safeCard);
       if (sent.messageId && caseId) {
         this.db.updateCase(caseId, { inbox_card_msg_id: sent.messageId });
+        if (cardMsgId && cardMsgId !== sent.messageId) {
+          this._supersedeCardAsync(cardMsgId, {
+            title: '历史卡片已失效',
+            subtitle: formatCaseSourceLabel(latest || caseData, this.config.ownerOpenId),
+            reason: '该事项已更新为新卡片，本历史卡片已失效，请使用最新卡片继续操作。',
+          });
+        }
       }
       return sent.messageId;
     });
+  }
+
+  _getActiveQuickPanelMsgId(panelType) {
+    if (!panelType) return '';
+    try {
+      return String(this.db?.getKv?.(quickPanelKvKey(panelType)) || '').trim();
+    } catch {
+      return '';
+    }
+  }
+
+  _setActiveQuickPanelMsgId(panelType, messageId) {
+    const clean = typeof messageId === 'string' ? messageId.trim() : '';
+    if (!panelType || !clean) return;
+    try {
+      this.db?.setKv?.(quickPanelKvKey(panelType), clean);
+    } catch {
+      // Non-fatal persistence failure
+    }
+  }
+
+  async _patchSupersededCard(messageId, card) {
+    const cleanId = typeof messageId === 'string' ? messageId.trim() : '';
+    if (!cleanId || typeof this.larkCli?.patchInteractiveCard !== 'function') return false;
+    try {
+      const res = await this.larkCli.patchInteractiveCard({
+        messageId: cleanId,
+        card: ensureCardWithinSizeLimit(card),
+      });
+      if (!res?.ok) {
+        this.logger.warn?.(
+          `[Orchestrator] Failed to patch superseded card ${cleanId}:`,
+          res?.error?.message || res?.stderr || 'unknown error'
+        );
+        return false;
+      }
+      return true;
+    } catch (err) {
+      this.logger.warn?.(
+        `[Orchestrator] Superseded card patch error for ${cleanId}:`,
+        err?.message || err
+      );
+      return false;
+    }
+  }
+
+  _supersedeCardAsync(messageId, { title, subtitle = '', reason } = {}) {
+    const cleanId = typeof messageId === 'string' ? messageId.trim() : '';
+    if (!cleanId) return;
+    const supersededCard = ensureCardWithinSizeLimit(
+      buildSupersededCard({ title, subtitle, reason })
+    );
+    this._trackTask(this._patchSupersededCard(cleanId, supersededCard));
+  }
+
+  async _sendQuickPanelCard(panelType, card) {
+    const prevMsgId = this._getActiveQuickPanelMsgId(panelType);
+    const sent = await this._sendCardToOwner(card);
+    if (sent?.ok && sent.messageId) {
+      this._setActiveQuickPanelMsgId(panelType, sent.messageId);
+      if (prevMsgId && prevMsgId !== sent.messageId) {
+        const alreadyCase = Boolean(this.db.getCaseByInboxCardMsgId?.(prevMsgId));
+        const alreadyDone = Boolean(this.db.isMessageSeen?.(`panel_done:${prevMsgId}`));
+        if (!alreadyCase && !alreadyDone) {
+          this._quickCardDrafts.delete(prevMsgId);
+          this._supersedeCardAsync(prevMsgId, {
+            title: `${QUICK_PANEL_LABELS[panelType] || '操作面板'} · 已失效`,
+            reason: '已打开新的同类操作面板，本卡片已失效，请使用最新卡片操作。',
+          });
+        }
+      }
+    }
+    return sent;
+  }
+
+  async _rejectStaleCard({ messageId = '', title, subtitle = '', reason, toastText, syncContext = null } = {}) {
+    const supersededCard = ensureCardWithinSizeLimit(
+      buildSupersededCard({ title, subtitle, reason })
+    );
+    const toast = { type: 'warning', content: toastText || '该面板已失效，请使用最新卡片' };
+    const consumed = Boolean(syncContext?.tryConsume(supersededCard, toast));
+    if (!consumed && messageId) {
+      await this._patchSupersededCard(messageId, supersededCard);
+    }
+    return true;
+  }
+
+  async _rejectIfStaleQuickPanel(panelType, cardMsgId, syncContext = null) {
+    const cleanId = typeof cardMsgId === 'string' ? cardMsgId.trim() : '';
+    if (!panelType || !cleanId) return false;
+    const activeMsgId = this._getActiveQuickPanelMsgId(panelType);
+    if (!activeMsgId || activeMsgId === cleanId) return false;
+    this.logger.info?.(
+      `[Orchestrator] Rejected stale quick-panel callback (${panelType}) on ${cleanId} (active=${activeMsgId})`
+    );
+    await this._rejectStaleCard({
+      messageId: cleanId,
+      title: `${QUICK_PANEL_LABELS[panelType] || '操作面板'} · 已失效`,
+      reason: '已打开新的同类操作面板，本卡片已失效，请使用最新卡片操作。',
+      toastText: '该面板已失效，请使用最新卡片',
+      syncContext,
+    });
+    return true;
   }
 
   async _sendPlainTextToOwner(text, idempotencyKey) {
@@ -1651,7 +1803,7 @@ export class CopilotOrchestrator {
       recentContacts = [];
     }
     const card = buildColleagueQuickPickerCard({ recentContacts, notice });
-    return await this._sendCardToOwner(card);
+    return await this._sendQuickPanelCard(QUICK_PANEL_TYPES.COLLEAGUE_PICKER, card);
   }
 
   _getLastSelectedRepoId() {
@@ -1681,7 +1833,7 @@ export class CopilotOrchestrator {
       prefilledQuestion,
       notice,
     });
-    const sent = await this._sendCardToOwner(card);
+    const sent = await this._sendQuickPanelCard(QUICK_PANEL_TYPES.QUICK_CODE_QA, card);
     if (sent?.messageId && prefilledQuestion && prefilledQuestion.length > 900) {
       this._saveQuickCardDraft(sent.messageId, { question: prefilledQuestion });
     }
@@ -1694,7 +1846,7 @@ export class CopilotOrchestrator {
       isQuickPanel: true,
       taskDraft: emptyDraft,
     });
-    return await this._sendCardToOwner(card);
+    return await this._sendQuickPanelCard(QUICK_PANEL_TYPES.QUICK_TASK, card);
   }
 
   async _openQuickHandoffPanel({ preselectedRepoId = '', prefilledQuestion = '', notice = '' } = {}) {
@@ -1706,7 +1858,7 @@ export class CopilotOrchestrator {
       prefilledQuestion,
       notice,
     });
-    const sent = await this._sendCardToOwner(card);
+    const sent = await this._sendQuickPanelCard(QUICK_PANEL_TYPES.QUICK_HANDOFF, card);
     if (sent?.messageId && prefilledQuestion && prefilledQuestion.length > 900) {
       this._saveQuickCardDraft(sent.messageId, { question: prefilledQuestion });
     }
@@ -2122,6 +2274,7 @@ export class CopilotOrchestrator {
     if (!adapter.supportsIdeHandoff) {
       const noticeText = `仓库「${repo?.label || repo?.id || ''}」是知识库，暂不支持转交本机 IDE 代码深查；可直接发 \`#${repo?.id || ''} 问题\` 快速检索知识库。`;
       if (cardMsgId) {
+        this.db.markMessageSeen?.(`panel_done:${cardMsgId}`, 'panel', this.config.ownerOpenId);
         const card = ensureCardWithinSizeLimit(
           buildCompletedCard({
             title: '知识库无需转交 IDE',
@@ -2861,7 +3014,8 @@ export class CopilotOrchestrator {
         return;
       }
       if (fromMenu && chatStatus && activeTurns > 0) {
-        await this._sendCardToOwner(
+        await this._sendQuickPanelCard(
+          QUICK_PANEL_TYPES.CONFIRM_NEW_CHAT,
           buildNewChatConfirmCard({
             turns: activeTurns,
             maxTurns: chatStatus.maxTurns || 10,
@@ -4693,6 +4847,24 @@ export class CopilotOrchestrator {
     }
 
     if (action === CARD_ACTIONS.CONFIRM_NEW_CHAT) {
+      const quickCardId = typeof event.message_id === 'string' ? event.message_id.trim() : '';
+      if (
+        await this._rejectIfStaleQuickPanel(
+          QUICK_PANEL_TYPES.CONFIRM_NEW_CHAT,
+          quickCardId,
+          syncContext
+        )
+      ) {
+        return null;
+      }
+      const doneKey = quickCardId ? `panel_done:${quickCardId}` : '';
+      if (doneKey && this.db.isMessageSeen?.(doneKey)) {
+        syncContext?.tryConsume(null, { type: 'info', content: '该卡片已处理完成' });
+        return null;
+      }
+      if (doneKey) {
+        this.db.markMessageSeen?.(doneKey, 'panel', this.config.ownerOpenId);
+      }
       this.agyRunner?.resetDirectChat?.();
       this._recentChatMessages.clear();
       const doneCard = ensureCardWithinSizeLimit(
@@ -4715,6 +4887,24 @@ export class CopilotOrchestrator {
     }
 
     if (action === CARD_ACTIONS.CANCEL_NEW_CHAT) {
+      const quickCardId = typeof event.message_id === 'string' ? event.message_id.trim() : '';
+      if (
+        await this._rejectIfStaleQuickPanel(
+          QUICK_PANEL_TYPES.CONFIRM_NEW_CHAT,
+          quickCardId,
+          syncContext
+        )
+      ) {
+        return null;
+      }
+      const doneKey = quickCardId ? `panel_done:${quickCardId}` : '';
+      if (doneKey && this.db.isMessageSeen?.(doneKey)) {
+        syncContext?.tryConsume(null, { type: 'info', content: '该卡片已处理完成' });
+        return null;
+      }
+      if (doneKey) {
+        this.db.markMessageSeen?.(doneKey, 'panel', this.config.ownerOpenId);
+      }
       const keepCard = ensureCardWithinSizeLimit(
         buildCompletedCard({
           title: '已保留当前直聊记忆',
@@ -4794,6 +4984,7 @@ export class CopilotOrchestrator {
     ]);
     if (STANDALONE_QUICK_ACTIONS.has(action)) {
       const quickCardId = typeof event.message_id === 'string' ? event.message_id.trim() : '';
+      const panelType = ACTION_TO_QUICK_PANEL_TYPE[action] || '';
       if (quickCardId) {
         const existingQuickCase = this.db.getCaseByInboxCardMsgId?.(quickCardId);
         if (existingQuickCase || this._activeQuickCardIds.has(quickCardId)) {
@@ -4802,6 +4993,9 @@ export class CopilotOrchestrator {
           );
           syncContext?.tryConsume(null, { type: 'info', content: '正在处理中，请稍候' });
           return existingQuickCase || null;
+        }
+        if (panelType && (await this._rejectIfStaleQuickPanel(panelType, quickCardId, syncContext))) {
+          return null;
         }
         this._activeQuickCardIds.add(quickCardId);
       }
@@ -4900,7 +5094,7 @@ export class CopilotOrchestrator {
             const card = ensureCardWithinSizeLimit(
               buildColleagueQuickPickerCard({
                 recentContacts,
-                notice: '⚠️ 请输入有效的同事姓名或群名称（如：`张三`、`张三 E03` 或 `群:技术支持群`）。',
+                notice: '⚠️ 请输入有效的同事姓名或群名称（查群可加前缀 `群:`）。',
               })
             );
             if (!syncContext?.tryConsume(card, { type: 'warning', content: '请输入同事姓名或群名称' })) {
@@ -5240,6 +5434,23 @@ export class CopilotOrchestrator {
     }
 
     const caseId = caseData.case_id;
+    const clickedMsgId = typeof event.message_id === 'string' ? event.message_id.trim() : '';
+    const latestCardMsgId =
+      typeof caseData.inbox_card_msg_id === 'string' ? caseData.inbox_card_msg_id.trim() : '';
+    if (clickedMsgId && latestCardMsgId && clickedMsgId !== latestCardMsgId) {
+      this.logger.info?.(
+        `[Orchestrator] Rejected stale case card action ${action} on ${clickedMsgId} (latest=${latestCardMsgId}) for case ${caseId}`
+      );
+      await this._rejectStaleCard({
+        messageId: clickedMsgId,
+        title: '历史卡片已失效',
+        subtitle: formatCaseSourceLabel(caseData, this.config.ownerOpenId),
+        reason: '该事项已有更新的卡片，本卡片已失效，请使用该事项的最新卡片继续操作。',
+        toastText: '请使用该事项的最新卡片',
+        syncContext,
+      });
+      return caseData;
+    }
 
     // Reversible ignore: allow UNDO_IGNORE on IGNORED cases before terminal guard
     if (action === CARD_ACTIONS.UNDO_IGNORE) {
@@ -6189,9 +6400,17 @@ export class CopilotOrchestrator {
           );
           if (!ok) break;
 
+          let targetRepo = (Array.isArray(this.config.repos) ? this.config.repos : []).find(
+            (r) => r.id === nextRepoId
+          );
+          if (!targetRepo && nextRepoId) {
+            targetRepo = this._reloadReposSafe().find((r) => r.id === nextRepoId) || null;
+          }
+          const repoLabel = targetRepo?.label || nextRepoId;
           await this._renderPlatformBranchApprovalCard(current, {
             selectedRepoId: nextRepoId,
             syncContext,
+            toast: repoLabel ? { type: 'success', content: `已切换仓库：${repoLabel}` } : null,
           });
           break;
         }

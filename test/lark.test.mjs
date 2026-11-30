@@ -154,7 +154,7 @@ test('All 8 card builders pass validateCard2Schema', () => {
   }
 });
 
-test('buildReplyReviewCard renders long >900 char externalReplyDraft directly as readable markdown without form edit box', () => {
+test('buildReplyReviewCard renders long >900 char externalReplyDraft with full overflow markdown + standalone editable box without copy button', () => {
   const longDraft = '这是一个很长的回复草稿内容。'.repeat(80); // > 900 chars
   assert.ok(longDraft.length > 900);
 
@@ -173,13 +173,18 @@ test('buildReplyReviewCard renders long >900 char externalReplyDraft directly as
   const draftMd = card.body.elements.find(
     (el) => el.tag === 'markdown' && el.content.includes(longDraft)
   );
-  assert.ok(draftMd, 'full draft must be rendered in readable markdown block');
+  assert.ok(draftMd, 'full draft must be rendered in readable markdown block without silent truncation');
+
+  const inputEl = card.body.elements.find((el) => el.tag === 'input' && el.name === 'reply_draft');
+  assert.ok(inputEl, 'standalone multiline input must be present');
+  assert.equal(inputEl.input_type, 'multiline_text');
+  assert.equal(inputEl.default_value, '');
+  assert.equal(Object.prototype.hasOwnProperty.call(inputEl, 'required'), false);
 
   const copyBtn = card.body.elements.find(
     (el) => el.tag === 'button' && el.behaviors?.[0]?.value?.action === CARD_ACTIONS.CONFIRM_COPY_REPLY
   );
-  assert.ok(copyBtn);
-  assert.equal(copyBtn.text.content, '📋 获取可复制回复');
+  assert.equal(copyBtn, undefined, 'blue copy button must be removed');
 });
 
 test('validateCard2Schema rejects invalid Card 2.0 structures', () => {
@@ -1949,7 +1954,7 @@ test('buildDemandApprovalCard supports unified platform switcher, branch select/
   assert.ok(JSON.stringify(noPlatform).includes('请先点击上方目标仓库按钮'));
 });
 
-test('buildReplyReviewCard omits commitSha, evidence/macros panel, edit box, and handles empty draft boundary', () => {
+test('buildReplyReviewCard omits commitSha, evidence/macros panel, blue copy button, uses standalone editable box, and handles empty draft boundary', () => {
   const card = buildReplyReviewCard({
     caseId: 'case_rr_branch',
     repoLabel: '6-10k-ups-hv-single',
@@ -1970,17 +1975,25 @@ test('buildReplyReviewCard omits commitSha, evidence/macros panel, edit box, and
   assert.equal(card.body.elements.some((el) => el.tag === 'collapsible_panel'), false);
   assert.equal(card.body.elements.some((el) => el.tag === 'form'), false);
 
+  const replyInput = card.body.elements.find((el) => el.tag === 'input' && el.name === 'reply_draft');
+  assert.ok(replyInput, 'must render standalone editable multiline input for non-empty draft');
+  assert.equal(replyInput.input_type, 'multiline_text');
+  assert.equal(replyInput.label.content, '拟对外回复草稿（可直接编辑后复制）');
+  assert.equal(replyInput.default_value, '经核查，该分支过压阈值为 600V。');
+  assert.equal(Object.prototype.hasOwnProperty.call(replyInput, 'required'), false);
+
   const json = JSON.stringify(card);
   assert.equal(json.includes('src/ovp.c:80-110'), false);
   assert.equal(json.includes('ENABLE_OVP_600V'), false);
   assert.equal(json.includes('1234567'), false);
-  assert.ok(json.includes('📋 获取可复制回复'));
+  assert.equal(json.includes('📋 获取可复制回复'), false);
+  assert.equal(json.includes(`"action":"${CARD_ACTIONS.CONFIRM_COPY_REPLY}"`), false);
   assert.ok(json.includes('切换仓库/分支'));
   assert.ok(json.includes(`"action":"${CARD_ACTIONS.SWITCH_REPO}"`));
   assert.ok(json.includes(`"action":"${CARD_ACTIONS.HANDOFF_DEEP_QA}"`));
   assert.equal(json.includes(`"action":"${CARD_ACTIONS.SEND_PLAIN_TEXT_REPLY}"`), false);
 
-  // Empty externalReplyDraft hides draft + copy button and promotes IDE handoff to primary_filled
+  // Empty externalReplyDraft hides draft box + promotes IDE handoff to primary_filled
   const emptyDraftCard = buildReplyReviewCard({
     caseId: 'case_rr_empty',
     repoLabel: '6-10k-ups-hv-single',
@@ -1989,6 +2002,7 @@ test('buildReplyReviewCard omits commitSha, evidence/macros panel, edit box, and
     showHandoffButton: true,
   });
   assert.equal(validateCard2Schema(emptyDraftCard), true);
+  assert.equal(emptyDraftCard.body.elements.some((el) => el.tag === 'input'), false);
   const emptyJson = JSON.stringify(emptyDraftCard);
   assert.equal(emptyJson.includes('拟对外回复草稿'), false);
   assert.equal(emptyJson.includes(`"action":"${CARD_ACTIONS.CONFIRM_COPY_REPLY}"`), false);
@@ -3902,7 +3916,7 @@ test('Batch 1 UX cards & LarkEventBus CLI degradation: ISO due date slicing, sta
   assert.equal(quickTaskJson.includes(CARD_ACTIONS.CONVERT_TO_CODE_QA), false);
   assert.ok(quickTaskJson.includes(CARD_ACTIONS.SUBMIT_QUICK_TASK));
 
-  // 3. Clarify card displays readable followup text + single unified COPY_FOLLOWUP button (no form, no SEND_PLAIN_TEXT_REPLY)
+  // 3. Clarify card uses standalone editable multiline input without required and removes blue copy button
   const clarifyCard = buildClarifyCard({
     caseId: 'case_cl_1',
     summary: '缺版本号',
@@ -3912,13 +3926,38 @@ test('Batch 1 UX cards & LarkEventBus CLI degradation: ISO due date slicing, sta
   });
   assert.equal(validateCard2Schema(clarifyCard), true);
   assert.equal(clarifyCard.body.elements.some((e) => e.tag === 'form'), false);
+  const clInput = clarifyCard.body.elements.find((e) => e.tag === 'input' && e.name === 'followup_reply');
+  assert.ok(clInput, 'Clarify card must render standalone editable multiline input');
+  assert.equal(clInput.input_type, 'multiline_text');
+  assert.equal(clInput.label.content, '建议追问话术（可直接编辑后复制）');
+  assert.equal(clInput.default_value, '请问一下固件版本是多少？');
+  assert.equal(Object.prototype.hasOwnProperty.call(clInput, 'required'), false);
   const clCopyBtn = clarifyCard.body.elements.find(
     (e) => e.tag === 'button' && e.behaviors?.[0]?.value?.action === CARD_ACTIONS.COPY_FOLLOWUP
   );
-  assert.ok(clCopyBtn);
-  assert.equal(clCopyBtn.text.content, '📋 获取可复制追问');
-  assert.ok(JSON.stringify(clarifyCard).includes('追问话术已写入剪贴板并发送纯文本'));
+  assert.equal(clCopyBtn, undefined, 'Clarify card must not render blue copy button');
+  assert.equal(JSON.stringify(clarifyCard).includes('📋 获取可复制追问'), false);
   assert.equal(JSON.stringify(clarifyCard).includes(CARD_ACTIONS.SEND_PLAIN_TEXT_REPLY), false);
+
+  // Clarify card >900-char overflow renders full markdown above + standalone editable box cleanly
+  const longFollowup = '麻烦补充现场报错截图与固件版本号。'.repeat(65);
+  assert.ok(longFollowup.length > 900);
+  const clarifyOverflow = buildClarifyCard({
+    caseId: 'case_cl_overflow',
+    summary: '缺现场信息',
+    missingInfo: ['现场日志'],
+    suggestedFollowup: longFollowup,
+  });
+  assert.equal(validateCard2Schema(clarifyOverflow), true);
+  assert.ok(
+    clarifyOverflow.body.elements.some((e) => e.tag === 'markdown' && e.content.includes(longFollowup))
+  );
+  const clOverflowInput = clarifyOverflow.body.elements.find(
+    (e) => e.tag === 'input' && e.name === 'followup_reply'
+  );
+  assert.ok(clOverflowInput);
+  assert.equal(clOverflowInput.default_value, '');
+  assert.equal(Object.prototype.hasOwnProperty.call(clOverflowInput, 'required'), false);
 
   // 4. Task completed card uses primaryActionUrl for 查看飞书任务
   const taskDone = buildCompletedCard({

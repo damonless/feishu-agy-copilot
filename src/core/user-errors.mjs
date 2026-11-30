@@ -59,7 +59,7 @@ export function formatUserError(err, { context = '', allowIdeHandoff = true } = 
   if (
     /set-clipboard|clipboard|clipbrd|openclipboard/i.test(lower)
   ) {
-    return '写入系统剪贴板失败（可能正被其他程序占用），可以点击「获取可复制回复/追问」直接复制。';
+    return '写入系统剪贴板失败（可能正被其他程序占用），可直接从卡片编辑框中复制内容。';
   }
 
   if (

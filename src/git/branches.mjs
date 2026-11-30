@@ -912,7 +912,15 @@ export function createGitBranchManager(defaultOpts = {}) {
     Number.isFinite(defaultOpts.branchCacheTtlMs) &&
     defaultOpts.branchCacheTtlMs >= 0
       ? defaultOpts.branchCacheTtlMs
-      : 60000;
+      : 120000;
+  const staleWhileRevalidateMs =
+    typeof defaultOpts.staleWhileRevalidateMs === 'number' &&
+    Number.isFinite(defaultOpts.staleWhileRevalidateMs) &&
+    defaultOpts.staleWhileRevalidateMs >= 0
+      ? defaultOpts.staleWhileRevalidateMs
+      : branchCacheTtlMs > 0
+        ? 60 * 60 * 1000
+        : 0;
   const branchCache = new Map();
   const inFlight = new Map();
 
@@ -929,13 +937,55 @@ export function createGitBranchManager(defaultOpts = {}) {
         opts.branchCacheTtlMs >= 0
           ? opts.branchCacheTtlMs
           : branchCacheTtlMs;
+      const effectiveSwrMs =
+        typeof opts.staleWhileRevalidateMs === 'number' &&
+        Number.isFinite(opts.staleWhileRevalidateMs) &&
+        opts.staleWhileRevalidateMs >= 0
+          ? opts.staleWhileRevalidateMs
+          : effectiveTtlMs > 0
+            ? staleWhileRevalidateMs
+            : 0;
       const bypassCache = Boolean(opts.bypassCache);
+      const allowStale = opts.allowStale !== false;
       const cacheKey = repoPath ? path.resolve(String(repoPath)) : '';
+
+      const startRefresh = (trackInFlight = true) => {
+        let wrapped;
+        wrapped = listRepoBranches(repoPath, { ...defaultOpts, ...opts })
+          .then((branches) => {
+            if (cacheKey && effectiveTtlMs > 0) {
+              const nowMs = Date.now();
+              branchCache.set(cacheKey, {
+                branches,
+                fetchedAt: nowMs,
+                expiresAt: nowMs + effectiveTtlMs,
+                staleUntil: nowMs + effectiveTtlMs + effectiveSwrMs,
+              });
+            }
+            return branches;
+          })
+          .finally(() => {
+            if (cacheKey && inFlight.get(cacheKey) === wrapped) {
+              inFlight.delete(cacheKey);
+            }
+          });
+        if (cacheKey && trackInFlight) {
+          inFlight.set(cacheKey, wrapped);
+        }
+        return wrapped;
+      };
 
       if (cacheKey && effectiveTtlMs > 0 && !bypassCache) {
         if (branchCache.has(cacheKey)) {
           const cached = branchCache.get(cacheKey);
-          if (Date.now() < cached.expiresAt) {
+          const nowMs = Date.now();
+          if (nowMs < cached.expiresAt) {
+            return [...cached.branches];
+          }
+          if (allowStale && effectiveSwrMs > 0 && nowMs < cached.staleUntil) {
+            if (!inFlight.has(cacheKey)) {
+              void startRefresh(true).catch(() => {});
+            }
             return [...cached.branches];
           }
           branchCache.delete(cacheKey);
@@ -946,24 +996,8 @@ export function createGitBranchManager(defaultOpts = {}) {
         }
       }
 
-      const pending = listRepoBranches(repoPath, { ...defaultOpts, ...opts });
-      if (cacheKey && !bypassCache) {
-        inFlight.set(cacheKey, pending);
-      }
-      try {
-        const branches = await pending;
-        if (cacheKey && effectiveTtlMs > 0) {
-          branchCache.set(cacheKey, {
-            branches,
-            expiresAt: Date.now() + effectiveTtlMs,
-          });
-        }
-        return [...branches];
-      } finally {
-        if (cacheKey && inFlight.get(cacheKey) === pending) {
-          inFlight.delete(cacheKey);
-        }
-      }
+      const branches = await startRefresh(!bypassCache);
+      return [...branches];
     },
     invalidateBranchCache(repoPath) {
       if (typeof repoPath === 'string' && repoPath.length > 0) {

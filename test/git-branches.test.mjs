@@ -544,6 +544,86 @@ describe('createGitBranchManager caching, parallelization, dedup, and prewarm', 
     assert.equal(spawnCount, countAfterPrewarm);
   });
 
+  it('serves stale branches immediately via stale-while-revalidate and refreshes in background without blocking', async () => {
+    const { spawnFn, pending } = createDeferredGitSpawn();
+    const manager = createGitBranchManager({
+      spawnFn,
+      branchCacheTtlMs: 30,
+      staleWhileRevalidateMs: 5000,
+    });
+
+    // 1. Initial cold fetch
+    const pInit = manager.listRepoBranches('C:\\fake\\repo-swr');
+    assert.equal(pending.length, 2);
+    pending[0].child.stdout.emit('data', 'worktree C:/fake/repo-swr\nbranch refs/heads/main\n');
+    pending[0].child.emit('close', 0);
+    pending[1].child.stdout.emit(
+      'data',
+      'refs/heads/main\tmain\t1111111\t1111111000000000000000000000000000000000\t1700000000\t2026-11-24\n'
+    );
+    pending[1].child.emit('close', 0);
+    const initial = await pInit;
+    assert.equal(initial.length, 1);
+    assert.equal(initial[0].shortName, 'main');
+
+    // 2. Wait past 30ms fresh TTL into SWR window
+    await new Promise((r) => setTimeout(r, 50));
+
+    // 3. Stale hit returns immediately (< 30ms) BEFORE background git spawn closes, and triggers 1 background refresh
+    const t0 = Date.now();
+    const staleRes1 = await manager.listRepoBranches('C:\\fake\\repo-swr');
+    const elapsedMs = Date.now() - t0;
+    assert.ok(elapsedMs < 30, `SWR stale read must return immediately, got ${elapsedMs}ms`);
+    assert.equal(staleRes1.length, 1);
+    assert.equal(staleRes1[0].shortName, 'main');
+    assert.equal(pending.length, 4, 'SWR must trigger background worktree + for-each-ref refresh');
+
+    // 4. Concurrent second stale read deduplicates onto the existing background refresh (no extra spawns)
+    const staleRes2 = await manager.listRepoBranches('C:\\fake\\repo-swr');
+    assert.equal(staleRes2.length, 1);
+    assert.equal(pending.length, 4, 'Concurrent stale reads must not spawn duplicate background refreshes');
+
+    // 5. Complete background refresh with an added branch -> subsequent read returns updated list with 0 new spawns
+    pending[2].child.stdout.emit('data', 'worktree C:/fake/repo-swr\nbranch refs/heads/main\n');
+    pending[2].child.emit('close', 0);
+    pending[3].child.stdout.emit(
+      'data',
+      'refs/heads/main\tmain\t1111111\t1111111000000000000000000000000000000000\t1700000000\t2026-11-24\n' +
+        'refs/heads/Dev_New\tDev_New\t2222222\t2222222000000000000000000000000000000000\t1700000100\t2026-11-30\n'
+    );
+    pending[3].child.emit('close', 0);
+    await new Promise((r) => setTimeout(r, 15));
+
+    const refreshed = await manager.listRepoBranches('C:\\fake\\repo-swr');
+    assert.equal(pending.length, 4);
+    assert.equal(refreshed.length, 2);
+    assert.equal(refreshed[0].shortName, 'Dev_New');
+
+    // 6. Background SWR failure is swallowed cleanly without breaking cached reads
+    await new Promise((r) => setTimeout(r, 50));
+    const staleBeforeFail = await manager.listRepoBranches('C:\\fake\\repo-swr');
+    assert.equal(staleBeforeFail.length, 2);
+    assert.equal(pending.length, 6);
+    pending[4].child.emit('close', 1);
+    pending[5].child.stderr.emit('data', 'transient git error');
+    pending[5].child.emit('close', 128);
+    await new Promise((r) => setTimeout(r, 15));
+
+    // 7. bypassCache: true forces a foreground refresh (does not return stale data)
+    const bypassPromise = manager.listRepoBranches('C:\\fake\\repo-swr', { bypassCache: true });
+    assert.equal(pending.length, 8);
+    pending[6].child.stdout.emit('data', 'worktree C:/fake/repo-swr\nbranch refs/heads/main\n');
+    pending[6].child.emit('close', 0);
+    pending[7].child.stdout.emit(
+      'data',
+      'refs/heads/Dev_Forced\tDev_Forced\t3333333\t3333333000000000000000000000000000000000\t1700000200\t2026-11-30\n'
+    );
+    pending[7].child.emit('close', 0);
+    const forced = await bypassPromise;
+    assert.equal(forced.length, 1);
+    assert.equal(forced[0].shortName, 'Dev_Forced');
+  });
+
   it('removeDetachedWorktree always runs git worktree prune even when fs.rmSync fails, and retries/succeeds cleanly', async (t) => {
     const baseDir = makeTempDir('feishu-wt-prune-');
     const repoDir = path.join(baseDir, 'repo');
